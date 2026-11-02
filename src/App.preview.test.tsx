@@ -1,0 +1,63 @@
+// @vitest-environment jsdom
+import { cleanup, render, screen } from '@testing-library/react';
+import userEvent from '@testing-library/user-event';
+import { afterEach, beforeAll, beforeEach, describe, expect, it, vi } from 'vitest';
+
+const { invokeMock, openMock, openUrlMock, writeTextMock } = vi.hoisted(() => ({
+  invokeMock: vi.fn(),
+  openMock: vi.fn(),
+  openUrlMock: vi.fn(),
+  writeTextMock: vi.fn(),
+}));
+
+vi.mock('@tauri-apps/api/core', () => ({ invoke: invokeMock, isTauri: () => false }));
+vi.mock('@tauri-apps/plugin-dialog', () => ({ open: openMock }));
+vi.mock('@tauri-apps/plugin-opener', () => ({ openUrl: openUrlMock }));
+vi.mock('@tauri-apps/plugin-clipboard-manager', () => ({ writeText: writeTextMock }));
+
+import App from './App';
+
+describe('preview web sem runtime Tauri', () => {
+  beforeAll(() => {
+    HTMLDialogElement.prototype.showModal = function showModal() { this.open = true; };
+    HTMLDialogElement.prototype.close = function close() { this.open = false; };
+    HTMLElement.prototype.scrollTo = vi.fn();
+  });
+
+  beforeEach(() => {
+    invokeMock.mockReset();
+    openMock.mockReset();
+    openUrlMock.mockReset();
+    writeTextMock.mockReset();
+    window.history.replaceState({}, '', '/');
+  });
+
+  afterEach(() => cleanup());
+
+  it('mostra prévia sem IPC nativo e mantém projeto/sessões indisponíveis', async () => {
+    render(<App />);
+    expect(screen.getByRole('button', { name: /Prévia web/ })).toBeTruthy();
+    expect(screen.getByText(/Prévia web: integração OpenCode/)).toBeTruthy();
+    expect(screen.getByRole('button', { name: 'Selecionar projeto' })).toHaveProperty('disabled', true);
+    expect(invokeMock).not.toHaveBeenCalled();
+    expect(openMock).not.toHaveBeenCalled();
+  });
+
+  it('renderiza apenas mensagem fictícia isolada no modo visual e não envia denúncia', async () => {
+    window.history.replaceState({}, '', '/?visual-test=ai-report&report-dialog=1');
+    const user = userEvent.setup();
+    render(<App />);
+
+    expect(screen.getByText(/PRÉVIA ISOLADA: mensagem fictícia/)).toBeTruthy();
+    expect(screen.getByText(/MENSAGEM FICTÍCIA DE TESTE VISUAL/)).toBeTruthy();
+    expect(screen.getByRole('dialog', { name: 'Denunciar resposta de IA' })).toBeTruthy();
+    expect(screen.getByText(/TESTE VISUAL — mensagem fictícia/)).toBeTruthy();
+    await user.type(screen.getByLabelText('Descreva o problema'), 'Problema visual de teste.');
+    await user.click(screen.getByRole('button', { name: 'Abrir e-mail' }));
+
+    const alerts = await screen.findAllByRole('alert');
+    expect(alerts.at(-1)?.textContent).toContain('Prévia web');
+    expect(openUrlMock).not.toHaveBeenCalled();
+    expect(invokeMock).not.toHaveBeenCalled();
+  });
+});

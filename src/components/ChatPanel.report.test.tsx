@@ -1,0 +1,145 @@
+// @vitest-environment jsdom
+import { cleanup, fireEvent, render, screen, waitFor } from '@testing-library/react';
+import userEvent from '@testing-library/user-event';
+import { afterEach, beforeAll, beforeEach, describe, expect, it, vi } from 'vitest';
+
+const { openUrlMock, writeTextMock, isTauriMock } = vi.hoisted(() => ({
+  openUrlMock: vi.fn<(...args: unknown[]) => Promise<void>>(),
+  writeTextMock: vi.fn<(...args: unknown[]) => Promise<void>>(),
+  isTauriMock: vi.fn<() => boolean>(),
+}));
+
+vi.mock('@tauri-apps/api/core', () => ({ isTauri: isTauriMock }));
+vi.mock('@tauri-apps/plugin-opener', () => ({ openUrl: openUrlMock }));
+vi.mock('@tauri-apps/plugin-clipboard-manager', () => ({ writeText: writeTextMock }));
+
+import { ChatPanel } from './ChatPanel';
+import type { ChatMessage } from '../types';
+
+const testMessages: ChatMessage[] = [
+  { id: 'assistant-test-1', role: 'assistant', text: 'Resposta fictícia usada somente no teste visual.', time: '12:00' },
+];
+
+const panelProps = { messages: testMessages, connection: 'connected' as const, sending: false, canCancel: false, error: null, onSend: vi.fn(), onCancel: vi.fn().mockResolvedValue(undefined), demoLabel: null, openReportOnMount: false, providers: [], selectedModel: null, onSelectModel: vi.fn(), executionLabel: 'Normandy pronta', executionStatus: 'idle' as const, freeMode: false };
+
+describe('denúncia de resposta de IA', () => {
+  beforeAll(() => {
+    HTMLDialogElement.prototype.showModal = function showModal() { this.open = true; };
+    HTMLDialogElement.prototype.close = function close() { this.open = false; };
+    HTMLElement.prototype.scrollTo = vi.fn();
+  });
+
+  beforeEach(() => {
+    openUrlMock.mockReset().mockResolvedValue(undefined);
+    writeTextMock.mockReset().mockResolvedValue(undefined);
+    isTauriMock.mockReset().mockReturnValue(true);
+  });
+
+  afterEach(() => cleanup());
+
+  it('abre e fecha por teclado sem remover ou alterar mensagens', async () => {
+    const user = userEvent.setup();
+    const onSend = vi.fn();
+    render(<ChatPanel {...panelProps} onSend={onSend} />);
+
+    expect(screen.queryByRole('dialog')).toBeNull();
+    await user.click(screen.getByRole('button', { name: 'Denunciar esta resposta da IA' }));
+    expect(screen.getByRole('dialog', { name: 'Denunciar resposta de IA' })).toBeTruthy();
+    expect(screen.getByText(testMessages[0]!.text)).toBeTruthy();
+
+    fireEvent.keyDown(screen.getByRole('dialog'), { key: 'Escape' });
+    await waitFor(() => expect(screen.queryByRole('dialog')).toBeNull());
+    expect(screen.getByText(testMessages[0]!.text)).toBeTruthy();
+    expect(openUrlMock).not.toHaveBeenCalled();
+    expect(onSend).not.toHaveBeenCalled();
+  });
+
+  it('não abre nem transmite rascunho automaticamente e omite o conteúdo da resposta por padrão', async () => {
+    const user = userEvent.setup();
+    render(<ChatPanel {...panelProps} />);
+    await user.click(screen.getByRole('button', { name: 'Denunciar esta resposta da IA' }));
+    await user.type(screen.getByLabelText('Descreva o problema'), 'A resposta contém informação inadequada.');
+
+    expect(openUrlMock).not.toHaveBeenCalled();
+    await user.click(screen.getByRole('button', { name: 'Abrir e-mail' }));
+    await waitFor(() => expect(openUrlMock).toHaveBeenCalledTimes(1));
+
+    const draftUrl = String(openUrlMock.mock.calls[0]?.[0]);
+    const draft = decodeURIComponent(draftUrl);
+    expect(draftUrl.startsWith('mailto:sillencex@outlook.com?')).toBe(true);
+    expect(draft).toContain('A resposta contém informação inadequada.');
+    expect(draft).toContain('conteúdo gerado por IA');
+    expect(draft).not.toContain(testMessages[0]!.text);
+    expect(screen.getByRole('status').textContent).toContain('não recebe confirmação');
+  });
+
+  it('só inclui trecho após consentimento explícito e inserção manual', async () => {
+    const user = userEvent.setup();
+    render(<ChatPanel {...panelProps} />);
+    await user.click(screen.getByRole('button', { name: 'Denunciar esta resposta da IA' }));
+    await user.type(screen.getByLabelText('Descreva o problema'), 'O trecho é inadequado.');
+    await user.click(screen.getByLabelText('Autorizo incluir um trecho da resposta de IA no e-mail.'));
+
+    const excerpt = screen.getByLabelText('Trecho autorizado (cole manualmente; nada é preenchido automaticamente)') as HTMLTextAreaElement;
+    expect(excerpt.value).toBe('');
+    await user.type(excerpt, 'Somente este trecho foi selecionado pelo usuário.');
+    expect(openUrlMock).not.toHaveBeenCalled();
+    await user.click(screen.getByRole('button', { name: 'Abrir e-mail' }));
+    await waitFor(() => expect(openUrlMock).toHaveBeenCalledTimes(1));
+    expect(decodeURIComponent(String(openUrlMock.mock.calls[0]?.[0]))).toContain('Somente este trecho foi selecionado pelo usuário.');
+  });
+
+  it('oferece copiar o contato se o Windows não abrir um cliente de e-mail', async () => {
+    const user = userEvent.setup();
+    openUrlMock.mockRejectedValueOnce(new Error('No mail handler'));
+    render(<ChatPanel {...panelProps} />);
+    await user.click(screen.getByRole('button', { name: 'Denunciar esta resposta da IA' }));
+    await user.type(screen.getByLabelText('Descreva o problema'), 'Relato de teste.');
+    await user.click(screen.getByRole('button', { name: 'Abrir e-mail' }));
+    expect((await screen.findByRole('alert')).textContent).toContain('Não foi possível abrir um aplicativo de e-mail');
+    expect(screen.getByText('sillencex@outlook.com')).toBeTruthy();
+
+    await user.click(screen.getByRole('button', { name: 'Copiar contato' }));
+    await waitFor(() => expect(writeTextMock).toHaveBeenCalledWith('sillencex@outlook.com'));
+    expect(screen.getByRole('status').textContent).toContain('A Normandy não enviou a denúncia');
+  });
+
+  it('não invoca APIs Tauri no preview web e informa a dependência da janela nativa', async () => {
+    const user = userEvent.setup();
+    isTauriMock.mockReturnValue(false);
+    const browserClipboard = vi.fn().mockResolvedValue(undefined);
+    Object.defineProperty(navigator, 'clipboard', { configurable: true, value: { writeText: browserClipboard } });
+    render(<ChatPanel messages={testMessages} connection="web_preview" sending={false} canCancel={false} error={null} onSend={vi.fn()} onCancel={vi.fn().mockResolvedValue(undefined)} demoLabel="PRÉVIA ISOLADA: mensagem fictícia" openReportOnMount={false} providers={[]} selectedModel={null} onSelectModel={vi.fn()} executionLabel="Prévia" executionStatus="idle" freeMode={false} />);
+
+    expect(screen.getByText('PRÉVIA ISOLADA: mensagem fictícia')).toBeTruthy();
+    await user.click(screen.getByRole('button', { name: 'Denunciar esta resposta da IA' }));
+    await user.type(screen.getByLabelText('Descreva o problema'), 'Relato de prévia.');
+    await user.click(screen.getByRole('button', { name: 'Abrir e-mail' }));
+    expect((await screen.findByRole('alert')).textContent).toContain('requer a janela nativa');
+    expect(openUrlMock).not.toHaveBeenCalled();
+
+    await user.click(screen.getByRole('button', { name: 'Copiar contato' }));
+    await waitFor(() => expect(browserClipboard).toHaveBeenCalledWith('sillencex@outlook.com'));
+  });
+
+  it('renderiza Markdown completo e copia o relatório final sem truncar', async () => {
+    const user = userEvent.setup();
+    const report = '# Relatório final\n\n- Alterado `src/App.tsx`\n- Vitest aprovado\n\n```ts\nconst concluido = true;\n```';
+    render(<ChatPanel {...panelProps} messages={[{ id: 'final-report', role: 'assistant', text: report, time: '12:01', final: true }]} />);
+    expect(screen.getByRole('heading', { name: 'Relatório final' })).toBeTruthy();
+    expect(screen.getAllByRole('listitem')).toHaveLength(2);
+    expect(screen.getByText('const concluido = true;')).toBeTruthy();
+    await user.click(screen.getByRole('button', { name: 'Copiar relatório completo' }));
+    await waitFor(() => expect(writeTextMock).toHaveBeenCalledWith(report));
+    expect(screen.getByRole('button', { name: 'Relatório copiado' })).toBeTruthy();
+  });
+
+  it('mostra cancelamento somente durante execução e aciona a sessão ativa', async () => {
+    const onCancel = vi.fn().mockResolvedValue(undefined);
+    const user = userEvent.setup();
+    render(<ChatPanel {...panelProps} sending canCancel onCancel={onCancel} executionLabel="Executando ferramenta" executionStatus="testing" />);
+    await user.click(screen.getByRole('button', { name: 'Cancelar execução' }));
+    expect(onCancel).toHaveBeenCalledOnce();
+    expect(screen.getAllByText('Executando ferramenta').length).toBeGreaterThan(0);
+  });
+});

@@ -1,0 +1,7 @@
+Referencias de design da Normandy Desktop.
+
+normandy-avatar.png: identidade visual aprovada da personagem (usar como imagem no app).
+layout-landscape.png: referencia aprovada para modo paisagem.
+layout-portrait-concept.png: referencia visual aprovada para monitor vertical; adaptar a estrutura para proporcao retrato, nao copiar as dimensoes horizontais da referencia.
+
+Estas imagens sao conceitos visuais, nao capturas reais de um aplicativo funcional.

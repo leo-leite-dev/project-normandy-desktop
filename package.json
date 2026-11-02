@@ -1,0 +1,45 @@
+{
+  "name": "normandy-desktop",
+  "private": true,
+  "version": "0.1.1",
+  "type": "module",
+  "scripts": {
+    "dev": "vite",
+    "build": "tsc -b && vite build && node scripts/check-production-isolation.mjs",
+    "typecheck": "tsc -b --pretty",
+    "test": "vitest run",
+    "capture:privacy-review": "node scripts/capture-privacy-review.mjs",
+    "capture:chatgpt-identity-preview": "node scripts/capture-chatgpt-identity-preview.mjs",
+    "capture:activity-review": "node scripts/capture-activity-review.mjs",
+    "tauri": "tauri",
+    "tauri:dev": "tauri dev",
+    "pack:msix": "node scripts/package-msix.mjs",
+    "msix:assets": "py -3 scripts/generate-msix-assets.py",
+    "preview": "vite preview"
+  },
+  "dependencies": {
+    "@tauri-apps/api": "^2.8.0",
+    "@tauri-apps/plugin-clipboard-manager": "^2.5.0",
+    "@tauri-apps/plugin-dialog": "^2.4.0",
+    "@tauri-apps/plugin-opener": "^2.5.0",
+    "lucide-react": "^0.468.0",
+    "react": "^19.1.0",
+    "react-dom": "^19.1.0",
+    "react-markdown": "^10.1.0",
+    "remark-gfm": "^4.0.1",
+    "sass": "^1.89.0"
+  },
+  "devDependencies": {
+    "@tauri-apps/cli": "^2.8.0",
+    "@testing-library/react": "^16.3.0",
+    "@testing-library/user-event": "^14.6.1",
+    "@types/react": "^19.1.0",
+    "@types/react-dom": "^19.1.0",
+    "@vitejs/plugin-react": "^4.6.0",
+    "jsdom": "^26.1.0",
+    "playwright": "^1.58.2",
+    "typescript": "~5.8.3",
+    "vite": "^6.3.5",
+    "vitest": "^5.0.5"
+  }
+}
