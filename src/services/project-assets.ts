@@ -1,4 +1,4 @@
-import type { ChatAttachment, ProjectAsset, ProjectAssetDeletionPlan, ProjectAssetDeletionResult, ProjectAssetExportResult, ProjectAssetFile, ProjectAssetImportResult, ProjectWorktreeImage, ProjectWorktreeImageFile } from '../types';
+import type { ChatAttachment, ProjectAsset, ProjectAssetDeletionPlan, ProjectAssetDeletionResult, ProjectAssetExportResult, ProjectAssetFile, ProjectAssetImportResult, ProjectWorktreeAssetInventory, ProjectWorktreeImage, ProjectWorktreeImageFile } from '../types';
 import { projectAssetFileType } from './asset-files';
 import { openCode } from './opencode';
 
@@ -30,7 +30,12 @@ export interface ProjectAssetPathUseDetail {
 }
 
 function normalizeDirectory(directory: string): string {
-  return directory.replaceAll('/', '\\').replace(/\\+$/, '').toLocaleLowerCase();
+  let normalized = directory.replaceAll('/', '\\');
+  const lower = normalized.toLowerCase();
+  if (lower.startsWith('\\\\?\\unc\\')) normalized = `\\\\${normalized.slice(8)}`;
+  else if (lower.startsWith('\\\\?\\')) normalized = normalized.slice(4);
+  else if (lower.startsWith('\\??\\')) normalized = normalized.slice(4);
+  return normalized.replace(/\\+$/, '').toLowerCase();
 }
 
 function record(value: unknown): Record<string, unknown> | null {
@@ -62,7 +67,10 @@ function parseWorktreeAsset(value: unknown, worktreeDirectory: string): ProjectW
   }
   const root = normalizeDirectory(worktreeDirectory);
   const absolute = normalizeDirectory(path);
-  if (!absolute.startsWith(`${root}\\`) || absolute === root) throw new Error('O arquivo retornado está fora da worktree selecionada.');
+  const rootPrefix = `${root}\\`;
+  if (!absolute.startsWith(rootPrefix)) throw new Error(`O arquivo retornado está fora da worktree selecionada: ${path}`);
+  const expectedPath = normalizeDirectory(`${worktreeDirectory}\\${relativePath.replaceAll('/', '\\')}`);
+  if (absolute !== expectedPath) throw new Error(`O caminho absoluto do asset não corresponde ao caminho relativo informado: ${path}`);
   return { path, relativePath, filename, mime, category: type.category, size, sha256 };
 }
 
@@ -172,10 +180,29 @@ export const projectAssets = {
       return result;
     });
   },
-  async listWorktreeImages(worktreeDirectory: string): Promise<ProjectWorktreeImage[]> {
+  async listWorktreeImages(worktreeDirectory: string): Promise<ProjectWorktreeAssetInventory> {
     const value: unknown = await openCode.projectWorktreeImages(worktreeDirectory);
-    if (!Array.isArray(value) || value.length > 1_000) throw new Error('O inventário de assets da worktree está malformado ou excede o limite.');
-    return value.map((item) => parseWorktreeAsset(item, worktreeDirectory));
+    const result = record(value);
+    const rawAssets = Array.isArray(value) ? value : result?.['assets'];
+    const rawErrors = result?.['errors'];
+    if (!Array.isArray(rawAssets) || rawAssets.length > 1_000
+      || (rawErrors !== undefined && (!Array.isArray(rawErrors) || rawErrors.length > 100 || rawErrors.some((item) => typeof item !== 'string')))) {
+      throw new Error('O inventário de assets da worktree está malformado ou excede o limite.');
+    }
+    const assets: ProjectWorktreeImage[] = [];
+    const errors = rawErrors ? [...rawErrors as string[]] : [];
+    for (const item of rawAssets) {
+      try {
+        assets.push(parseWorktreeAsset(item, worktreeDirectory));
+      } catch (reason) {
+        const candidate = record(item);
+        const path = typeof candidate?.['path'] === 'string' ? candidate['path']
+          : typeof candidate?.['relativePath'] === 'string' ? candidate['relativePath'] : 'arquivo sem caminho';
+        const detail = reason instanceof Error ? reason.message : String(reason);
+        errors.push(`${path}: ${detail}`);
+      }
+    }
+    return { assets, errors };
   },
   async readWorktreeImage(worktreeDirectory: string, relativePath: string, sha256: string): Promise<ProjectWorktreeImageFile> {
     if (!safeWorktreeRelativePath(relativePath) || !/^[a-f0-9]{64}$/i.test(sha256)) throw new Error('O caminho ou SHA-256 do asset selecionado é inválido.');

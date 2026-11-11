@@ -754,7 +754,7 @@ button:focus-visible, textarea:focus-visible { outline: 2px solid var(--cyan); o
 .project-assets__actions .icon-button { width: 25px; height: 25px; color: #bb8f8d; }
 .project-assets__actions .project-assets__info-button { color: #75cde2; }
 .project-assets__empty,.project-assets__busy,.project-assets__error { display: flex; align-items: flex-start; gap: 5px; margin: 0; color: #7b96ab; font-size: 8px; line-height: 1.45; overflow-wrap: anywhere; }
-.project-assets__error { color: #eea39a; }
+.project-assets__error { color: #eea39a; white-space: pre-wrap; }
 .project-assets__category { display: grid; gap: 5px; min-width: 0; padding: 4px 0; border-top: 1px solid #1b3b50; }
 .project-assets__category > summary { display: flex; align-items: center; gap: 7px; padding: 3px 2px; color: #a8cedd; cursor: pointer; list-style: none; }
 .project-assets__category > summary::-webkit-details-marker { display: none; }

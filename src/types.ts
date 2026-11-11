@@ -199,6 +199,11 @@ export interface ProjectWorktreeImage {
   sha256: string;
 }
 
+export interface ProjectWorktreeAssetInventory {
+  assets: ProjectWorktreeImage[];
+  errors: string[];
+}
+
 export type ProjectAssetCategoryId = 'images' | 'audio' | 'video' | 'models' | 'documents' | 'data' | 'other';
 
 export interface ProjectWorktreeImageFile {

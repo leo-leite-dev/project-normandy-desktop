@@ -1557,7 +1557,7 @@ fn canonical_worktree(path: PathBuf) -> Result<PathBuf, String> {
         .map_err(|_| "Não foi possível normalizar o caminho de uma worktree.".into())
 }
 
-fn display_path(path: &Path) -> String {
+pub(super) fn display_path(path: &Path) -> String {
     let text = path.to_string_lossy().into_owned();
     if let Some(rest) = text.strip_prefix(r"\\?\UNC\") {
         return format!(r"\\{rest}");
