@@ -2,6 +2,7 @@
 import { cleanup, fireEvent, render, screen, waitFor } from '@testing-library/react';
 import { afterEach, expect, it, vi } from 'vitest';
 import { ProjectPanel } from './ProjectPanel';
+import { openCodeSessionDisplayState } from '../services/session-status';
 
 const sessions = [
   { id: 'ses_fixture_recent', title: 'Sessão recente fixture' },
@@ -11,7 +12,8 @@ const sessions = [
 afterEach(() => { cleanup(); localStorage.clear(); vi.restoreAllMocks(); });
 
 function renderPanel(overrides: Partial<Parameters<typeof ProjectPanel>[0]> = {}) {
-  return render(<ProjectPanel project={'C:\\fixture\\project'} sessions={sessions} activeSession={null} nativeAvailable onPick={vi.fn()} onSelectSession={vi.fn()} onRenameSession={vi.fn().mockResolvedValue(undefined)} onDeleteSession={vi.fn().mockResolvedValue(undefined)} isSessionRunning={() => false} onOpenInstructions={vi.fn()} {...overrides} />);
+  const renderedSessions = overrides.sessions ?? sessions;
+  return render(<ProjectPanel project={'C:\\fixture\\project'} sessions={renderedSessions} activeSession={null} nativeAvailable onPick={vi.fn()} onSelectSession={vi.fn()} onRenameSession={vi.fn().mockResolvedValue(undefined)} onDeleteSession={vi.fn().mockResolvedValue(undefined)} isSessionRunning={() => false} getSessionDisplayStatus={(id) => openCodeSessionDisplayState(renderedSessions.find((item) => item.id === id) ?? { id, title: id })} onOpenInstructions={vi.fn()} onRefreshInstructionStatus={vi.fn().mockResolvedValue(undefined)} {...overrides} />);
 }
 
 it('persists hidden sessions per project and restores them to recents', () => {
@@ -41,10 +43,24 @@ it('requires explicit confirmation before permanent deletion', async () => {
 });
 
 it('disables rename and delete on a running session', () => {
-  renderPanel({ isSessionRunning: (id) => id === 'ses_fixture_recent' });
+  renderPanel({
+    sessions: [{ id: 'ses_fixture_recent', title: 'Sessão recente fixture', active: true, executionStatus: 'waiting_model' }],
+    isSessionRunning: (id) => id === 'ses_fixture_recent',
+  });
+  expect(screen.getByText('Aguardando modelo')).toBeTruthy();
   fireEvent.click(screen.getByRole('button', { name: 'Ações da sessão Sessão recente fixture' }));
   expect((screen.getByRole('menuitem', { name: 'Renomear' }) as HTMLButtonElement).disabled).toBe(true);
   expect((screen.getByRole('menuitem', { name: 'Excluir permanentemente' }) as HTMLButtonElement).disabled).toBe(true);
+});
+
+it('não marca sessões inativas com histórico concluído como em execução e mostra estado desconhecido sem confirmação', () => {
+  renderPanel({ sessions: [
+    { id: 'ses_done', title: 'Sessão concluída', active: false, outcome: 'succeeded' },
+    { id: 'ses_unknown', title: 'Sessão sem confirmação' },
+  ] });
+  expect(screen.getByText('Última tarefa concluída')).toBeTruthy();
+  expect(screen.getByText('Estado desconhecido')).toBeTruthy();
+  expect(screen.queryByText('Em execução')).toBeNull();
 });
 
 it('shows the Mirror entry only in the personal panel and invokes its action', () => {

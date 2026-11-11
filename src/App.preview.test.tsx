@@ -35,9 +35,22 @@ describe('preview web sem runtime Tauri', () => {
   afterEach(() => cleanup());
 
   it('mostra prévia sem IPC nativo e mantém projeto/sessões indisponíveis', async () => {
+    const user = userEvent.setup();
     render(<App />);
+    const shell = document.querySelector('.desktop-shell');
+    expect(shell?.classList.contains('desktop-shell--chat')).toBe(true);
+    expect(shell?.classList.contains('desktop-shell--personal')).toBe(true);
+    expect(shell?.querySelector('.visual-column')).toBeTruthy();
+    expect(shell?.querySelector('.conversation-column')).toBeTruthy();
+    expect(shell?.querySelector('.context-column')).toBeTruthy();
     expect(screen.getByRole('button', { name: /Prévia web/ })).toBeTruthy();
     expect(screen.getByText(/Prévia web: integração OpenCode/)).toBeTruthy();
+    await user.click(screen.getByRole('button', { name: 'Projeto' }));
+    expect(shell?.classList.contains('desktop-shell--project')).toBe(true);
+    expect(shell?.classList.contains('desktop-shell--personal')).toBe(false);
+    expect(shell?.querySelector('.visual-column')).toBeTruthy();
+    expect(shell?.querySelector('.context-column')).toBeTruthy();
+    await user.click(screen.getByRole('button', { name: 'Projeto' }));
     expect(screen.getByRole('button', { name: 'Selecionar projeto' })).toHaveProperty('disabled', true);
     expect(invokeMock).not.toHaveBeenCalled();
     expect(openMock).not.toHaveBeenCalled();
@@ -60,4 +73,5 @@ describe('preview web sem runtime Tauri', () => {
     expect(openUrlMock).not.toHaveBeenCalled();
     expect(invokeMock).not.toHaveBeenCalled();
   });
+
 });

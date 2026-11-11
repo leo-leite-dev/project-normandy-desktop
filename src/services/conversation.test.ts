@@ -1,5 +1,5 @@
 import { describe, expect, it } from 'vitest';
-import { appendAssistantDelta, dedupeRuntimeEvents, finalizeAssistantMessage } from './conversation';
+import { appendAssistantDelta, associateLatestUserMessageWithRequest, createSingleFlightGate, dedupeRuntimeEvents, finalizeAssistantMessage, preservePartialAssistantMessages, reconcileConversationHistory } from './conversation';
 import type { ChatMessage, OpenCodeRuntimeEvent } from '../types';
 
 const delta = (eventId: string, textDelta: string): OpenCodeRuntimeEvent => ({
@@ -8,6 +8,17 @@ const delta = (eventId: string, textDelta: string): OpenCodeRuntimeEvent => ({
 });
 
 describe('transcrição progressiva de conversa', () => {
+  it('bloqueia dois envios simultâneos e libera o slot após a resposta do OpenCode', () => {
+    const gate = createSingleFlightGate();
+    const releaseFirst = gate.acquire();
+    expect(releaseFirst).toBeTypeOf('function');
+    expect(gate.acquire()).toBeNull();
+    releaseFirst?.();
+    const releaseFollowUp = gate.acquire();
+    expect(releaseFollowUp).toBeTypeOf('function');
+    releaseFollowUp?.();
+  });
+
   it('acumula deltas na mensagem certa e reconcilia o resultado final sem duplicar', () => {
     const first = appendAssistantDelta([], delta('evt_1', 'Resposta '), '12:00');
     const partial = appendAssistantDelta(first, delta('evt_2', 'parcial'), '12:00');
@@ -30,9 +41,68 @@ describe('transcrição progressiva de conversa', () => {
     expect(remember('evt_next')).toBe(true);
   });
 
+  it('correlaciona a mensagem otimista ao ID aceito e não a duplica ao reconciliar o histórico', () => {
+    const optimistic = [{ id: 'local-message', sessionId: 'ses_visual', role: 'user' as const, text: 'Ajuste o card', time: '10:00' }];
+    const accepted = associateLatestUserMessageWithRequest(optimistic, 'msg_user_accepted', 1_735_000_000_000);
+    const recovered = [{ id: 'msg_user_accepted', sessionId: 'ses_visual', role: 'user' as const, text: 'Ajuste o card', time: '10:00', requestId: 'msg_user_accepted', timestamp: 1_735_000_000_000 }];
+
+    expect(accepted).toHaveLength(1);
+    expect(accepted[0]).toMatchObject({ id: 'msg_user_accepted', requestId: 'msg_user_accepted' });
+    expect(reconcileConversationHistory(accepted, recovered)).toHaveLength(1);
+  });
+
+  it('preserva uma mensagem aceita quando o histórico consultado ainda não a contém', () => {
+    const accepted = associateLatestUserMessageWithRequest([{
+      id: 'local-message', sessionId: 'ses_visual', role: 'user', text: 'Ajuste a tela', time: '10:00',
+      attachments: [{ id: 'asset-target', filename: 'objetivo.png', mime: 'image/png', size: 4, dataUrl: 'data:image/png;base64,AAAA', role: 'reference', assetId: 'a'.repeat(64), usage: 'visual_reference' }],
+    }], 'msg_user_accepted');
+
+    const recovered = reconcileConversationHistory(accepted, []);
+    expect(recovered).toHaveLength(1);
+    expect(recovered[0]).toMatchObject({ id: 'msg_user_accepted', requestId: 'msg_user_accepted', text: 'Ajuste a tela' });
+    expect(recovered[0]?.attachments?.[0]?.assetId).toBe('a'.repeat(64));
+  });
+
+  it('reconcilia o histórico oficial após reconexão sem duplicar e sem regredir delta mais recente', () => {
+    const current: ChatMessage[] = [
+      { id: 'user_1', sessionId: 'ses_fixture', requestId: 'user_1', role: 'user', text: 'Pergunta', time: '12:00', timestamp: 1 },
+      { id: 'assistant_1', sessionId: 'ses_fixture', requestId: 'user_1', role: 'assistant', text: 'Resposta parcial mais nova', time: '12:01', streaming: true },
+    ];
+    const recovered: ChatMessage[] = [
+      { id: 'user_1', sessionId: 'ses_fixture', requestId: 'user_1', role: 'user', text: 'Pergunta', time: '12:00', timestamp: 1, final: true },
+      { id: 'assistant_1', sessionId: 'ses_fixture', requestId: 'user_1', role: 'assistant', text: 'Resposta parcial', time: '12:01', streaming: true },
+    ];
+    const reconciled = reconcileConversationHistory(current, recovered);
+    expect(reconciled).toHaveLength(2);
+    expect(reconciled.find((message) => message.id === 'assistant_1')?.text).toBe('Resposta parcial mais nova');
+  });
+
+  it('aceita finalização oficial ao reconciliar histórico e não deixa um snapshot truncado apagar texto já visto', () => {
+    const live: ChatMessage[] = [{
+      id: 'assistant_turn', sessionId: 'ses_fixture', requestId: 'user_turn', role: 'assistant',
+      text: 'Resposta integral observada pelo SSE.', time: '12:01', streaming: false, final: true,
+    }];
+    const official: ChatMessage[] = [{
+      id: 'assistant_turn', sessionId: 'ses_fixture', requestId: 'user_turn', role: 'assistant',
+      text: 'Resposta integral observada', time: '12:01', final: true,
+    }];
+    const recovered = reconcileConversationHistory(live, official);
+    expect(recovered).toHaveLength(1);
+    expect(recovered[0]?.text).toBe('Resposta integral observada pelo SSE.');
+    expect(recovered[0]?.final).toBe(true);
+  });
+
   it('não finaliza uma resposta vazia nem mistura mensagem de outra sessão', () => {
     const conversation: ChatMessage[] = [{ id: 'msg_user', role: 'user', text: 'Pergunta', time: '12:00' }];
     expect(finalizeAssistantMessage(conversation, undefined, '  ', '12:00')).toBe(conversation);
     expect(appendAssistantDelta(conversation, { ...delta('evt_other', 'não misturar'), sessionId: 'ses_other' }, '12:00', 'ses_fixture')).toBe(conversation);
+  });
+
+  it('preserva conteúdo parcial da Normandy após interrupção, sem marcá-lo como resposta final', () => {
+    const partial = appendAssistantDelta([], delta('evt_partial', 'Resultado parcial útil.'), '12:00');
+    const preserved = preservePartialAssistantMessages(partial);
+    expect(preserved[0]?.text).toBe('Resultado parcial útil.');
+    expect(preserved[0]?.streaming).toBe(false);
+    expect(preserved[0]?.final).toBe(false);
   });
 });

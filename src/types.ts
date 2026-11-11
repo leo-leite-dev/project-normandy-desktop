@@ -7,22 +7,85 @@ export interface OpenCodeHealth {
   otherInstanceDetected: boolean;
 }
 
+export interface StructuredPlanningSettings {
+  enabled: boolean;
+  activeServerEnabled: boolean | null;
+  restartRequired: boolean;
+}
+
 export interface OpenCodeSession {
   id: string;
   title: string;
+  outcome?: 'succeeded' | 'failed' | 'interrupted';
+  /** Official /session/active snapshot. Omitted means the status could not be confirmed. */
+  active?: boolean;
+  /** Most recent timestamp-ordered SSE state observed by the Desktop. */
+  executionStatus?: SessionExecutionStatus;
+  executionObservedAt?: number;
+  executionEventTimestamp?: number;
+  contextKey?: string;
+}
+
+export type OpenCodeSessionDisplayState = 'preparing' | 'checking_session' | 'running' | 'waiting_model' | 'running_tool' | 'testing' | 'awaiting_authorization' | 'processing' | 'cancelling' | 'reconnecting' | 'completed' | 'failed' | 'interrupted' | 'cancelled' | 'idle' | 'unknown';
+
+export type InstructionContextState = 'confirmed' | 'unconfirmed' | 'error' | 'none';
+
+export interface InstructionAgentEvidence {
+  sessionId: string;
+  agentId: string | null;
+  agentMessageId: string | null;
+  agentRequestId: string | null;
+  lastRequestAt: number | null;
+}
+
+export interface InstructionFileEvidence {
+  path: string;
+  origin: string;
+  appliesToSessionDirectory: boolean;
+  sizeBytes: number;
+  modifiedAt: number | null;
+  changedAfterLastRequest: boolean;
+}
+
+export interface InstructionContextStatus {
+  /** Renderer-local context guard; never supplied as evidence by OpenCode. */
+  contextKey?: string;
+  state: InstructionContextState;
+  personal: boolean;
+  selectedDirectory: string;
+  workingDirectory: string | null;
+  sessionId: string | null;
+  agentId: string | null;
+  agentSource: string | null;
+  agentMessageId: string | null;
+  agentRequestId: string | null;
+  lastRequestAt: number | null;
+  checkedAt: number;
+  files: InstructionFileEvidence[];
+  confirmationSource: string;
+  problems: string[];
 }
 
 export interface ChatMessage {
   id: string;
+  sessionId?: string;
   role: 'user' | 'assistant';
   text: string;
   time: string;
+  timestamp?: number;
+  requestId?: string;
   streaming?: boolean;
   final?: boolean;
   attachments?: ChatAttachment[];
+  workMode?: ChatWorkMode;
+  deliveryState?: 'pending' | 'accepted' | 'completed' | 'failed';
 }
 
-export type ChatAttachmentRole = 'current' | 'target' | null;
+export type ChatWorkMode = 'general' | 'visual_analysis' | 'visual';
+
+export type ChatAttachmentRole = 'current' | 'target' | 'reference' | null;
+export type ChatAttachmentUsage = 'exact_asset' | 'visual_reference';
+export type ChatVisualAssetIntent = 'visual_reference' | 'use_in_project';
 export interface ChatAttachment {
   id: string;
   filename: string;
@@ -30,6 +93,205 @@ export interface ChatAttachment {
   size: number;
   dataUrl: string;
   role: ChatAttachmentRole;
+  assetId?: string;
+  assetProfileId?: 'project' | 'personal';
+  assetProjectId?: string;
+  assetScope?: string;
+  usage?: ChatAttachmentUsage;
+  visualAssetIntent?: ChatVisualAssetIntent;
+  referenceLabel?: string;
+}
+
+export interface ProjectAsset {
+  assetId: string;
+  profileId: 'project' | 'personal';
+  projectId: string;
+  filename: string;
+  mime: string;
+  size: number;
+  sha256: string;
+  addedAt: number;
+  available: boolean;
+  fileAvailable: boolean;
+  referenceCount: number;
+  exports: ProjectAssetExport[];
+}
+
+export interface ProjectAssetExport {
+  worktreePath: string;
+  baseDirectory: string;
+  relativePath: string;
+  sha256: string;
+  exportedAt: number;
+}
+
+export interface ProjectAssetDeletionFile {
+  path: string;
+  action: 'remove-worktree-copy' | 'edit-css' | 'edit-source' | 'remove-library-original';
+  sha256Before: string;
+  sha256After: string | null;
+  size: number;
+  referenceCount: number;
+}
+
+export interface ProjectAssetDeletionReference {
+  path: string;
+  line: number;
+  kind: string;
+  text: string;
+}
+
+export interface ProjectAssetDeletionPlan {
+  planToken: string;
+  assetId: string;
+  filename: string;
+  sha256: string;
+  worktreePath: string;
+  historicalReferenceCount: number;
+  files: ProjectAssetDeletionFile[];
+  references: ProjectAssetDeletionReference[];
+  blockers: string[];
+  notes: string[];
+  canExecute: boolean;
+}
+
+export interface ProjectAssetDeletionResult {
+  assetId: string;
+  sha256: string;
+  removedFiles: string[];
+  editedFiles: string[];
+  worktreePath: string;
+  recoveryCleanupPending: boolean;
+}
+
+export interface ProjectAssetFile {
+  asset: ProjectAsset;
+  dataUrl: string;
+}
+
+export interface ProjectAssetImportResult {
+  asset: ProjectAsset;
+  dataUrl: string | null;
+}
+
+export interface ProjectAssetExportResult {
+  assetId: string;
+  sha256: string;
+  path: string;
+  relativePath: string;
+}
+
+export interface ProjectVisualAssetSelection {
+  attachmentId: string;
+  assetId: string;
+  sha256: string;
+  path: string;
+  relativePath: string;
+}
+
+export interface ProjectWorktreeImage {
+  category: ProjectAssetCategoryId;
+  path: string;
+  relativePath: string;
+  filename: string;
+  mime: string;
+  size: number;
+  sha256: string;
+}
+
+export type ProjectAssetCategoryId = 'images' | 'audio' | 'video' | 'models' | 'documents' | 'data' | 'other';
+
+export interface ProjectWorktreeImageFile {
+  image: ProjectWorktreeImage;
+  dataUrl: string;
+}
+
+export interface ProjectWorktree {
+  path: string;
+  projectDirectory: string;
+  projectDirectoryAvailable: boolean;
+  branch: string | null;
+  head: string;
+  current: boolean;
+  detached: boolean;
+  dirty: boolean;
+  changedFiles: number;
+  locked: boolean;
+  prunable: boolean;
+}
+
+export interface ProjectWorktreeSnapshot {
+  repositoryRoot: string;
+  selectedDirectory: string;
+  projectRelativePath: string;
+  worktrees: ProjectWorktree[];
+}
+
+export type ProjectPackageManager = 'npm' | 'pnpm' | 'yarn' | 'bun';
+
+export interface ProjectDevScript {
+  name: string;
+  packageManager: ProjectPackageManager;
+  packageDirectory: string;
+}
+
+export interface ProjectDevScriptsSnapshot {
+  packageDirectory: string | null;
+  packageManager: ProjectPackageManager | null;
+  scripts: ProjectDevScript[];
+}
+
+export interface ProjectLocalhostCandidate {
+  url: string;
+  port: number;
+  httpStatus: number;
+  verifiedForWorktree: boolean;
+}
+
+export interface ProjectDevServerInfo {
+  state: 'stopped' | 'starting' | 'running' | 'failed' | 'connected';
+  url: string | null;
+  worktreePath: string | null;
+  scriptName: string | null;
+  verifiedForWorktree: boolean;
+  httpStatus: number | null;
+  error: string | null;
+  logs?: string | null;
+}
+
+export interface FinishStageFile {
+  path: string;
+  status: string;
+  includedByDefault: boolean;
+  reason: string | null;
+}
+
+export interface FinishStagePullRequest {
+  number: number;
+  url: string;
+  headBranch: string;
+  baseBranch: string;
+  headSha: string;
+}
+
+export interface FinishStagePlan {
+  planId: string;
+  branch: string;
+  repository: string;
+  pullRequest: FinishStagePullRequest | null;
+  proposedMessage: string;
+  files: FinishStageFile[];
+  blockers: string[];
+  authenticationAvailable: boolean;
+}
+
+export interface FinishStageProgress {
+  runId: string;
+  stage: string;
+  state: string;
+  detail: string;
+  completed: number;
+  total: number;
 }
 
 export interface MirrorPortrait {
@@ -56,6 +318,24 @@ export interface MirrorImageGenerator {
   modelId: string;
   providerName: string;
   modelName: string;
+}
+
+export interface QwenImageModelDiagnostic {
+  returned: boolean;
+  enabled: boolean | null;
+  acceptsText: boolean | null;
+  acceptsImage: boolean | null;
+  outputsImage: boolean | null;
+  costStatus: 'zero' | 'nonzero' | 'unknown';
+  selectable: boolean;
+  blockers: string[];
+}
+
+export interface MirrorImageGeneratorCatalog {
+  generators: MirrorImageGenerator[];
+  nvidiaConnected: boolean;
+  nvidiaImageModelCount: number;
+  qwen: QwenImageModelDiagnostic;
 }
 
 export interface MirrorAutonomyRun {
@@ -91,11 +371,45 @@ export interface MirrorMemory {
   currentPortrait: MirrorPortrait;
   portraitHistory: MirrorPortrait[];
   autonomyEnabled: boolean;
+  localAutonomyEnabled?: boolean;
+  localAutonomyIntervalMinutes?: number;
+  localAutonomyMaxAttempts?: number;
   autonomyLastAttemptAt?: number | null;
   autonomyGeneratorProviderId?: string | null;
   autonomyGeneratorModelId?: string | null;
   lastObservation: MirrorObservation | null;
   history: MirrorObservation[];
+  localEvaluations?: LocalMirrorEvaluation[];
+}
+
+export interface MirrorPersonalReflection {
+  text: string;
+  recordedAt: number;
+  sessionId: string;
+  userMessageId: string;
+  assistantMessageId: string;
+}
+
+export interface LocalMirrorEvaluation {
+  id: string;
+  kind: 'analysis' | 'comparison';
+  portraitVersionId: string;
+  comparedPortraitVersionId: string | null;
+  response: string;
+  visualEvidence?: string | null;
+  recommendation: 'maintain_current' | 'prefer_candidate' | 'experiment' | 'inconclusive' | 'undetermined';
+  identityPreservation?: 'confirmed' | 'not_confirmed' | 'undetermined' | null;
+  photorealisticStyle?: 'confirmed' | 'not_confirmed' | 'undetermined' | null;
+  evaluatedAt: number;
+  modelId: string;
+  elapsedMs: number;
+  vulkanDevice: string;
+  gpuLayers: string | null;
+  modelMemory: string | null;
+  personalityContextUsed: boolean;
+  aestheticPreferencesUsed: boolean;
+  warnings: string[];
+  personalReflection?: MirrorPersonalReflection | null;
 }
 
 export interface MirrorReadResult {
@@ -116,6 +430,89 @@ export interface MirrorImageResult {
   dataUrl: string;
 }
 
+export interface MirrorGeneratedImage extends MirrorImageResult {
+  providerId: string;
+  modelId: string;
+  sha256: string;
+}
+
+export interface LocalMirrorGeneratorStatus {
+  configured: boolean;
+  executablePath: string | null;
+  message: string;
+}
+
+export interface LocalMirrorVisionStatus {
+  configured: boolean;
+  executablePath: string | null;
+  message: string;
+}
+
+export interface LocalMirrorVisionProgress {
+  operationId: string;
+  stage: string;
+  message: string;
+}
+
+export interface LocalMirrorVisionRunResult {
+  evaluation: LocalMirrorEvaluation;
+  mirror: MirrorReadResult;
+}
+
+export interface ProjectVisualAnalysisSource {
+  filename: string;
+  mime: string;
+  size: number;
+  sha256: string;
+  role: ChatAttachmentRole;
+}
+
+export interface ProjectVisualAnalysisDelivery {
+  userMessageId: string;
+  assistantMessageId: string;
+  agentResponseMentionsAnalysis: boolean;
+  deliveredAt: number;
+}
+
+export interface ProjectVisualAnalysis {
+  schemaVersion: number;
+  analysisId: string;
+  projectId: string;
+  sessionId: string;
+  requestId: string;
+  sourceKind: 'attachments' | 'screenshot';
+  sources: ProjectVisualAnalysisSource[];
+  response: string;
+  modelId: string;
+  elapsedMs: number;
+  vulkanDevice: string;
+  gpuLayers: string | null;
+  modelMemory: string | null;
+  warnings: string[];
+  visionEvidence: string | null;
+  createdAt: number;
+  promptSha256: string;
+  deliveryMessageIds: string[];
+  deliveryEvidence: ProjectVisualAnalysisDelivery[];
+}
+
+export interface LocalMirrorGenerationProgress {
+  operationId: string;
+  stage: string;
+  message: string;
+  completed: number | null;
+  total: number | null;
+}
+
+export interface LocalMirrorGenerationResult {
+  operationId: string;
+  elapsedMs: number;
+  vulkanDevice?: string | null;
+  parameterMemory?: string | null;
+  generated: MirrorImageResult;
+  mirror: MirrorReadResult;
+}
+
 export interface MirrorObservationDraft {
   portraitVersionId: string;
   sessionId: string;
@@ -134,9 +531,10 @@ export interface MirrorGeneratedChoiceDraft {
   runId: string;
   portraitVersionId: string;
   generator: MirrorImageGenerator;
-  generationSessionId: string;
-  generationUserMessageId: string;
-  generationAssistantMessageId: string;
+  generationSessionId?: string | null;
+  generationUserMessageId?: string | null;
+  generationAssistantMessageId?: string | null;
+  generationSha256: string;
   comparisonSessionId: string;
   comparisonUserMessageId: string;
   comparisonAssistantMessageId: string;
@@ -145,16 +543,62 @@ export interface MirrorGeneratedChoiceDraft {
   decisionReason: string;
 }
 
-export type ActivityStatus = 'waiting' | 'running' | 'completed' | 'failed' | 'cancelled' | 'awaiting_authorization';
+export type ActivityStatus = 'waiting' | 'running' | 'completed' | 'failed' | 'cancelled' | 'interrupted' | 'awaiting_authorization';
 export type ActivityKind = 'tool' | 'shell' | 'command' | 'permission' | 'error' | 'operation';
+export type TaskProgressStatus = 'pending' | 'executing' | 'completed' | 'failed' | 'interrupted' | 'cancelled' | 'unconfirmed';
+export type TaskProgressMode = 'proposal' | 'committed';
+export type TaskProgressSource = 'message' | 'generic' | 'todowrite_draft' | 'todowrite' | 'combined';
+
+export interface TaskProgressStep {
+  content: string;
+  status: TaskProgressStatus;
+  subtasks?: TaskProgressSubtask[];
+}
+
+export interface TaskProgressSubtask {
+  content: string;
+  status: TaskProgressStatus;
+}
+
+export interface TaskProgressSnapshot {
+  steps: TaskProgressStep[];
+  since: number;
+  updatedAt: number | null;
+  taskProgressUpdatedAt?: number | null;
+  terminalUpdatedAt?: number | null;
+  source?: TaskProgressSource;
+  activeToolSteps?: Record<string, number>;
+  terminalOutcome?: 'succeeded' | 'failed' | 'interrupted' | 'cancelled';
+  requestId?: string;
+  diagnostics?: TaskProgressDiagnostics;
+  taskStartedAt?: number;
+  taskStartedAtSource?: 'desktop_task_start' | 'opencode_history';
+  requestStartedAt?: number;
+  requestStartedAtSource?: 'desktop_request_start' | 'opencode_user_message' | 'unknown';
+  continuation?: boolean;
+  activeStepStartedAt?: Record<string, number>;
+  durationSamplesMs?: number[];
+  lastActivityAt?: number | null;
+}
+
+export interface TaskProgressDiagnostics {
+  received: number;
+  applied: number;
+  discarded: number;
+  lastDiscardReason?: 'stale_turn' | 'stale_snapshot' | 'proposal_after_terminal' | 'invalid_snapshot' | 'duplicate';
+  lastUpdatedAt?: number;
+}
 
 export interface SessionActivity {
   id: string;
   sessionId: string;
+  requestId?: string;
+  assistantMessageId?: string;
   kind: ActivityKind;
   title: string;
   status: ActivityStatus;
   timestamp: number;
+  updatedAt?: number;
   tool?: string;
   filePath?: string;
   command?: string;
@@ -164,13 +608,168 @@ export interface SessionActivity {
   patterns?: string[];
 }
 
+export type ActivityDismissalKind = 'activity' | 'conclusion';
+
+export interface ActivityDismissal {
+  projectId: string;
+  sessionId: string;
+  recordKind: ActivityDismissalKind;
+  recordId: string;
+  dismissedAt: number;
+}
+
+export type TaskConclusionStatus = 'completed' | 'pending' | 'partially_completed' | 'failed' | 'interrupted';
+
+export interface TaskConclusionOperation {
+  id: string;
+  title: string;
+  status: ActivityStatus;
+  timestamp: number;
+  tool?: string;
+  command?: string;
+  filePath?: string;
+  detail?: string;
+}
+
+export interface TaskConclusion {
+  id: string;
+  /** In-memory isolation scope used when reconciling refreshed project/session history. */
+  projectScope?: string;
+  sessionId: string;
+  requestId: string;
+  requestIds: string[];
+  timestamp: number;
+  status: TaskConclusionStatus;
+  outcome: 'succeeded' | 'failed' | 'interrupted';
+  title: string;
+  responseMessageId?: string;
+  responseOriginal: string;
+  taskProgress?: TaskProgressSnapshot;
+  manualCompletions?: ManualTaskCompletion[];
+  durationMs?: number;
+  executionError?: string;
+  operations: TaskConclusionOperation[];
+  changes?: TaskFileChange[];
+  changesCapture?: TaskChangeCapture;
+}
+
+export type TaskChangeCaptureStatus = 'captured' | 'noChanges' | 'unavailable';
+
+export interface TaskChangeCapture {
+  status: TaskChangeCaptureStatus;
+  reason?: string;
+}
+
+export interface ManualTaskCompletion {
+  projectId: string;
+  sessionId: string;
+  requestId: string;
+  stepIndex: number;
+  stepContent: string;
+  completedAt: number;
+  observation?: string;
+  evidenceUrl?: string;
+}
+
+export interface TaskFileChange {
+  path: string;
+  kind: 'added' | 'modified' | 'removed' | 'renamed';
+  previousPath?: string;
+  before: string | null;
+  after: string | null;
+  contentEncoding?: 'base64' | null;
+}
+
+export interface TaskChangeRecord {
+  projectId: string;
+  sessionId: string;
+  requestId: string;
+  changes: TaskFileChange[];
+  captureStatus?: TaskChangeCaptureStatus;
+  captureReason?: string;
+}
+
+export interface VisualPreviewRecord {
+  previewId: string;
+  projectId: string;
+  directory: string;
+  sessionId: string;
+  sourceSessionId?: string | null;
+  requestId?: string | null;
+  assistantMessageId?: string | null;
+  contextSessionId: string;
+  responseText: string;
+  changes: TaskFileChange[];
+  changesStatus?: 'captured' | 'noChanges' | 'unavailable';
+  changesError?: string | null;
+  generatedAt: number;
+  screenshotDataUrl: string;
+  screenshotKind: 'real' | 'synthetic' | 'unavailable';
+  screenshotError?: string | null;
+  screenshotRoute?: string | null;
+  screenshotRetryAvailable?: boolean;
+  screenshotAuthRequired?: boolean;
+  captureInProgress?: boolean;
+  applied: boolean;
+  appliedAt?: number | null;
+  /** Renderer-only, task-scoped original references; never persisted in the native preview record. */
+  referenceAttachments?: ChatAttachment[];
+}
+
+export interface VisualPreviewConversationAttachment {
+  id: string;
+  filename: string;
+  mime: string;
+  size: number;
+  role: ChatAttachment['role'];
+  assetId: string | null;
+  usage: ChatAttachment['usage'] | null;
+  referenceLabel: string | null;
+  dataUrl: string | null;
+}
+
+export interface VisualPreviewConversation {
+  previewId: string;
+  submissionId: string;
+  projectId: string;
+  sourceSessionId: string | null;
+  conversationSessionId: string;
+  executionSessionId: string;
+  executionDirectory: string;
+  assetDirectory: string;
+  assetProjectId: string | null;
+  requestId: string;
+  assistantMessageId: string | null;
+  contextSessionId: string;
+  requestText: string;
+  attachments: VisualPreviewConversationAttachment[];
+  acceptedAt: number;
+  completedAt: number | null;
+  state: 'accepted' | 'processing' | 'completed' | 'failed' | 'interrupted';
+  active: boolean | null;
+  previewReady: boolean;
+  responseText: string | null;
+  messages: unknown[];
+  activities: OpenCodeRuntimeEvent[];
+  error: string | null;
+  assetLinkError: string | null;
+}
+
+export interface VisualPreviewSessionReference {
+  sessionId: string;
+  title: string;
+}
+
 /** Sanitized event projection produced by the native OpenCode SSE reader. */
 export interface OpenCodeRuntimeEvent {
   instance?: 'project' | 'personal';
   sessionId: string;
+  /** Canonical project/worktree directory bound to this native event stream. */
+  directory?: string;
   eventId: string;
   eventType: string;
   eventTimestamp?: number;
+  requestId?: string;
   messageId?: string;
   assistantMessageId?: string;
   textPartId?: string;
@@ -183,9 +782,14 @@ export interface OpenCodeRuntimeEvent {
   filePath?: string;
   command?: string;
   detail?: string;
+  detailDelta?: string;
   permissionId?: string;
   permission?: string;
   patterns?: string[];
+  taskProgress?: TaskProgressStep[];
+  taskProgressMode?: TaskProgressMode;
+  taskProgressRequestId?: string;
+  taskProgressTimingSource?: 'opencode_user_message' | 'desktop_request_start';
 }
 
-export type SessionExecutionStatus = 'idle' | 'preparing' | 'waiting_model' | 'running_tool' | 'testing' | 'awaiting_authorization' | 'processing' | 'cancelling' | 'completed' | 'failed' | 'cancelled' | 'reconnecting';
+export type SessionExecutionStatus = 'idle' | 'preparing' | 'checking_session' | 'waiting_model' | 'running' | 'running_tool' | 'testing' | 'awaiting_authorization' | 'processing' | 'cancelling' | 'completed' | 'failed' | 'cancelled' | 'interrupted' | 'reconnecting';

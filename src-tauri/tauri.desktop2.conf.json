@@ -1,0 +1,15 @@
+{
+  "$schema": "https://schema.tauri.app/config/2",
+  "productName": "Normandy Desktop 2",
+  "version": "2.0.0",
+  "identifier": "com.normandy.desktop2",
+  "build": {
+    "beforeBuildCommand": "npm run provision:opencode-v2 && npm run build:desktop2"
+  },
+  "bundle": {
+    "targets": ["nsis"],
+    "resources": {
+      "../.opencode-v2.2.5/opencode.exe": ".opencode-v2.2.5/opencode.exe"
+    }
+  }
+}

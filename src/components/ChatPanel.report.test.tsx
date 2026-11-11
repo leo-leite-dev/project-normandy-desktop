@@ -14,13 +14,13 @@ vi.mock('@tauri-apps/plugin-opener', () => ({ openUrl: openUrlMock }));
 vi.mock('@tauri-apps/plugin-clipboard-manager', () => ({ writeText: writeTextMock }));
 
 import { ChatPanel } from './ChatPanel';
-import type { ChatMessage } from '../types';
+import type { ChatMessage, SessionActivity } from '../types';
 
 const testMessages: ChatMessage[] = [
   { id: 'assistant-test-1', role: 'assistant', text: 'Resposta fictícia usada somente no teste visual.', time: '12:00' },
 ];
 
-const panelProps = { messages: testMessages, connection: 'connected' as const, sending: false, canCancel: false, error: null, onSend: vi.fn(), onCancel: vi.fn().mockResolvedValue(undefined), demoLabel: null, openReportOnMount: false, providers: [], selectedModel: null, onSelectModel: vi.fn(), executionLabel: 'Normandy pronta', executionStatus: 'idle' as const, freeMode: false };
+const panelProps = { messages: testMessages, connection: 'connected' as const, sending: false, canCancel: false, error: null, onSend: vi.fn(), onCancel: vi.fn().mockResolvedValue(undefined), demoLabel: null, openReportOnMount: false, providers: [], selectedModel: null, onSelectModel: vi.fn(), executionLabel: 'Normandy pronta', executionStatus: 'idle' as const, freeMode: false, canPrepareContinuation: false, onPrepareContinuation: vi.fn().mockResolvedValue(false) };
 
 describe('denúncia de resposta de IA', () => {
   beforeAll(() => {
@@ -109,7 +109,7 @@ describe('denúncia de resposta de IA', () => {
     isTauriMock.mockReturnValue(false);
     const browserClipboard = vi.fn().mockResolvedValue(undefined);
     Object.defineProperty(navigator, 'clipboard', { configurable: true, value: { writeText: browserClipboard } });
-    render(<ChatPanel messages={testMessages} connection="web_preview" sending={false} canCancel={false} error={null} onSend={vi.fn()} onCancel={vi.fn().mockResolvedValue(undefined)} demoLabel="PRÉVIA ISOLADA: mensagem fictícia" openReportOnMount={false} providers={[]} selectedModel={null} onSelectModel={vi.fn()} executionLabel="Prévia" executionStatus="idle" freeMode={false} />);
+    render(<ChatPanel messages={testMessages} connection="web_preview" sending={false} canCancel={false} error={null} onSend={vi.fn()} onCancel={vi.fn().mockResolvedValue(undefined)} demoLabel="PRÉVIA ISOLADA: mensagem fictícia" openReportOnMount={false} providers={[]} selectedModel={null} onSelectModel={vi.fn()} executionLabel="Prévia" executionStatus="idle" freeMode={false} canPrepareContinuation={false} onPrepareContinuation={vi.fn().mockResolvedValue(false)} />);
 
     expect(screen.getByText('PRÉVIA ISOLADA: mensagem fictícia')).toBeTruthy();
     await user.click(screen.getByRole('button', { name: 'Denunciar esta resposta da IA' }));
@@ -141,5 +141,40 @@ describe('denúncia de resposta de IA', () => {
     await user.click(screen.getByRole('button', { name: 'Cancelar execução' }));
     expect(onCancel).toHaveBeenCalledOnce();
     expect(screen.getAllByText('Executando ferramenta').length).toBeGreaterThan(0);
+  });
+
+  it('mostra o indicador animado e a última ação observável da ferramenta no chat', () => {
+    const { container } = render(<ChatPanel {...panelProps} sending executionLabel="Executando ferramenta" executionStatus="running_tool" currentActivity={{
+      id: 'tool:edit-header', sessionId: 'ses_current', kind: 'tool', title: 'Editando cabeçalho', status: 'running', timestamp: 1_000, filePath: 'src/Header.tsx', tool: 'edit',
+    }} />);
+
+    expect(screen.getByRole('status').textContent).toContain('Editando cabeçalho');
+    expect(screen.getByText('src/Header.tsx')).toBeTruthy();
+    expect(container.querySelector('.typing .spin')).toBeTruthy();
+    expect(screen.getByText('Executando ferramenta')).toBeTruthy();
+  });
+});
+
+describe('perguntas do agente no chat', () => {
+  it('exibe pergunta/opções e preserva a resposta no rascunho ao cancelar a execução', async () => {
+    const onCancel = vi.fn().mockResolvedValue(undefined);
+    const user = userEvent.setup();
+    const activity: SessionActivity = {
+      id: 'tool:question_fixture', sessionId: 'ses_question_fixture', kind: 'tool',
+      title: 'Pergunta do agente', status: 'running', timestamp: Date.now(), tool: 'question',
+      detail: JSON.stringify({ questions: [{ header: 'Layout', question: 'Qual opção prefere?', options: [{ label: 'Compacta', description: 'Menos espaço' }, { label: 'Ampla' }] }] }),
+    };
+    render(<ChatPanel {...panelProps} messages={[]} sending canCancel onCancel={onCancel} currentActivity={activity} activeSessionId={activity.sessionId} executionStatus="running_tool" />);
+
+    expect(screen.getByText('Qual opção prefere?')).toBeTruthy();
+    await user.click(screen.getByRole('button', { name: /Compacta/ }));
+    const answer = screen.getByRole('textbox', { name: 'Sua resposta' }) as HTMLTextAreaElement;
+    expect(answer.value).toContain('Compacta');
+    await user.type(answer, ' — com navegação lateral');
+    await user.click(screen.getByRole('button', { name: 'Cancelar execução para liberar a resposta' }));
+
+    expect(onCancel).toHaveBeenCalledOnce();
+    expect(screen.getByText(/resposta permanece no rascunho/)).toBeTruthy();
+    expect((screen.getByRole('textbox', { name: /Mensagem/ }) as HTMLTextAreaElement).value).toContain('Compacta');
   });
 });

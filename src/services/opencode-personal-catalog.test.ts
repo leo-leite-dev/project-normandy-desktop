@@ -19,6 +19,18 @@ describe('catálogo de modelos pessoais', () => {
     expect(providers.find((provider) => provider.id === 'opencode-go')?.models).toEqual({});
   });
 
+  it('mantém OpenAI selecionável para autenticação mesmo sem conexão nem modelos configurados', () => {
+    const providers = personalProvidersWithConfiguredModels({
+      connected: ['nvidia'],
+      all: [
+        { id: 'openai', name: 'OpenAI', models: {} },
+        { id: 'nvidia', name: 'NVIDIA', models: {} },
+      ],
+    }, { providers: [] });
+    expect(providers.map((provider) => provider.id)).toContain('openai');
+    expect(providers.find((provider) => provider.id === 'openai')?.models).toEqual({});
+  });
+
   it('só marca como gerador autônomo um modelo NVIDIA conectado/configurado com input e output visual e custo zero', () => {
     const catalog = personalProvidersWithConfiguredModels({
       connected: ['nvidia', 'openai'],

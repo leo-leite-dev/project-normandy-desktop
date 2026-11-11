@@ -1,0 +1,383 @@
+import { openCode } from './opencode';
+import type { FinishStagePlan, FinishStageProgress, ProjectDevScript, ProjectDevScriptsSnapshot, ProjectDevServerInfo, ProjectLocalhostCandidate, ProjectPackageManager, ProjectWorktree, ProjectWorktreeSnapshot } from '../types';
+
+const MAX_WORKTREES = 256;
+const MAX_PATH_LENGTH = 32_768;
+export const PROJECT_WORKTREE_SELECT_EVENT = 'normandy:project-worktree-select';
+export const PROJECT_WORKTREE_SELECT_RESULT_EVENT = 'normandy:project-worktree-select-result';
+export const PROJECT_WORKTREE_SWITCH_LOCK_EVENT = 'normandy:project-worktree-switch-lock';
+let finishStageRunning = false;
+
+export function setProjectFinishStageRunning(running: boolean): void { finishStageRunning = running; }
+export function projectFinishStageIsRunning(): boolean { return finishStageRunning; }
+
+export function normalizedDirectory(path: string): string {
+  const unified = path.replaceAll('/', '\\').replace(/\\+$/, '');
+  const withoutVerbatim = unified.startsWith('\\\\?\\UNC\\')
+    ? `\\\\${unified.slice(8)}`
+    : unified.startsWith('\\\\?\\') ? unified.slice(4) : unified;
+  return withoutVerbatim.toLocaleLowerCase();
+}
+
+const projectAssetRoots = new Map<string, string>();
+const projectAssetRootListeners = new Set<(activeDirectory: string, assetDirectory: string) => void>();
+const projectLocalhostSelections = new Map<string, ProjectDevServerInfo>();
+const projectLocalhostDrafts = new Map<string, string>();
+const LOCALHOST_SELECTION_STORAGE_PREFIX = 'normandy:localhost-selection:';
+const LOCALHOST_DRAFT_STORAGE_PREFIX = 'normandy:localhost-draft:';
+let appWorktreeSwitchLocked = false;
+const worktreeSwitchOperationLocks = new Set<string>();
+
+function announceWorktreeSwitchLock(): void {
+  const locked = appWorktreeSwitchLocked || worktreeSwitchOperationLocks.size > 0;
+  window.dispatchEvent(new CustomEvent<boolean>(PROJECT_WORKTREE_SWITCH_LOCK_EVENT, { detail: locked }));
+}
+
+export function rememberProjectAssetDirectory(activeDirectory: string, assetDirectory: string): void {
+  projectAssetRoots.set(normalizedDirectory(activeDirectory), assetDirectory);
+  for (const listener of projectAssetRootListeners) listener(activeDirectory, assetDirectory);
+}
+
+export function projectAssetDirectoryFor(activeDirectory: string): string | null {
+  return projectAssetRoots.get(normalizedDirectory(activeDirectory)) ?? null;
+}
+
+export function subscribeProjectAssetDirectory(listener: (activeDirectory: string, assetDirectory: string) => void): () => void {
+  projectAssetRootListeners.add(listener);
+  return () => projectAssetRootListeners.delete(listener);
+}
+
+export function rememberProjectLocalhostSelection(worktreeDirectory: string, server: ProjectDevServerInfo): void {
+  const key = normalizedDirectory(worktreeDirectory);
+  projectLocalhostSelections.set(key, server);
+  if (!server.url) return;
+  try { localStorage.setItem(`${LOCALHOST_SELECTION_STORAGE_PREFIX}${key}`, server.url); } catch { /* A seleção em memória ainda vale para a janela atual. */ }
+}
+
+export function projectLocalhostSelectionFor(worktreeDirectory: string): ProjectDevServerInfo | null {
+  const key = normalizedDirectory(worktreeDirectory);
+  const current = projectLocalhostSelections.get(key);
+  if (current) return current;
+  try {
+    const storedUrl = localStorage.getItem(`${LOCALHOST_SELECTION_STORAGE_PREFIX}${key}`);
+    if (!storedUrl || !isSafeStoredLoopbackUrl(storedUrl)) return null;
+    return { state: 'starting', url: storedUrl, worktreePath: null, scriptName: null, verifiedForWorktree: false, httpStatus: null, error: null };
+  } catch { return null; }
+}
+
+export function clearProjectLocalhostSelection(worktreeDirectory: string): void {
+  const key = normalizedDirectory(worktreeDirectory);
+  projectLocalhostSelections.delete(key);
+  try { localStorage.removeItem(`${LOCALHOST_SELECTION_STORAGE_PREFIX}${key}`); } catch { /* Ignora storage indisponível. */ }
+}
+
+export function rememberProjectLocalhostDraft(worktreeDirectory: string, url: string): void {
+  const key = normalizedDirectory(worktreeDirectory);
+  if (url.trim() && isSafeStoredLoopbackUrl(url.trim())) {
+    projectLocalhostDrafts.set(key, url.trim());
+    try { localStorage.setItem(`${LOCALHOST_DRAFT_STORAGE_PREFIX}${key}`, url.trim()); } catch { /* A seleção em memória ainda vale para a janela atual. */ }
+  } else {
+    projectLocalhostDrafts.delete(key);
+    try { localStorage.removeItem(`${LOCALHOST_DRAFT_STORAGE_PREFIX}${key}`); } catch { /* Ignora storage indisponível. */ }
+  }
+}
+
+export function projectLocalhostDraftFor(worktreeDirectory: string): string | null {
+  const key = normalizedDirectory(worktreeDirectory);
+  const current = projectLocalhostDrafts.get(key);
+  if (current) return current;
+  try {
+    const storedUrl = localStorage.getItem(`${LOCALHOST_DRAFT_STORAGE_PREFIX}${key}`);
+    return storedUrl && isSafeStoredLoopbackUrl(storedUrl) ? storedUrl : null;
+  } catch { return null; }
+}
+
+export function clearProjectLocalhostDraft(worktreeDirectory: string): void {
+  const key = normalizedDirectory(worktreeDirectory);
+  projectLocalhostDrafts.delete(key);
+  try { localStorage.removeItem(`${LOCALHOST_DRAFT_STORAGE_PREFIX}${key}`); } catch { /* Ignora storage indisponível. */ }
+}
+
+export function projectLocalhostUrlFor(worktreeDirectory: string): string | null {
+  return projectLocalhostDraftFor(worktreeDirectory) ?? projectLocalhostSelectionFor(worktreeDirectory)?.url ?? null;
+}
+
+function isSafeStoredLoopbackUrl(value: string): boolean {
+  try {
+    const url = new URL(value);
+    const host = url.hostname.toLocaleLowerCase();
+    const loopback = host === 'localhost' || host === '[::1]' || /^127(?:\.\d{1,3}){3}$/.test(host);
+    return ['http:', 'https:'].includes(url.protocol) && loopback && !url.username && !url.password
+      && !url.search && !url.hash && Boolean(url.port || url.protocol === 'http:' || url.protocol === 'https:');
+  } catch { return false; }
+}
+
+function record(value: unknown): Record<string, unknown> | null {
+  return value !== null && typeof value === 'object' && !Array.isArray(value)
+    ? value as Record<string, unknown>
+    : null;
+}
+
+export function parseFinishStagePlan(value: unknown): FinishStagePlan {
+  const item = record(value);
+  const pullRequest = item?.['pullRequest'];
+  const pr = pullRequest === null ? null : record(pullRequest);
+  const files = item?.['files'];
+  const blockers = item?.['blockers'];
+  if (!item || typeof item['planId'] !== 'string' || item['planId'].length > 128
+    || typeof item['branch'] !== 'string' || item['branch'].length > 512 || /[\u0000-\u001f]/.test(item['branch'])
+    || typeof item['repository'] !== 'string' || !/^[A-Za-z0-9_.-]+\/[A-Za-z0-9_.-]+$/.test(item['repository'])
+    || typeof item['proposedMessage'] !== 'string' || item['proposedMessage'].length > 120
+    || typeof item['authenticationAvailable'] !== 'boolean'
+    || !Array.isArray(files) || files.length > 300 || !Array.isArray(blockers) || blockers.length > 32
+    || blockers.some((blocker) => typeof blocker !== 'string' || blocker.length > 1000)) {
+    throw new Error('O plano de finalização retornado pelo aplicativo está malformado.');
+  }
+  let parsedPr: FinishStagePlan['pullRequest'] = null;
+  if (pullRequest !== null) {
+    if (!pr || typeof pr['number'] !== 'number' || !Number.isSafeInteger(pr['number']) || pr['number'] < 1
+      || typeof pr['url'] !== 'string' || pr['url'].length > 2048
+      || typeof pr['headBranch'] !== 'string' || pr['headBranch'] !== item['branch'] || pr['baseBranch'] !== 'main'
+      || typeof pr['headSha'] !== 'string' || !/^[a-f0-9]{40,64}$/i.test(pr['headSha'])) {
+      throw new Error('Os dados do Pull Request retornados pelo aplicativo estão malformados.');
+    }
+    try {
+      const prUrl = new URL(pr['url']);
+      if (prUrl.protocol !== 'https:' || prUrl.hostname !== 'github.com' || prUrl.username || prUrl.password || prUrl.port || prUrl.search || prUrl.hash) throw new Error();
+      if (prUrl.pathname.toLocaleLowerCase() !== `/${item['repository']}/pull/${pr['number']}`.toLocaleLowerCase()) throw new Error();
+    } catch { throw new Error('O link do Pull Request retornado pelo aplicativo não é seguro.'); }
+    parsedPr = { number: pr['number'], url: pr['url'], headBranch: pr['headBranch'], baseBranch: pr['baseBranch'], headSha: pr['headSha'] };
+  }
+  const parsedFiles = files.map((file) => {
+    const entry = record(file);
+    if (!entry || typeof entry['path'] !== 'string' || entry['path'].length < 1 || entry['path'].length > MAX_PATH_LENGTH
+      || /[\u0000-\u001f]/.test(entry['path']) || entry['path'].startsWith('/') || /^[A-Za-z]:/.test(entry['path'])
+      || entry['path'].split(/[\\/]/).some((part) => part === '' || part === '.' || part === '..')
+      || typeof entry['status'] !== 'string' || typeof entry['includedByDefault'] !== 'boolean'
+      || !(entry['reason'] === null || (typeof entry['reason'] === 'string' && entry['reason'].length <= 1000))) {
+      throw new Error('Um arquivo do plano de finalização está malformado.');
+    }
+    return { path: entry['path'], status: entry['status'], includedByDefault: entry['includedByDefault'], reason: entry['reason'] as string | null };
+  });
+  return {
+    planId: item['planId'], branch: item['branch'], repository: item['repository'], pullRequest: parsedPr,
+    proposedMessage: item['proposedMessage'], files: parsedFiles, blockers: blockers as string[],
+    authenticationAvailable: item['authenticationAvailable'],
+  };
+}
+
+export function parseFinishStageProgress(value: unknown): FinishStageProgress {
+  const item = record(value);
+  if (!item || typeof item['runId'] !== 'string' || item['runId'].length > 128
+    || typeof item['stage'] !== 'string' || item['stage'].length > 64
+    || typeof item['state'] !== 'string' || !['running', 'completed', 'failed'].includes(item['state'])
+    || typeof item['detail'] !== 'string' || item['detail'].length > 2000
+    || typeof item['completed'] !== 'number' || !Number.isInteger(item['completed']) || item['completed'] < 0 || item['completed'] > 6
+    || typeof item['total'] !== 'number' || item['total'] !== 6) {
+    throw new Error('O progresso de finalização retornado pelo aplicativo está malformado.');
+  }
+  return { runId: item['runId'], stage: item['stage'], state: item['state'], detail: item['detail'], completed: item['completed'], total: item['total'] };
+}
+
+function pathString(value: unknown): string | null {
+  return typeof value === 'string' && value.trim().length > 0 && value.length <= MAX_PATH_LENGTH ? value : null;
+}
+
+function parseWorktree(value: unknown): ProjectWorktree | null {
+  const item = record(value);
+  if (!item) return null;
+  const path = pathString(item['path']);
+  const projectDirectory = pathString(item['projectDirectory']);
+  const branch = item['branch'];
+  const head = item['head'];
+  const changedFiles = item['changedFiles'];
+  const prunable = item['prunable'];
+  if (!path || !projectDirectory
+    || !(branch === null || (typeof branch === 'string' && branch.length <= 1_024))
+    || typeof head !== 'string' || !(prunable === true && head === '' || /^(?:[a-f0-9]{40}|[a-f0-9]{64})$/i.test(head))
+    || typeof changedFiles !== 'number' || !Number.isSafeInteger(changedFiles) || changedFiles < 0 || changedFiles > 1_000_000
+    || typeof item['projectDirectoryAvailable'] !== 'boolean'
+    || typeof item['current'] !== 'boolean' || typeof item['detached'] !== 'boolean' || typeof item['dirty'] !== 'boolean'
+    || typeof item['locked'] !== 'boolean' || typeof item['prunable'] !== 'boolean') return null;
+  return {
+    path,
+    projectDirectory,
+    projectDirectoryAvailable: item['projectDirectoryAvailable'],
+    branch,
+    head,
+    current: item['current'],
+    detached: item['detached'],
+    dirty: item['dirty'],
+    changedFiles,
+    locked: item['locked'],
+    prunable: prunable as boolean,
+  };
+}
+
+export function parseProjectWorktreeSnapshot(value: unknown): ProjectWorktreeSnapshot {
+  const snapshot = record(value);
+  const repositoryRoot = pathString(snapshot?.['repositoryRoot']);
+  const selectedDirectory = pathString(snapshot?.['selectedDirectory']);
+  const projectRelativePath = snapshot?.['projectRelativePath'];
+  const worktreesValue = snapshot?.['worktrees'];
+  if (!snapshot || !repositoryRoot || !selectedDirectory || typeof projectRelativePath !== 'string'
+    || projectRelativePath.length > MAX_PATH_LENGTH || !Array.isArray(worktreesValue)
+    || worktreesValue.length === 0 || worktreesValue.length > MAX_WORKTREES) {
+    throw new Error('O Git retornou um inventário de worktrees inválido.');
+  }
+  const worktrees = worktreesValue.map(parseWorktree);
+  if (worktrees.some((worktree) => worktree === null) || worktrees.filter((worktree) => worktree?.current).length !== 1) {
+    throw new Error('O inventário de worktrees está incompleto ou não identifica uma worktree ativa única.');
+  }
+  const parsed = worktrees as ProjectWorktree[];
+  if (!parsed.some((worktree) => worktree.current && normalizedDirectory(worktree.projectDirectory) === normalizedDirectory(selectedDirectory))) {
+    throw new Error('A worktree ativa retornada pelo Git não corresponde ao diretório selecionado.');
+  }
+  return { repositoryRoot, selectedDirectory, projectRelativePath, worktrees: parsed };
+}
+
+export function confirmWorktreeSwitch(
+  current: ProjectWorktree,
+  target: ProjectWorktree,
+  confirm: (message: string) => boolean,
+): boolean {
+  if (!current.dirty && !target.dirty) return true;
+  const details = [
+    current.dirty ? `A worktree atual tem ${current.changedFiles} arquivo(s) com alterações locais.` : '',
+    target.dirty ? `A worktree de destino tem ${target.changedFiles} arquivo(s) com alterações locais.` : '',
+  ].filter(Boolean).join('\n');
+  return confirm(`${details}\n\nTrocar de worktree não descarta nem move alterações e não altera branches. A sessão ativa será desmarcada. Deseja continuar?`);
+}
+
+const packageManagers = new Set<ProjectPackageManager>(['npm', 'pnpm', 'yarn', 'bun']);
+
+function parseDevScript(value: unknown): ProjectDevScript | null {
+  const item = record(value);
+  const name = item?.['name'];
+  const packageManager = item?.['packageManager'];
+  const packageDirectory = pathString(item?.['packageDirectory']);
+  if (!item || typeof name !== 'string' || !/^(?:dev|start|serve|preview|start:dev|dev:server|start:local)$/.test(name)
+    || typeof packageManager !== 'string' || !packageManagers.has(packageManager as ProjectPackageManager) || !packageDirectory) return null;
+  return { name, packageManager: packageManager as ProjectPackageManager, packageDirectory };
+}
+
+export function parseProjectDevScripts(value: unknown): ProjectDevScriptsSnapshot {
+  const snapshot = record(value);
+  const packageDirectory = snapshot?.['packageDirectory'] === null ? null : pathString(snapshot?.['packageDirectory']);
+  const packageManager = snapshot?.['packageManager'] === null ? null : snapshot?.['packageManager'];
+  const scripts = snapshot?.['scripts'];
+  if (!snapshot || (snapshot['packageDirectory'] !== null && !packageDirectory)
+    || (packageManager !== null && (typeof packageManager !== 'string' || !packageManagers.has(packageManager as ProjectPackageManager)))
+    || !Array.isArray(scripts) || scripts.length > 32) throw new Error('A lista de scripts localhost do projeto está malformada.');
+  const parsed = scripts.map(parseDevScript);
+  if (parsed.some((script) => script === null)) throw new Error('Um script localhost retornado pelo projeto é inválido.');
+  return { packageDirectory, packageManager: packageManager as ProjectPackageManager | null, scripts: parsed as ProjectDevScript[] };
+}
+
+function parseServerInfo(value: unknown): ProjectDevServerInfo {
+  const item = record(value);
+  const allowedStates = new Set<ProjectDevServerInfo['state']>(['stopped', 'starting', 'running', 'failed', 'connected']);
+  const state = item?.['state'];
+  const url = item?.['url'];
+  const worktreePath = item?.['worktreePath'];
+  const scriptName = item?.['scriptName'];
+  const httpStatus = item?.['httpStatus'];
+  const error = item?.['error'];
+  const logs = item?.['logs'] ?? null;
+  if (!item || typeof state !== 'string' || !allowedStates.has(state as ProjectDevServerInfo['state'])
+    || !(url === null || (typeof url === 'string' && url.length <= 2048))
+    || !(worktreePath === null || pathString(worktreePath))
+    || !(scriptName === null || (typeof scriptName === 'string' && /^(?:dev|start|serve|preview|start:dev|dev:server|start:local)$/.test(scriptName)))
+    || typeof item['verifiedForWorktree'] !== 'boolean'
+    || !(httpStatus === null || (typeof httpStatus === 'number' && Number.isInteger(httpStatus) && httpStatus >= 100 && httpStatus <= 599))
+     || !(error === null || (typeof error === 'string' && error.length <= 2_000))
+     || !(logs === null || (typeof logs === 'string' && logs.length <= 2_000))) {
+    throw new Error('O estado do servidor localhost retornado pelo aplicativo está malformado.');
+  }
+  return {
+    state: state as ProjectDevServerInfo['state'], url: url as string | null, worktreePath: worktreePath as string | null,
+    scriptName: scriptName as string | null, verifiedForWorktree: item['verifiedForWorktree'],
+    httpStatus: httpStatus as number | null, error: error as string | null, logs: logs as string | null,
+  };
+}
+
+function parseLocalhostCandidate(value: unknown): ProjectLocalhostCandidate | null {
+  const item = record(value);
+  if (!item || typeof item['url'] !== 'string' || item['url'].length > 2048
+    || typeof item['port'] !== 'number' || !Number.isInteger(item['port']) || item['port'] < 1 || item['port'] > 65_535
+    || typeof item['httpStatus'] !== 'number' || !Number.isInteger(item['httpStatus']) || item['httpStatus'] < 100 || item['httpStatus'] > 599
+    || typeof item['verifiedForWorktree'] !== 'boolean') return null;
+  return { url: item['url'], port: item['port'], httpStatus: item['httpStatus'], verifiedForWorktree: item['verifiedForWorktree'] };
+}
+
+export const projectEnvironment = {
+  async finishStagePlan(directory: string): Promise<FinishStagePlan> {
+    return parseFinishStagePlan(await openCode.projectFinishStagePlan(directory));
+  },
+  finishStageRun: (planId: string, message: string, selectedFiles: string[], acknowledgeRemoteWorkflows: boolean): Promise<void> =>
+    openCode.projectFinishStageRun(planId, message, selectedFiles, acknowledgeRemoteWorkflows),
+  async worktrees(directory: string): Promise<ProjectWorktreeSnapshot> {
+    return parseProjectWorktreeSnapshot(await openCode.projectWorktrees(directory));
+  },
+  async devScripts(directory: string): Promise<ProjectDevScriptsSnapshot> {
+    return parseProjectDevScripts(await openCode.projectDevScripts(directory));
+  },
+  async localhostCandidates(directory: string, excludeUrl: string | null = null): Promise<ProjectLocalhostCandidate[]> {
+    const value: unknown = await openCode.projectLocalhostCandidates(directory, excludeUrl);
+    if (!Array.isArray(value) || value.length > 64) throw new Error('A lista de servidores localhost está malformada.');
+    const candidates = value.map(parseLocalhostCandidate);
+    if (candidates.some((candidate) => candidate === null)) throw new Error('Um servidor localhost detectado tem dados inválidos.');
+    return candidates as ProjectLocalhostCandidate[];
+  },
+  async devServerStatus(directory: string): Promise<ProjectDevServerInfo> {
+    return parseServerInfo(await openCode.projectDevServerStatus(directory));
+  },
+  captureScreenshot: (directory: string, url: string, route: string, page: string, date: string, phase: 'antes' | 'depois', interactiveAuth = false): Promise<void> =>
+    openCode.projectScreenshotCapture(directory, url, route, page, date, phase, interactiveAuth),
+  compareScreenshots: (directory: string, page: string, date: string): Promise<void> =>
+    openCode.projectScreenshotCompare(directory, page, date),
+  async startDevServer(directory: string, scriptName: string, excludeUrl: string | null = null): Promise<ProjectDevServerInfo> {
+    return parseServerInfo(await openCode.projectDevServerStart(directory, scriptName, excludeUrl));
+  },
+  async connectLocalhost(directory: string, url: string): Promise<ProjectDevServerInfo> {
+    return parseServerInfo(await openCode.projectLocalhostConnect(directory, url));
+  },
+  openLocalhost: (url: string): Promise<void> => openCode.projectLocalhostOpen(url),
+  stopDevServer: (directory: string): Promise<void> => openCode.projectDevServerStop(directory),
+};
+
+export function requestProjectWorktreeSelection(projectDirectory: string): Promise<void> {
+  const requestId = crypto.randomUUID();
+  return new Promise<void>((resolve, reject) => {
+    let timeoutId = 0;
+    const finish = (error?: Error) => {
+      window.clearTimeout(timeoutId);
+      window.removeEventListener(PROJECT_WORKTREE_SELECT_RESULT_EVENT, onResult);
+      if (error) reject(error); else resolve();
+    };
+    const onResult = (event: Event) => {
+      const detail = (event as CustomEvent<{ requestId?: unknown; error?: unknown }>).detail;
+      if (detail?.requestId !== requestId) return;
+      finish(typeof detail.error === 'string' ? new Error(detail.error) : undefined);
+    };
+    window.addEventListener(PROJECT_WORKTREE_SELECT_RESULT_EVENT, onResult);
+    timeoutId = window.setTimeout(() => finish(new Error('A troca de worktree não foi confirmada pela janela do projeto.')), 15_000);
+    window.dispatchEvent(new CustomEvent(PROJECT_WORKTREE_SELECT_EVENT, { detail: { requestId, projectDirectory } }));
+  });
+}
+
+export function publishProjectWorktreeSwitchLock(locked: boolean): void {
+  appWorktreeSwitchLocked = locked;
+  announceWorktreeSwitchLock();
+}
+
+export function publishProjectWorktreeSwitchOperationLock(operationId: string, locked: boolean): void {
+  if (!operationId) return;
+  if (locked) worktreeSwitchOperationLocks.add(operationId);
+  else worktreeSwitchOperationLocks.delete(operationId);
+  announceWorktreeSwitchLock();
+}
+
+export function projectWorktreeSwitchIsLocked(): boolean {
+  return appWorktreeSwitchLocked || worktreeSwitchOperationLocks.size > 0;
+}

@@ -14,6 +14,7 @@ const forbiddenMarkers = [
   'MENSAGEM FICTÍCIA DE TESTE VISUAL',
   'PRÉVIA ISOLADA',
   'TESTE VISUAL —',
+  'native-test-project',
 ];
 
 for (const bundle of bundles) {

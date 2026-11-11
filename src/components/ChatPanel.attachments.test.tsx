@@ -1,8 +1,13 @@
 // @vitest-environment jsdom
-import { cleanup, fireEvent, render, screen, waitFor } from '@testing-library/react';
+import { act, cleanup, fireEvent, render, screen, waitFor, within } from '@testing-library/react';
 import { afterEach, beforeEach, describe, expect, it, vi } from 'vitest';
+const { invokeMock, isTauriMock } = vi.hoisted(() => ({ invokeMock: vi.fn(), isTauriMock: vi.fn(() => true) }));
+vi.mock('@tauri-apps/api/core', () => ({ invoke: invokeMock, isTauri: isTauriMock }));
 import { ChatPanel } from './ChatPanel';
+import { PROJECT_ASSET_PATH_USE_EVENT, projectAssetScopeKey } from '../services/project-assets';
 import type { Provider } from '../services/opencode';
+import { CONTINUATION_PROMPT } from '../services/opencode-events';
+import type { ChatAttachment } from '../types';
 
 const providers: Provider[] = [{ id: 'vision-provider', name: 'Vision', models: {
   'vision-model': { id: 'vision-model', capabilities: { input: { image: true, text: true } } },
@@ -14,20 +19,102 @@ const baseProps = {
   demoLabel: null, openReportOnMount: false, providers,
   selectedModel: { providerID: 'vision-provider', modelID: 'vision-model' }, onSelectModel: vi.fn(),
   executionLabel: 'Normandy pronta', executionStatus: 'idle' as const, freeMode: false,
+  canPrepareContinuation: false, onPrepareContinuation: vi.fn().mockResolvedValue(false),
 };
 
-function pngFile(name: string): File {
-  const bytes = new Uint8Array([0x89, 0x50, 0x4e, 0x47, 0x0d, 0x0a, 0x1a, 0x0a, 1, 2]);
+function pngFile(name: string, marker = 1): File {
+  const bytes = new Uint8Array([0x89, 0x50, 0x4e, 0x47, 0x0d, 0x0a, 0x1a, 0x0a, marker, 2]);
   const file = new File([bytes], name, { type: 'image/png' });
   Object.defineProperty(file, 'arrayBuffer', { value: async () => bytes.slice().buffer });
   return file;
 }
 
+function worktreeSnapshot(directory: string) {
+  return {
+    repositoryRoot: directory, selectedDirectory: directory, projectRelativePath: '',
+    worktrees: [{ path: directory, projectDirectory: directory, projectDirectoryAvailable: true,
+      branch: 'feature', head: '1'.repeat(40), current: true, detached: false, dirty: false, changedFiles: 0, locked: false, prunable: false }],
+  };
+}
+
+function fillVisualRoute(route = '/test-page') {
+  fireEvent.change(screen.getByRole('textbox', { name: 'Rota da página' }), { target: { value: route } });
+}
+
 describe('anexos e comparação visual', () => {
   beforeEach(() => {
     Object.defineProperty(HTMLElement.prototype, 'scrollTo', { configurable: true, value: vi.fn() });
+    invokeMock.mockReset();
+    isTauriMock.mockReturnValue(true);
+    invokeMock.mockImplementation(async (command: string, args?: { directory?: string; attachment?: { filename: string; mime: string; size: number } }) => {
+      if (command === 'project_worktrees') return worktreeSnapshot(args?.directory ?? 'C:/work/site');
+      if (command === 'project_asset_import' && args?.attachment) {
+        const assetId = 'a'.repeat(64);
+        return { assetId, profileId: 'project', projectId: 'project-hash', filename: args.attachment.filename, mime: args.attachment.mime, size: args.attachment.size, sha256: assetId, addedAt: 1, available: true, fileAvailable: true, referenceCount: 0, exports: [] };
+      }
+      if (command === 'project_asset_read') return { asset: { assetId: 'a'.repeat(64), profileId: 'project', projectId: 'project-hash', filename: 'asset.png', mime: 'image/png', size: 4, sha256: 'a'.repeat(64), addedAt: 1, available: true, fileAvailable: true, referenceCount: 0, exports: [] }, dataUrl: 'data:image/png;base64,AAAA' };
+      throw new Error(`unexpected command ${command}`);
+    });
   });
-  afterEach(() => { cleanup(); vi.clearAllMocks(); });
+  afterEach(() => { cleanup(); vi.clearAllMocks(); isTauriMock.mockReturnValue(true); });
+
+  it('prepara para o OpenCode somente o caminho e SHA verificados da worktree ativa', async () => {
+    const scope = projectAssetScopeKey({ directory: 'C:/repo', personal: false });
+    render(<ChatPanel {...baseProps} assetDirectory="C:/repo" />);
+    const draft = screen.getByRole('textbox', { name: 'Mensagem' }) as HTMLTextAreaElement;
+    fireEvent.change(draft, { target: { value: 'Abra o arquivo copiado.' } });
+    await waitFor(() => expect(invokeMock).toHaveBeenCalledWith('project_worktrees', { directory: 'C:/repo' }));
+
+    window.dispatchEvent(new CustomEvent(PROJECT_ASSET_PATH_USE_EVENT, { detail: {
+      projectId: scope, worktreeDirectory: 'C:/repo', filename: 'track.wav', assetId: 'b'.repeat(64), sha256: 'b'.repeat(64),
+      absolutePath: 'C:/repo/src/assets/audio/track.wav', relativePath: 'src/assets/audio/track.wav',
+    } }));
+
+    await waitFor(() => expect(draft.value).toContain('C:/repo/src/assets/audio/track.wav'));
+    expect(draft.value).toContain('track.wav');
+    expect(draft.value).toContain('SHA-256: ' + 'b'.repeat(64));
+    act(() => window.dispatchEvent(new CustomEvent(PROJECT_ASSET_PATH_USE_EVENT, { detail: {
+      projectId: scope, worktreeDirectory: 'C:/repo-worktrees/other', filename: 'wrong.wav', assetId: 'c'.repeat(64), sha256: 'c'.repeat(64),
+      absolutePath: 'C:/repo-worktrees/other/other.wav', relativePath: 'other.wav',
+    } })));
+    await waitFor(() => expect(draft.value).toContain('track.wav'));
+    expect(draft.value).not.toContain('wrong.wav');
+  });
+
+  it('diferencia visualmente mensagens Mudar visual pendentes, aceitas, concluídas e falhas', () => {
+    render(<ChatPanel {...baseProps} messages={[
+      { id: 'pending', role: 'user', text: 'Pedido pendente', time: '10:00', workMode: 'visual', deliveryState: 'pending' },
+      { id: 'accepted', role: 'user', text: 'Pedido aceito', time: '10:01', workMode: 'visual', deliveryState: 'accepted' },
+      { id: 'completed', role: 'user', text: 'Pedido concluído', time: '10:02', workMode: 'visual', deliveryState: 'completed' },
+      { id: 'failed', role: 'user', text: 'Pedido falhou', time: '10:03', workMode: 'visual', deliveryState: 'failed' },
+    ]} />);
+
+    expect(screen.getByText('Aguardando aceite do OpenCode…')).toBeTruthy();
+    expect(screen.getByText('Aceita pelo OpenCode · execução preservada')).toBeTruthy();
+    expect(screen.getByText('Concluída')).toBeTruthy();
+    expect(screen.getByText('Falhou após o aceite · não será reenviada automaticamente')).toBeTruthy();
+  });
+
+  it('redimensiona a área de escrita com arraste e teclado', () => {
+    render(<ChatPanel {...baseProps} />);
+    const handle = screen.getByRole('separator', { name: 'Ajustar altura da área de escrita' });
+    const textarea = screen.getByRole('textbox', { name: 'Mensagem' });
+    const initialHeight = Number(handle.getAttribute('aria-valuenow'));
+
+    fireEvent.keyDown(handle, { key: 'ArrowUp' });
+    expect(Number(handle.getAttribute('aria-valuenow'))).toBe(initialHeight + 20);
+    expect(textarea.getAttribute('style')).toContain(`height: ${initialHeight + 20}px`);
+
+    const dispatchPointerEvent = (type: string, clientY: number) => {
+      const event = new Event(type, { bubbles: true });
+      Object.defineProperties(event, { pointerId: { value: 1 }, clientY: { value: clientY } });
+      fireEvent(handle, event);
+    };
+    dispatchPointerEvent('pointerdown', 200);
+    dispatchPointerEvent('pointermove', 160);
+    expect(Number(handle.getAttribute('aria-valuenow'))).toBe(initialHeight + 60);
+    dispatchPointerEvent('pointerup', 160);
+  });
 
   it('mantém a comparação visual disponível ao lado do anexo simples', () => {
     render(<ChatPanel {...baseProps} />);
@@ -39,12 +126,392 @@ describe('anexos e comparação visual', () => {
     expect((screen.getByRole('button', { name: 'Enviar mensagem' }) as HTMLButtonElement).disabled).toBe(true);
   });
 
+  it('no modo Mudar visual salva uma imagem nova nos Assets do Projeto e a seleciona como referência do envio', async () => {
+    const assetId = 'a'.repeat(64);
+    invokeMock.mockImplementation(async (command: string) => {
+      if (command === 'project_worktrees') return worktreeSnapshot('C:/work/site');
+      if (command === 'project_asset_import') return {
+        assetId, profileId: 'project', projectId: 'project-hash', filename: 'nova.png', mime: 'image/png',
+        size: 10, sha256: assetId, addedAt: 1, available: true, fileAvailable: true, referenceCount: 0, exports: [],
+      };
+      throw new Error(`unexpected command ${command}`);
+    });
+    const onSend = vi.fn().mockResolvedValue(true);
+    render(<ChatPanel {...baseProps} workMode="visual" assetDirectory="C:/work/site" onSend={onSend} />);
+    expect(screen.queryByRole('button', { name: /Anexo simples/ })).toBeNull();
+    expect(screen.queryByRole('button', { name: /Comparar visual/ })).toBeNull();
+    expect(screen.getByText('OBJETIVO')).toBeTruthy();
+    expect(screen.getByText('Como quero que fique')).toBeTruthy();
+    fireEvent.change(screen.getByLabelText('Selecionar imagens OBJETIVO'), { target: { files: [pngFile('nova.png')] } });
+
+    expect(await screen.findByText('REFERÊNCIA VISUAL')).toBeTruthy();
+    expect(invokeMock).toHaveBeenCalledWith('project_asset_import', expect.objectContaining({
+      directory: 'C:/work/site',
+      attachment: expect.objectContaining({ filename: 'nova.png', role: 'reference', usage: 'visual_reference' }),
+    }));
+    fireEvent.change(screen.getByLabelText('Mensagem'), { target: { value: 'Aplique esta referência visual.' } });
+    fillVisualRoute('/guest-room');
+    fireEvent.click(screen.getByRole('button', { name: 'Enviar mensagem' }));
+    await waitFor(() => expect(onSend).toHaveBeenCalledWith(
+      'Aplique esta referência visual.',
+      [expect.objectContaining({
+        filename: 'nova.png', role: 'reference', usage: 'visual_reference', assetId,
+        dataUrl: 'data:image/png;base64,iVBORw0KGgoBAg==',
+      })],
+      expect.any(Function), 'visual', null, '/guest-room',
+    ));
+  });
+
+  it('adiciona várias imagens sem substituir, preserva ordem e rótulos no envio multimodal', async () => {
+    const ids: Record<string, string> = { 'layout.png': '1'.repeat(64), 'menu.png': '2'.repeat(64), 'player.png': '3'.repeat(64) };
+    invokeMock.mockImplementation(async (command: string, args?: { attachment?: { filename: string; mime: string; size: number } }) => {
+      if (command === 'project_worktrees') return worktreeSnapshot('C:/work/site');
+      if (command === 'project_asset_import' && args?.attachment) {
+        const assetId = ids[args.attachment.filename] ?? 'f'.repeat(64);
+        return { assetId, profileId: 'project', projectId: 'project-hash', filename: args.attachment.filename, mime: args.attachment.mime, size: args.attachment.size, sha256: assetId, addedAt: 1, available: true, fileAvailable: true, referenceCount: 0, exports: [] };
+      }
+      throw new Error(`unexpected command ${command}`);
+    });
+    const onSend = vi.fn().mockResolvedValue(true);
+    render(<ChatPanel {...baseProps} workMode="visual" assetDirectory="C:/work/site" onSend={onSend} />);
+    const picker = screen.getByLabelText('Selecionar imagens OBJETIVO');
+
+    fireEvent.change(picker, { target: { files: [pngFile('layout.png', 1), pngFile('menu.png', 2)] } });
+    expect(await screen.findByText('layout.png')).toBeTruthy();
+    expect(screen.getByText('menu.png')).toBeTruthy();
+    fireEvent.change(screen.getByLabelText('Rótulo opcional para layout.png'), { target: { value: 'Layout geral' } });
+    fireEvent.change(screen.getByLabelText('Rótulo opcional para menu.png'), { target: { value: 'Menu' } });
+
+    fireEvent.click(screen.getByRole('button', { name: 'Ampliar layout.png' }));
+    expect(screen.getByRole('dialog', { name: 'Visualização de layout.png' })).toBeTruthy();
+    fireEvent.click(screen.getByRole('button', { name: 'Fechar visualização' }));
+    fireEvent.click(screen.getByRole('button', { name: 'Remover menu.png' }));
+    expect(screen.queryByText('menu.png')).toBeNull();
+
+    fireEvent.change(picker, { target: { files: [pngFile('player.png', 3)] } });
+    expect(await screen.findByText('player.png')).toBeTruthy();
+    fireEvent.change(screen.getByLabelText('Rótulo opcional para player.png'), { target: { value: 'Player' } });
+    expect(screen.getByText('2 de 5 imagens · 20 B de 8.0 MiB')).toBeTruthy();
+    fireEvent.change(screen.getByLabelText('Mensagem'), { target: { value: 'Implemente as referências na ordem.' } });
+    fillVisualRoute('/dj/painel');
+    fireEvent.click(screen.getByRole('button', { name: 'Enviar mensagem' }));
+
+    await waitFor(() => expect(onSend).toHaveBeenCalledOnce());
+    const outgoing = onSend.mock.calls[0]?.[1] as ChatAttachment[];
+    expect(outgoing.map(({ filename, referenceLabel, role, usage }) => ({ filename, referenceLabel, role, usage }))).toEqual([
+      { filename: 'layout.png', referenceLabel: 'Layout geral', role: 'reference', usage: 'visual_reference' },
+      { filename: 'player.png', referenceLabel: 'Player', role: 'reference', usage: 'visual_reference' },
+    ]);
+    expect(outgoing.map((attachment) => attachment.assetId)).toEqual([ids['layout.png'], ids['player.png']]);
+    expect(invokeMock.mock.calls.filter(([command]) => command === 'project_asset_import')).toHaveLength(3);
+  });
+
+  it('adiciona em lote imagens arrastadas e coladas no card OBJETIVO', async () => {
+    invokeMock.mockImplementation(async (command: string, args?: { attachment?: { filename: string; mime: string; size: number } }) => {
+      if (command === 'project_worktrees') return worktreeSnapshot('C:/work/site');
+      if (command === 'project_asset_import' && args?.attachment) {
+        const firstCharacter = ({ 'drop.png': '4', 'drop-two.png': '5', 'paste.png': '6', 'paste-two.png': '7' } as Record<string, string>)[args.attachment.filename] ?? '8';
+        const assetId = firstCharacter.repeat(64);
+        return { assetId, profileId: 'project', projectId: 'project-hash', filename: args.attachment.filename, mime: args.attachment.mime, size: args.attachment.size, sha256: assetId, addedAt: 1, available: true, fileAvailable: true, referenceCount: 0, exports: [] };
+      }
+      throw new Error(`unexpected command ${command}`);
+    });
+    render(<ChatPanel {...baseProps} workMode="visual" assetDirectory="C:/work/site" />);
+    const card = screen.getByText('OBJETIVO').closest('.comparison-card')!;
+    fireEvent.drop(card, { dataTransfer: { files: [pngFile('drop.png', 4), pngFile('drop-two.png', 5)] } });
+    expect(await screen.findByText('drop-two.png')).toBeTruthy();
+    fireEvent.paste(screen.getByLabelText('Mensagem'), { clipboardData: { items: [
+      { kind: 'file', type: 'image/png', getAsFile: () => pngFile('paste.png', 6) },
+      { kind: 'file', type: 'image/png', getAsFile: () => pngFile('paste-two.png', 7) },
+    ] } });
+    expect(await screen.findByText('paste-two.png')).toBeTruthy();
+    expect(screen.getByText((_, element) => element?.classList.contains('objective-reference__summary') === true)?.textContent).toContain('4 de 5 imagens');
+    expect(invokeMock.mock.calls.filter(([command]) => command === 'project_asset_import')).toHaveLength(4);
+  });
+
+  it('informa limites de quantidade e tamanho sem importar ou descartar imagens parcialmente', async () => {
+    render(<ChatPanel {...baseProps} workMode="visual" assetDirectory="C:/work/site" />);
+    const picker = screen.getByLabelText('Selecionar imagens OBJETIVO');
+    fireEvent.change(picker, { target: { files: Array.from({ length: 6 }, (_, index) => pngFile(`count-${index}.png`, index + 1)) } });
+    expect((await screen.findByRole('alert')).textContent).toContain('até 5 imagens');
+    expect(invokeMock).not.toHaveBeenCalledWith('project_asset_import', expect.anything());
+
+    const largeA = new File([new Uint8Array(4_500_000)], 'large-a.png', { type: 'image/png' });
+    const largeB = new File([new Uint8Array(4_500_000)], 'large-b.png', { type: 'image/png' });
+    fireEvent.change(picker, { target: { files: [largeA, largeB] } });
+    expect((await screen.findByRole('alert')).textContent).toContain('limite total de 8.0 MiB');
+    expect(screen.getByText((_, element) => element?.classList.contains('objective-reference__summary') === true)?.textContent).toContain('0 de 5 imagens');
+    expect(invokeMock).not.toHaveBeenCalledWith('project_asset_import', expect.anything());
+  });
+
+  it('mantém visíveis as referências já importadas quando a importação seguinte falha', async () => {
+    invokeMock.mockImplementation(async (command: string, args?: { attachment?: { filename: string; mime: string; size: number } }) => {
+      if (command === 'project_worktrees') return worktreeSnapshot('C:/work/site');
+      if (command === 'project_asset_import' && args?.attachment?.filename === 'second.png') throw new Error('falha simulada ao importar second.png');
+      if (command === 'project_asset_import' && args?.attachment) {
+        const assetId = 'a'.repeat(64);
+        return { assetId, profileId: 'project', projectId: 'project-hash', filename: args.attachment.filename, mime: args.attachment.mime, size: args.attachment.size, sha256: assetId, addedAt: 1, available: true, fileAvailable: true, referenceCount: 0, exports: [] };
+      }
+      throw new Error(`unexpected command ${command}`);
+    });
+    render(<ChatPanel {...baseProps} workMode="visual" assetDirectory="C:/work/site" />);
+    fireEvent.change(screen.getByLabelText('Selecionar imagens OBJETIVO'), { target: { files: [pngFile('first.png', 1), pngFile('second.png', 2)] } });
+
+    expect((await screen.findByRole('alert')).textContent).toContain('1 imagem(ns) já foram adicionadas');
+    expect(screen.getByText('first.png')).toBeTruthy();
+    expect(screen.queryByText('second.png')).toBeNull();
+    expect(screen.getByText((_, element) => element?.classList.contains('objective-reference__summary') === true)?.textContent).toContain('1 de 5 imagens');
+  });
+
+  it('em Mudar visual, Usar seleciona o asset existente sem novo import e envia seus bytes como referência', async () => {
+    const assetId = 'b'.repeat(64);
+    const scope = 'project:c:\\work\\site';
+    const attachment = {
+      id: assetId, filename: 'existente.png', mime: 'image/png', size: 4,
+      dataUrl: 'data:image/png;base64,AAAA', role: null, usage: 'exact_asset' as const,
+      assetId, assetProfileId: 'project' as const, assetProjectId: 'project-hash', assetScope: scope,
+    };
+    const onSend = vi.fn().mockResolvedValue(true);
+    render(<ChatPanel {...baseProps} workMode="visual" assetDirectory="C:/work/site" onSend={onSend} />);
+    window.dispatchEvent(new CustomEvent('normandy:project-asset-reuse', {
+      detail: { personal: false, projectId: scope, attachment },
+    }));
+    expect(await screen.findByText('REFERÊNCIA VISUAL')).toBeTruthy();
+    expect(screen.getByText('existente.png')).toBeTruthy();
+    expect(invokeMock).not.toHaveBeenCalledWith('project_asset_import', expect.anything());
+    expect(invokeMock).not.toHaveBeenCalledWith('project_asset_read', expect.anything());
+    fireEvent.change(screen.getByLabelText('Mensagem'), { target: { value: 'Use a referência existente.' } });
+    fillVisualRoute('/guest-room');
+    fireEvent.click(screen.getByRole('button', { name: 'Enviar mensagem' }));
+    await waitFor(() => expect(onSend).toHaveBeenCalledWith(
+      'Use a referência existente.',
+      [expect.objectContaining({ role: 'reference', usage: 'visual_reference', assetId, dataUrl: 'data:image/png;base64,AAAA' })],
+      expect.any(Function), 'visual', null, '/guest-room',
+    ));
+  });
+
+  it('adiciona vários assets pelo botão Usar sem substituir referências existentes', async () => {
+    const scope = 'project:c:\\work\\site';
+    const makeAsset = (id: string, filename: string) => ({
+      id, filename, mime: 'image/png', size: 4, dataUrl: 'data:image/png;base64,AAAA', role: null,
+      usage: 'exact_asset' as const, assetId: id, assetProfileId: 'project' as const,
+      assetProjectId: 'project-hash', assetScope: scope,
+    });
+    const onSend = vi.fn().mockResolvedValue(true);
+    render(<ChatPanel {...baseProps} workMode="visual" assetDirectory="C:/work/site" onSend={onSend} />);
+
+    const references = [makeAsset('6'.repeat(64), 'layout.png'), makeAsset('7'.repeat(64), 'menu.png')];
+    for (const attachment of references) {
+      window.dispatchEvent(new CustomEvent('normandy:project-asset-reuse', { detail: { personal: false, projectId: scope, attachment } }));
+      expect(await screen.findByText(attachment.filename)).toBeTruthy();
+      fireEvent.change(screen.getByLabelText(`Rótulo opcional para ${attachment.filename}`), { target: { value: attachment.filename === 'layout.png' ? 'Layout geral' : 'Menu' } });
+    }
+    window.dispatchEvent(new CustomEvent('normandy:project-asset-reuse', { detail: { personal: false, projectId: scope, attachment: references[0] } }));
+    await waitFor(() => expect(screen.getByText((_, element) => element?.classList.contains('objective-reference__summary') === true)?.textContent).toContain('2 de 5 imagens'));
+    expect(invokeMock).not.toHaveBeenCalledWith('project_asset_import', expect.anything());
+    expect(invokeMock).not.toHaveBeenCalledWith('project_asset_read', expect.anything());
+    fireEvent.change(screen.getByLabelText('Mensagem'), { target: { value: 'Use os assets selecionados na ordem.' } });
+    fillVisualRoute('/dj/painel');
+    fireEvent.click(screen.getByRole('button', { name: 'Enviar mensagem' }));
+    await waitFor(() => expect(onSend).toHaveBeenCalledOnce());
+    const outgoing = onSend.mock.calls[0]?.[1] as ChatAttachment[];
+    expect(outgoing.map(({ filename, referenceLabel, assetId }) => [filename, referenceLabel, assetId])).toEqual([
+      ['layout.png', 'Layout geral', '6'.repeat(64)], ['menu.png', 'Menu', '7'.repeat(64)],
+    ]);
+  });
+
+  it('abre Mudar visual ao selecionar uma imagem existente da worktree na seção Assets', async () => {
+    const assetId = 'c'.repeat(64);
+    const scope = 'project:c:\\work\\site';
+    const onWorkModeChange = vi.fn();
+    const attachment: ChatAttachment = {
+      id: assetId, filename: 'worktree-image.png', mime: 'image/png', size: 4, dataUrl: 'data:image/png;base64,AAAA',
+      role: 'reference', usage: 'visual_reference', visualAssetIntent: 'visual_reference', assetId,
+      assetProfileId: 'project', assetProjectId: 'project-hash', assetScope: scope,
+    };
+    const view = render(<ChatPanel {...baseProps} assetDirectory="C:/work/site" onWorkModeChange={onWorkModeChange} />);
+
+    window.dispatchEvent(new CustomEvent('normandy:project-asset-reuse', {
+      detail: { personal: false, projectId: scope, attachment, targetWorkMode: 'visual' },
+    }));
+
+    await waitFor(() => expect(onWorkModeChange).toHaveBeenCalledWith('visual'));
+    view.rerender(<ChatPanel {...baseProps} assetDirectory="C:/work/site" workMode="visual" onWorkModeChange={onWorkModeChange} />);
+    expect(await screen.findByText('worktree-image.png')).toBeTruthy();
+    expect(screen.getByRole('button', { name: 'Referência visual' })).toHaveProperty('ariaPressed', 'true');
+  });
+
+  it('permite remover a referência ativa do card OBJETIVO', async () => {
+    const assetId = 'f'.repeat(64);
+    const scope = 'project:c:\\work\\site';
+    const attachment = {
+      id: assetId, filename: 'objetivo.png', mime: 'image/png', size: 4,
+      dataUrl: 'data:image/png;base64,AAAA', role: null, usage: 'exact_asset' as const,
+      assetId, assetProfileId: 'project' as const, assetProjectId: 'project-hash', assetScope: scope,
+    };
+    render(<ChatPanel {...baseProps} workMode="visual" assetDirectory="C:/work/site" />);
+    window.dispatchEvent(new CustomEvent('normandy:project-asset-reuse', { detail: { personal: false, projectId: scope, attachment } }));
+    expect(await screen.findByText('objetivo.png')).toBeTruthy();
+    fireEvent.click(screen.getByRole('button', { name: 'Remover objetivo.png' }));
+    expect(screen.queryByText('objetivo.png')).toBeNull();
+    expect(screen.getByText('Como quero que fique')).toBeTruthy();
+  });
+
+  it('Analisar visual salva a imagem nova e envia os bytes ao modelo pelo caminho normal do chat', async () => {
+    const assetId = 'c'.repeat(64);
+    invokeMock.mockImplementation(async (command: string) => {
+      if (command === 'project_worktrees') return worktreeSnapshot('C:/work/site');
+      if (command === 'project_asset_import') return {
+        assetId, profileId: 'project', projectId: 'project-hash', filename: 'consulta.png', mime: 'image/png',
+        size: 10, sha256: assetId, addedAt: 1, available: true, fileAvailable: true, referenceCount: 0, exports: [],
+      };
+      throw new Error(`unexpected command ${command}`);
+    });
+    const onSend = vi.fn().mockResolvedValue(true);
+    const onAnalyzeVisual = vi.fn();
+    render(<ChatPanel {...baseProps} workMode="visual_analysis" assetDirectory="C:/work/site" onAnalyzeVisual={onAnalyzeVisual} onSend={onSend} />);
+    expect(screen.getByRole('button', { name: 'Analisar visual' }).getAttribute('aria-pressed')).toBe('true');
+    fireEvent.change(screen.getByLabelText('Selecionar anexos'), { target: { files: [pngFile('consulta.png')] } });
+
+    expect(await screen.findByText('REFERÊNCIA VISUAL')).toBeTruthy();
+    expect(screen.getByRole('button', { name: 'Analisar com Qwen local' })).toBeTruthy();
+    fireEvent.change(screen.getByLabelText('Mensagem'), { target: { value: 'Descreva esta imagem e responda se há um botão azul.' } });
+    fireEvent.click(screen.getByRole('button', { name: 'Enviar mensagem' }));
+    await waitFor(() => expect(onSend).toHaveBeenCalledWith(
+      'Descreva esta imagem e responda se há um botão azul.',
+      [expect.objectContaining({ filename: 'consulta.png', role: 'reference', usage: 'visual_reference', assetId, dataUrl: 'data:image/png;base64,iVBORw0KGgoBAg==' })],
+      expect.any(Function), 'visual_analysis',
+    ));
+    expect(onAnalyzeVisual).not.toHaveBeenCalled();
+  });
+
+  it('Analisar visual aceita Usar de Assets sem reimportar e mantém o asset vinculado', async () => {
+    const assetId = 'd'.repeat(64);
+    const scope = 'project:c:\\work\\site';
+    const attachment = {
+      id: assetId, filename: 'existente.png', mime: 'image/png', size: 4,
+      dataUrl: 'data:image/png;base64,AAAA', role: null, usage: 'exact_asset' as const,
+      assetId, assetProfileId: 'project' as const, assetProjectId: 'project-hash', assetScope: scope,
+    };
+    const onSend = vi.fn().mockResolvedValue(true);
+    render(<ChatPanel {...baseProps} workMode="visual_analysis" assetDirectory="C:/work/site" onSend={onSend} />);
+    window.dispatchEvent(new CustomEvent('normandy:project-asset-reuse', { detail: { personal: false, projectId: scope, attachment } }));
+    expect(await screen.findByText('REFERÊNCIA VISUAL')).toBeTruthy();
+    fireEvent.change(screen.getByLabelText('Mensagem'), { target: { value: 'Compare a composição e descreva o texto.' } });
+    fireEvent.click(screen.getByRole('button', { name: 'Enviar mensagem' }));
+    await waitFor(() => expect(onSend).toHaveBeenCalledWith(
+      'Compare a composição e descreva o texto.',
+      [expect.objectContaining({ role: 'reference', usage: 'visual_reference', assetId, dataUrl: 'data:image/png;base64,AAAA' })],
+      expect.any(Function), 'visual_analysis',
+    ));
+    expect(invokeMock).not.toHaveBeenCalledWith('project_asset_import', expect.anything());
+    expect(invokeMock).not.toHaveBeenCalledWith('project_asset_read', expect.anything());
+  });
+
+  it('transfere uma referência da mensagem de análise para Mudar visual sem substituir o asset original', async () => {
+    const assetId = 'e'.repeat(64);
+    const asset = { assetId, profileId: 'project' as const, projectId: 'project-hash', filename: 'consulta.png', mime: 'image/png', size: 4, sha256: assetId, addedAt: 1, available: true, fileAvailable: true, referenceCount: 1, exports: [] };
+    invokeMock.mockImplementation(async (command: string) => {
+      if (command === 'project_worktrees') return worktreeSnapshot('C:/work/site');
+      if (command === 'project_asset_read') return { asset, dataUrl: 'data:image/png;base64,AAAA' };
+      throw new Error(`unexpected command ${command}`);
+    });
+    const selectedMode = vi.fn();
+    const previousMessage = {
+      id: 'analysis-user-message', sessionId: 'ses_project', role: 'user' as const,
+      text: 'Descreva esta imagem.', time: '10:00', workMode: 'visual_analysis' as const,
+      attachments: [{ id: assetId, filename: asset.filename, mime: asset.mime, size: 4, dataUrl: 'data:image/png;base64,AAAA', role: 'reference' as const, usage: 'visual_reference' as const, assetId, referenceLabel: 'Layout geral' }],
+    };
+    const view = render(<ChatPanel {...baseProps} messages={[previousMessage]} workMode="visual_analysis" assetDirectory="C:/work/site" onWorkModeChange={selectedMode} />);
+    fireEvent.click(screen.getByRole('button', { name: 'Usar no Mudar visual' }));
+
+    await waitFor(() => expect(selectedMode).toHaveBeenCalledWith('visual'));
+    view.rerender(<ChatPanel {...baseProps} messages={[previousMessage]} workMode="visual" assetDirectory="C:/work/site" onWorkModeChange={selectedMode} />);
+    expect(await screen.findByText('REFERÊNCIA VISUAL')).toBeTruthy();
+    expect(invokeMock).toHaveBeenCalledWith('project_asset_read', { directory: 'C:/work/site', assetId });
+    expect(screen.getByText('consulta.png')).toBeTruthy();
+    expect((screen.getByLabelText('Rótulo opcional para consulta.png') as HTMLInputElement).value).toBe('Layout geral');
+  });
+
+  it('mostra a resposta textual do agente no chat mesmo junto a uma falha de prévia', () => {
+    const answer = 'Ajustei o contraste do cabeçalho e mantive a tipografia da referência.';
+    render(<ChatPanel {...baseProps} error="A captura Playwright encontrou vite-error-overlay." messages={[
+      { id: 'visual-user', role: 'user', text: 'Ajuste a tela.', time: '10:00', workMode: 'visual' },
+      { id: 'visual-assistant', role: 'assistant', text: answer, time: '10:01', final: true },
+    ]} />);
+
+    expect(screen.getByText(answer)).toBeTruthy();
+    expect(screen.getByRole('alert').textContent).toContain('vite-error-overlay');
+  });
+
+  it('mantém o compositor limpo após aceite mesmo se a execução terminar com falha', async () => {
+    let resolveSend: ((success: boolean) => void) | undefined;
+    const onSend = vi.fn((_text: string, _attachments: ChatAttachment[], onSubmitted?: () => void) => {
+      onSubmitted?.();
+      return new Promise<boolean>((resolve) => { resolveSend = resolve; });
+    });
+    render(<ChatPanel {...baseProps} onSend={onSend} />);
+    fireEvent.change(screen.getByLabelText('Selecionar anexos'), { target: { files: [pngFile('retry.png')] } });
+    await waitFor(() => expect(screen.getByText('retry.png')).toBeTruthy());
+    fireEvent.change(screen.getByLabelText('Mensagem'), { target: { value: 'Descreva esta referência.' } });
+    fireEvent.click(screen.getByRole('button', { name: 'Enviar mensagem' }));
+    await waitFor(() => expect((screen.getByLabelText('Mensagem') as HTMLTextAreaElement).value).toBe(''));
+
+    await act(async () => { resolveSend?.(false); });
+    expect((screen.getByLabelText('Mensagem') as HTMLTextAreaElement).value).toBe('');
+    expect(screen.queryByText('retry.png')).toBeNull();
+    expect(onSend).toHaveBeenCalledOnce();
+  });
+
+  it('inclui no envio apenas a análise local preparada para os bytes anexados', async () => {
+    const record = {
+      schemaVersion: 1, analysisId: 'visual-ui-test', projectId: 'c'.repeat(64), sessionId: 'ses_project', requestId: 'visual-ui-test', sourceKind: 'attachments' as const,
+      sources: [{ filename: 'detalhe.png', mime: 'image/png', size: 10, sha256: 'a'.repeat(64), role: null }],
+      response: 'Observações comprováveis: um círculo azul.', modelId: 'Qwen3-VL-2B-Instruct-Q4_K_M', elapsedMs: 250, vulkanDevice: 'Vulkan0', gpuLayers: '29/29', modelMemory: null, warnings: [], visionEvidence: 'mtmd batch encoding done in 42 ms', createdAt: 1, promptSha256: 'b'.repeat(64), deliveryMessageIds: [], deliveryEvidence: [],
+    };
+    let analysisResult = record;
+    const onAnalyzeVisual = vi.fn().mockImplementation(async (_attachments: ChatAttachment[], _sourceKind: string, analysisId: string) => {
+      analysisResult = { ...record, analysisId };
+      return analysisResult;
+    });
+    const onSend = vi.fn().mockResolvedValue(true);
+    render(<ChatPanel {...baseProps} activeSessionId="ses_project" onAnalyzeVisual={onAnalyzeVisual} onSend={onSend} />);
+    fireEvent.change(screen.getByLabelText('Selecionar anexos'), { target: { files: [pngFile('detalhe.png')] } });
+    await waitFor(() => expect(screen.getByText('detalhe.png')).toBeTruthy());
+    fireEvent.click(screen.getByRole('button', { name: 'Analisar com Qwen local' }));
+    await waitFor(() => expect(screen.getByText(analysisResult.response)).toBeTruthy());
+    expect(screen.getByText(/Visão confirmada: mtmd batch encoding done in 42 ms/)).toBeTruthy();
+    expect(screen.getByText('Analisada')).toBeTruthy();
+    fireEvent.change(screen.getByLabelText('Mensagem'), { target: { value: 'Ajuste a tela conforme o anexo.' } });
+    fireEvent.click(screen.getByRole('button', { name: 'Enviar mensagem' }));
+    await waitFor(() => expect(onSend).toHaveBeenCalledWith(
+      'Ajuste a tela conforme o anexo.',
+      [expect.objectContaining({ filename: 'detalhe.png', usage: 'exact_asset' })],
+      expect.any(Function),
+      'general',
+      analysisResult,
+    ));
+  });
+
+  it('marca os anexos como falha quando a análise local é recusada e preserva o rascunho', async () => {
+    const onAnalyzeVisual = vi.fn().mockRejectedValue(new Error('O runtime não registrou a codificação das imagens no projector visual (mtmd).'));
+    const onSend = vi.fn().mockResolvedValue(true);
+    render(<ChatPanel {...baseProps} activeSessionId="ses_project" onAnalyzeVisual={onAnalyzeVisual} onSend={onSend} />);
+    fireEvent.change(screen.getByLabelText('Selecionar anexos'), { target: { files: [pngFile('falha.png')] } });
+    await waitFor(() => expect(screen.getByText('falha.png')).toBeTruthy());
+    fireEvent.click(screen.getByRole('button', { name: 'Analisar com Qwen local' }));
+    await waitFor(() => expect(screen.getByText(/codificação das imagens no projector visual/)).toBeTruthy());
+    expect(screen.getByText('Falha na análise')).toBeTruthy();
+    expect(screen.getByText('falha.png')).toBeTruthy();
+    expect(onSend).not.toHaveBeenCalled();
+  });
+
   it('habilita o envio pessoal quando a instância isolada está conectada', async () => {
     const onSend = vi.fn().mockResolvedValue(true);
     render(<ChatPanel {...baseProps} freeMode onSend={onSend} />);
     fireEvent.change(screen.getByLabelText('Mensagem'), { target: { value: 'Olá, Normandy' } });
     fireEvent.click(screen.getByRole('button', { name: 'Enviar mensagem' }));
-    await waitFor(() => expect(onSend).toHaveBeenCalledWith('Olá, Normandy', []));
+    await waitFor(() => expect(onSend).toHaveBeenCalledWith('Olá, Normandy', [], expect.any(Function), 'general'));
     expect(screen.getByText(/Instância, sessões, instruções e autenticação próprias/)).toBeTruthy();
   });
 
@@ -54,16 +521,42 @@ describe('anexos e comparação visual', () => {
     expect(screen.getByText('Selecione um modelo pessoal', { selector: '.composer__footer span' })).toBeTruthy();
   });
 
-  it('mostra o provider no nome do modelo e encaminha providerID/modelID sem alterar o ID', () => {
+  it('mostra o provider no menu de modelos e encaminha providerID/modelID sem alterar o ID', () => {
     const onSelectModel = vi.fn();
     render(<ChatPanel {...baseProps} freeMode selectedModel={null} onSelectModel={onSelectModel} providers={[{
       id: 'vercel', name: 'Vercel', models: {
         'openai/gpt-6-luna-fast': { id: 'openai/gpt-6-luna-fast', name: 'GPT-6 Luna (Fast)' },
       },
     }]} />);
+    fireEvent.click(screen.getByRole('button', { name: /Modelo da conversa/ }));
     expect(screen.getByRole('group', { name: 'Vercel · vercel' })).toBeTruthy();
-    fireEvent.change(screen.getByLabelText('MODELO DA CONVERSA'), { target: { value: 'vercel/openai/gpt-6-luna-fast' } });
+    fireEvent.change(screen.getByRole('combobox', { name: 'Filtrar modelos por texto' }), { target: { value: 'gpt-6-luna-fast' } });
+    fireEvent.click(screen.getByRole('option', { name: /GPT-6 Luna \(Fast\).*Vercel.*vercel/ }));
     expect(onSelectModel).toHaveBeenCalledWith({ providerID: 'vercel', modelID: 'openai/gpt-6-luna-fast' });
+  });
+
+  it('filtra por nome/ID do modelo e provedor sem perder a opção que já está selecionada', () => {
+    const onSelectModel = vi.fn();
+    render(<ChatPanel {...baseProps} onSelectModel={onSelectModel} selectedModel={{ providerID: 'openai', modelID: 'gpt-4o' }} providers={[
+      { id: 'openai', name: 'OpenAI', models: {
+        'gpt-4o': { id: 'gpt-4o', name: 'GPT-4o' },
+        'gpt-6-luna-fast': { id: 'gpt-6-luna-fast', name: 'GPT-6 Luna Fast' },
+      } },
+      { id: 'anthropic', name: 'Anthropic', models: { 'claude-sonnet': { id: 'claude-sonnet', name: 'Claude Sonnet' } } },
+    ]} />);
+
+    fireEvent.click(screen.getByRole('button', { name: /Modelo da conversa/ }));
+    fireEvent.change(screen.getByRole('combobox', { name: 'Filtrar modelos por texto' }), { target: { value: 'luna fast' } });
+    expect(screen.getByRole('option', { name: /GPT-6 Luna Fast.*OpenAI.*openai/ })).toBeTruthy();
+    expect(screen.getByRole('button', { name: 'Modelo da conversa: GPT-4o · openai' })).toBeTruthy();
+    fireEvent.click(screen.getByRole('option', { name: /GPT-6 Luna Fast.*OpenAI.*openai/ }));
+    expect(onSelectModel).toHaveBeenCalledWith({ providerID: 'openai', modelID: 'gpt-6-luna-fast' });
+
+    fireEvent.click(screen.getByRole('button', { name: /Modelo da conversa/ }));
+    fireEvent.change(screen.getByRole('combobox', { name: 'Filtrar modelos por texto' }), { target: { value: 'anthropic' } });
+    expect(screen.getByRole('option', { name: /Claude Sonnet.*Anthropic.*anthropic/ })).toBeTruthy();
+    fireEvent.change(screen.getByRole('combobox', { name: 'Filtrar modelos por texto' }), { target: { value: 'modelo-inexistente' } });
+    expect(screen.getByRole('status').textContent).toContain('Nenhum modelo corresponde ao filtro.');
   });
 
   it('bloqueia um modelo pessoal retido no estado quando já não existe no catálogo configurado', () => {
@@ -74,6 +567,22 @@ describe('anexos e comparação visual', () => {
     expect(screen.getByText(/não está configurado no perfil pessoal/)).toBeTruthy();
   });
 
+  it('prepara continuação explícita sem reenviar o prompt anterior', async () => {
+    const onSend = vi.fn().mockResolvedValue(true);
+    const onPrepareContinuation = vi.fn().mockResolvedValue(true);
+    render(<ChatPanel {...baseProps} onSend={onSend} canPrepareContinuation onPrepareContinuation={onPrepareContinuation} />);
+    fireEvent.change(screen.getByLabelText('Mensagem'), { target: { value: 'executar o comando original' } });
+    fireEvent.click(screen.getByRole('button', { name: 'Preparar continuação' }));
+    await waitFor(() => expect((screen.getByLabelText('Mensagem') as HTMLTextAreaElement).value).toBe(CONTINUATION_PROMPT));
+    fireEvent.click(screen.getByRole('button', { name: 'Restaurar rascunho anterior' }));
+    expect((screen.getByLabelText('Mensagem') as HTMLTextAreaElement).value).toBe('executar o comando original');
+    fireEvent.click(screen.getByRole('button', { name: 'Preparar continuação' }));
+    await waitFor(() => expect((screen.getByLabelText('Mensagem') as HTMLTextAreaElement).value).toBe(CONTINUATION_PROMPT));
+    fireEvent.click(screen.getByRole('button', { name: 'Enviar mensagem' }));
+    await waitFor(() => expect(onSend).toHaveBeenCalledWith(CONTINUATION_PROMPT, [], expect.any(Function), 'general'));
+    expect(onSend).not.toHaveBeenCalledWith('executar o comando original', expect.anything(), expect.anything());
+  });
+
   it('seleciona um anexo simples, exibe nome/tamanho e inclui-o na mensagem enviada', async () => {
     const onSend = vi.fn().mockResolvedValue(true);
     render(<ChatPanel {...baseProps} onSend={onSend} />);
@@ -82,11 +591,12 @@ describe('anexos e comparação visual', () => {
     fireEvent.change(screen.getByLabelText('Mensagem'), { target: { value: 'Analise esta tela' } });
     fireEvent.click(screen.getByRole('button', { name: 'Enviar mensagem' }));
     await waitFor(() => expect(onSend).toHaveBeenCalledOnce());
-    const [text, attachments] = onSend.mock.calls[0] as [string, Array<{ filename: string; dataUrl: string; role: string | null }>];
+    const [text, attachments] = onSend.mock.calls[0] as [string, Array<{ filename: string; dataUrl: string; role: string | null; usage?: string }>];
     expect(text).toBe('Analise esta tela');
     expect(attachments[0]?.filename).toBe('tela-atual.png');
     expect(attachments[0]?.dataUrl.startsWith('data:image/png;base64,')).toBe(true);
     expect(attachments[0]?.role).toBeNull();
+    expect(attachments[0]?.usage).toBe('exact_asset');
   });
 
   it('preserva texto e imagem ao falhar o envio', async () => {
@@ -101,6 +611,46 @@ describe('anexos e comparação visual', () => {
     expect(screen.getByText('preservar.png')).toBeTruthy();
   });
 
+  it('limpa o prompt enviado quando a espera falha, preservando o rascunho apenas se não houve aceitação', async () => {
+    const onSend = vi.fn(async (_text: string, _attachments: ChatAttachment[], onSubmitted?: () => void) => {
+      onSubmitted?.();
+      return false;
+    });
+    render(<ChatPanel {...baseProps} onSend={onSend} />);
+    fireEvent.change(screen.getByLabelText('Mensagem'), { target: { value: 'continuar após envio aceito' } });
+    fireEvent.click(screen.getByRole('button', { name: 'Enviar mensagem' }));
+    await waitFor(() => expect(onSend).toHaveBeenCalledOnce());
+    expect((screen.getByLabelText('Mensagem') as HTMLTextAreaElement).value).toBe('');
+  });
+
+  it('limpa texto e referência no aceite, sem esperar a conclusão da tarefa', async () => {
+    let finishExecution: ((success: boolean) => void) | undefined;
+    const onSend = vi.fn((_text: string, _attachments: ChatAttachment[], onSubmitted?: () => void) => {
+      const execution = new Promise<boolean>((resolve) => { finishExecution = resolve; });
+      onSubmitted?.();
+      return execution;
+    });
+    const assetId = '9'.repeat(64);
+    const scope = 'project:c:\\work\\site';
+    const attachment = {
+      id: assetId, filename: 'accepted.png', mime: 'image/png', size: 4,
+      dataUrl: 'data:image/png;base64,AAAA', role: null, usage: 'exact_asset' as const,
+      assetId, assetProfileId: 'project' as const, assetProjectId: 'project-hash', assetScope: scope,
+    };
+    render(<ChatPanel {...baseProps} workMode="visual" assetDirectory="C:/work/site" onSend={onSend} />);
+    window.dispatchEvent(new CustomEvent('normandy:project-asset-reuse', { detail: { personal: false, projectId: scope, attachment } }));
+    await waitFor(() => expect(screen.getByText('accepted.png')).toBeTruthy());
+    fireEvent.change(screen.getByLabelText('Mensagem'), { target: { value: 'Pergunta aceita pelo servidor' } });
+    fillVisualRoute('/guest-room');
+    fireEvent.click(screen.getByRole('button', { name: 'Enviar mensagem' }));
+
+    await waitFor(() => expect((screen.getByLabelText('Mensagem') as HTMLTextAreaElement).value).toBe(''));
+    expect(screen.queryByText('accepted.png')).toBeNull();
+    expect((onSend.mock.calls[0]?.[1] as ChatAttachment[])[0]).toMatchObject({ assetId, role: 'reference', usage: 'visual_reference' });
+    expect(onSend).toHaveBeenCalledOnce();
+    await act(async () => { finishExecution?.(true); });
+  });
+
   it('envia os cartões de comparação com papéis Atual e Objetivo explícitos', async () => {
     const onSend = vi.fn().mockResolvedValue(true);
     render(<ChatPanel {...baseProps} onSend={onSend} />);
@@ -112,10 +662,78 @@ describe('anexos e comparação visual', () => {
     fireEvent.change(screen.getByLabelText('Mensagem'), { target: { value: 'Compare a interface' } });
     fireEvent.click(screen.getByRole('button', { name: 'Enviar mensagem' }));
     await waitFor(() => expect(onSend).toHaveBeenCalledOnce());
-    const [, attachments] = onSend.mock.calls[0] as [string, Array<{ filename: string; role: string | null }>];
+    const [, attachments] = onSend.mock.calls[0] as [string, Array<{ filename: string; role: string | null; usage?: string }>];
     expect(attachments.map(({ filename, role }) => [filename, role])).toEqual([
       ['atual.png', 'current'], ['objetivo.png', 'target'],
     ]);
+    expect(attachments.map(({ usage }) => usage)).toEqual(['visual_reference', 'visual_reference']);
+  });
+
+  it('registra as duas imagens do Objetivo no projeto e preserva a escolha explícita por assetId', async () => {
+    let importIndex = 0;
+    invokeMock.mockImplementation(async (command: string) => {
+      if (command === 'project_worktrees') return {
+        repositoryRoot: 'C:/repo', selectedDirectory: 'C:/repo-worktrees/feature', projectRelativePath: '',
+        worktrees: [{ path: 'C:/repo-worktrees/feature', projectDirectory: 'C:/repo-worktrees/feature', projectDirectoryAvailable: true,
+          branch: 'feature', head: '1'.repeat(40), current: true, detached: false, dirty: false, changedFiles: 0, locked: false, prunable: false }],
+      };
+      if (command === 'project_asset_import') {
+        importIndex += 1;
+        const assetId = (importIndex === 1 ? 'a' : 'b').repeat(64);
+        return { assetId, profileId: 'project', projectId: 'repo-hash', filename: 'duplicate.png', mime: 'image/png', size: 10, sha256: assetId, addedAt: importIndex, available: true, fileAvailable: true, referenceCount: 0, exports: [] };
+      }
+      throw new Error(`unexpected command ${command}`);
+    });
+    const onSend = vi.fn().mockResolvedValue(true);
+    const worktree = 'C:/repo-worktrees/feature';
+    render(<ChatPanel {...baseProps} workMode="visual" assetDirectory={worktree} onSend={onSend} />);
+    fireEvent.change(screen.getByLabelText('Selecionar imagens OBJETIVO'), { target: { files: [pngFile('duplicate.png', 1), pngFile('duplicate.png', 2)] } });
+    await waitFor(() => expect(importIndex).toBe(2));
+    expect(await screen.findAllByText('duplicate.png')).toHaveLength(2);
+    const imageImports = invokeMock.mock.calls.filter(([command]) => command === 'project_asset_import');
+    expect(imageImports).toHaveLength(2);
+    expect(imageImports.every(([, args]) => args?.directory === 'C:/repo')).toBe(true);
+
+    const intentGroups = screen.getAllByRole('group', { name: 'Uso no Mudar visual para duplicate.png' });
+    fireEvent.click(within(intentGroups[1]!).getByRole('button', { name: 'Usar no projeto' }));
+    fireEvent.change(screen.getByLabelText('Mensagem'), { target: { value: 'Aplique a imagem selecionada.' } });
+    fillVisualRoute('/guest-room');
+    fireEvent.click(screen.getByRole('button', { name: 'Enviar mensagem' }));
+
+    await waitFor(() => expect(onSend).toHaveBeenCalledOnce());
+    const sentAttachments = onSend.mock.calls[0]?.[1] as ChatAttachment[];
+    expect(sentAttachments.map((item) => item.assetId)).toEqual(['a'.repeat(64), 'b'.repeat(64)]);
+    expect(sentAttachments.map((item) => item.visualAssetIntent)).toEqual(['visual_reference', 'use_in_project']);
+    expect(sentAttachments.every((item) => item.assetProfileId === 'project' && item.assetProjectId === 'repo-hash')).toBe(true);
+  });
+
+  it('usa Geral por padrão, envia o modo selecionado e não permite alterá-lo durante execução', async () => {
+    const onSend = vi.fn().mockResolvedValue(true);
+    const onWorkModeChange = vi.fn();
+    const view = render(<ChatPanel {...baseProps} onSend={onSend} workMode="general" onWorkModeChange={onWorkModeChange} />);
+    const modeGroup = screen.getByRole('group', { name: 'Modo de trabalho' });
+    expect(modeGroup.querySelector('button[aria-pressed="true"]')?.textContent).toContain('Geral');
+    fireEvent.change(screen.getByLabelText('Mensagem'), { target: { value: 'Redesenhe o layout e ajuste as cores.' } });
+    fireEvent.click(screen.getByRole('button', { name: 'Enviar mensagem' }));
+    await waitFor(() => expect(onSend).toHaveBeenCalledWith('Redesenhe o layout e ajuste as cores.', [], expect.any(Function), 'general'));
+    onSend.mockClear();
+    fireEvent.click(screen.getByRole('button', { name: 'Mudar visual' }));
+    expect(onWorkModeChange).toHaveBeenCalledWith('visual');
+    view.rerender(<ChatPanel {...baseProps} onSend={onSend} workMode="visual" onWorkModeChange={onWorkModeChange} />);
+    expect(modeGroup.querySelector('button[aria-pressed="true"]')?.textContent).toContain('Mudar visual');
+    fillVisualRoute('/local-selected');
+    fireEvent.change(screen.getByLabelText('Mensagem'), { target: { value: 'Reconecte o servidor local.' } });
+    fireEvent.click(screen.getByRole('button', { name: 'Enviar mensagem' }));
+    await waitFor(() => expect(onSend).toHaveBeenCalledWith('Reconecte o servidor local.', [], expect.any(Function), 'visual', null, '/local-selected'));
+
+    view.rerender(<ChatPanel {...baseProps} sending workMode="visual" onWorkModeChange={onWorkModeChange} />);
+    expect((screen.getByRole('button', { name: 'Geral' }) as HTMLButtonElement).disabled).toBe(true);
+    expect((screen.getByRole('button', { name: 'Mudar visual' }) as HTMLButtonElement).disabled).toBe(true);
+  });
+
+  it('desabilita Mudar visual fora do modo Projeto', () => {
+    render(<ChatPanel {...baseProps} freeMode workMode="general" onWorkModeChange={vi.fn()} />);
+    expect((screen.getByRole('button', { name: 'Mudar visual' }) as HTMLButtonElement).disabled).toBe(true);
   });
 
   it('aceita imagem colada pelo clipboard como anexo da sessão', async () => {
@@ -124,5 +742,26 @@ describe('anexos e comparação visual', () => {
       clipboardData: { items: [{ kind: 'file', type: 'image/png', getAsFile: () => pngFile('clipboard.png') }] },
     });
     await waitFor(() => expect(screen.getByText('clipboard.png')).toBeTruthy());
+  });
+
+  it('exige uma rota concreta em Mudar visual, sem exigir imagens, e preserva a rota após falha e troca de modo', async () => {
+    const onSend = vi.fn().mockResolvedValue(false);
+    const view = render(<ChatPanel {...baseProps} workMode="visual" onSend={onSend} onWorkModeChange={vi.fn()} />);
+    fireEvent.change(screen.getByLabelText('Mensagem'), { target: { value: 'Altere o cabeçalho desta página.' } });
+    fireEvent.click(screen.getByRole('button', { name: 'Enviar mensagem' }));
+    expect((await screen.findByRole('alert')).textContent).toContain('Informe a rota exata');
+    expect(onSend).not.toHaveBeenCalled();
+
+    fillVisualRoute('/dj/painel/salas/abc123');
+    expect(screen.getByRole('button', { name: 'Enviar mensagem' })).toHaveProperty('disabled', false);
+    fireEvent.click(screen.getByRole('button', { name: 'Enviar mensagem' }));
+    await waitFor(() => expect(onSend).toHaveBeenCalledWith(
+      'Altere o cabeçalho desta página.', [], expect.any(Function), 'visual', null, '/dj/painel/salas/abc123',
+    ));
+    expect((screen.getByRole('textbox', { name: 'Rota da página' }) as HTMLInputElement).value).toBe('/dj/painel/salas/abc123');
+
+    view.rerender(<ChatPanel {...baseProps} workMode="general" onSend={onSend} onWorkModeChange={vi.fn()} />);
+    view.rerender(<ChatPanel {...baseProps} workMode="visual" onSend={onSend} onWorkModeChange={vi.fn()} />);
+    expect((screen.getByRole('textbox', { name: 'Rota da página' }) as HTMLInputElement).value).toBe('/dj/painel/salas/abc123');
   });
 });

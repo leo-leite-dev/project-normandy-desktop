@@ -1,24 +1,23 @@
 import type { ChatAttachment, ChatAttachmentRole } from '../types';
+import { PROJECT_ASSET_FILE_TYPES, projectAssetFileType } from './asset-files';
 
 export const MAX_ATTACHMENT_COUNT = 5;
 export const MAX_ATTACHMENT_TOTAL_BYTES = 8 * 1024 * 1024;
+export const MAX_REFERENCE_LABEL_LENGTH = 40;
 export const MAX_IMAGE_BYTES = 5 * 1024 * 1024;
 export const MAX_TEXT_BYTES = 512 * 1024;
+export const MAX_BINARY_ATTACHMENT_BYTES = 8 * 1024 * 1024;
 
-const imageMimeTypes = new Set(['image/png', 'image/jpeg', 'image/webp']);
-const textMimeExtensions: Record<string, string> = {
-  '.txt': 'text/plain', '.log': 'text/plain', '.md': 'text/markdown', '.markdown': 'text/markdown',
-  '.csv': 'text/csv', '.json': 'application/json', '.yaml': 'text/yaml', '.yml': 'text/yaml',
-  '.xml': 'application/xml', '.html': 'text/html', '.htm': 'text/html', '.css': 'text/css',
-  '.js': 'text/javascript', '.jsx': 'text/javascript', '.ts': 'text/typescript', '.tsx': 'text/typescript',
-  '.rs': 'text/x-rust', '.py': 'text/x-python', '.toml': 'application/toml', '.ini': 'text/plain',
-  '.sql': 'application/sql', '.sh': 'text/x-shellscript', '.ps1': 'text/plain',
-};
+const attachmentFileTypes = PROJECT_ASSET_FILE_TYPES.map((type) => ({ ...type, maxBytes: Math.min(type.maxBytes, MAX_BINARY_ATTACHMENT_BYTES) }));
+const imageMimeTypes = new Set(attachmentFileTypes.filter((type) => type.category === 'images').map((type) => type.mime));
+
+function supportedAttachmentType(filename: string) {
+  const type = projectAssetFileType(filename);
+  return type ? attachmentFileTypes.find((supported) => supported.extension === type.extension) ?? null : null;
+}
+
 export function inferAttachmentMime(file: File): string | null {
-  const declared = file.type.toLowerCase();
-  if (imageMimeTypes.has(declared)) return declared;
-  const extension = file.name.toLowerCase().match(/\.[^.]+$/)?.[0];
-  return extension ? textMimeExtensions[extension] ?? null : null;
+  return supportedAttachmentType(file.name)?.mime ?? null;
 }
 
 function arrayBufferToBase64(buffer: ArrayBuffer): string {
@@ -36,15 +35,16 @@ export async function prepareAttachments(files: File[], role: ChatAttachmentRole
   let total = 0;
   const attachments: ChatAttachment[] = [];
   for (const file of files) {
-    const mime = inferAttachmentMime(file);
-    if (!mime) throw new Error(`Formato não suportado: ${file.name}. Use PNG, JPEG, WebP ou arquivos textuais comuns.`);
+    const type = supportedAttachmentType(file.name);
+    if (!type) throw new Error(`Formato não suportado: ${file.name}. Confira os formatos permitidos em Assets do Projeto.`);
+    const mime = type.mime;
     const isImage = imageMimeTypes.has(mime);
-    const maximum = isImage ? MAX_IMAGE_BYTES : MAX_TEXT_BYTES;
-    if (file.size <= 0 || file.size > maximum) throw new Error(`${file.name} excede o limite de ${isImage ? '5 MiB' : '512 KiB'} ou está vazio.`);
+    const maximum = isImage ? MAX_IMAGE_BYTES : type.text ? MAX_TEXT_BYTES : Math.min(type.maxBytes, MAX_BINARY_ATTACHMENT_BYTES);
+    if (file.size <= 0 || file.size > maximum) throw new Error(`${file.name} excede o limite de ${Math.floor(maximum / (1024 * 1024)) || 1} MiB ou está vazio.`);
     total += file.size;
     if (total > MAX_ATTACHMENT_TOTAL_BYTES) throw new Error('O total de anexos por mensagem deve ser de até 8 MiB.');
     const buffer = await file.arrayBuffer();
-    if (!isImage) {
+    if (type.text) {
       const decoded = new TextDecoder('utf-8', { fatal: true }).decode(buffer);
       if (decoded.includes('\u0000')) throw new Error(`${file.name} não parece ser um arquivo textual UTF-8 válido.`);
     }
@@ -55,6 +55,7 @@ export async function prepareAttachments(files: File[], role: ChatAttachmentRole
       size: file.size,
       dataUrl: `data:${mime};base64,${arrayBufferToBase64(buffer)}`,
       role,
+      usage: role ? 'visual_reference' : 'exact_asset',
     });
   }
   return attachments;
@@ -73,6 +74,23 @@ export function modelSupportsAttachments(
   return !needsImage || model.capabilities.input.image === true;
 }
 
+export function modelSupportsAttachmentMime(
+  providerId: string | undefined,
+  modelId: string | undefined,
+  providers: Array<{ id: string; models?: Record<string, { capabilities?: { input?: Record<string, boolean | undefined> } }> }>,
+  mime: string,
+): boolean {
+  if (!providerId || !modelId) return false;
+  const input = providers.find((provider) => provider.id === providerId)?.models?.[modelId]?.capabilities?.input;
+  if (!input || input['text'] !== true) return false;
+  const modality = mime.startsWith('image/') ? 'image'
+    : mime.startsWith('audio/') ? 'audio'
+      : mime.startsWith('video/') ? 'video'
+        : mime.startsWith('model/') || mime === 'application/pdf' || mime === 'application/zip' || mime === 'application/octet-stream' ? 'file'
+          : 'text';
+  return input[modality] === true;
+}
+
 export function modelSupportsTextOutput(
   providerId: string | undefined,
   modelId: string | undefined,
@@ -86,7 +104,16 @@ export function modelSupportsTextOutput(
 export function attachmentRoleLabel(role: ChatAttachmentRole): string | null {
   if (role === 'current') return 'ATUAL — Como está hoje';
   if (role === 'target') return 'OBJETIVO — Como quero que fique';
+  if (role === 'reference') return 'REFERÊNCIA VISUAL';
   return null;
+}
+
+export function attachmentUsageLabel(attachment: ChatAttachment): string {
+  if (attachment.usage === 'exact_asset') return `ARQUIVO EXATO · ${attachment.filename}`;
+  if (attachment.usage === 'visual_reference' && attachment.role === 'current') return `REFERÊNCIA VISUAL · ATUAL · ${attachment.filename}`;
+  if (attachment.usage === 'visual_reference' && attachment.role === 'target') return `REFERÊNCIA VISUAL · OBJETIVO · ${attachment.filename}`;
+  if (attachment.usage === 'visual_reference' && attachment.role === 'reference') return `REFERÊNCIA VISUAL${attachment.referenceLabel ? ` · ${attachment.referenceLabel}` : ''} · ${attachment.filename}`;
+  return attachmentRoleLabel(attachment.role) ?? attachment.filename;
 }
 
 export function attachmentDisplaySize(size: number): string {
@@ -96,9 +123,7 @@ export function attachmentDisplaySize(size: number): string {
 }
 
 export function attachmentAccept(): string {
-  const image = [...imageMimeTypes].join(',');
-  const text = Object.keys(textMimeExtensions).join(',');
-  return `${image},${text}`;
+  return PROJECT_ASSET_FILE_TYPES.map((type) => type.extension).join(',');
 }
 
 export function restoreHistoricalAttachments(value: unknown): ChatAttachment[] {
@@ -113,18 +138,27 @@ export function restoreHistoricalAttachments(value: unknown): ChatAttachment[] {
     const size = item['size'];
     const role = item['role'];
     if (typeof size === 'number' && (size < 0 || totalBytes + size > MAX_ATTACHMENT_TOTAL_BYTES)) return [];
-    const isSupportedImage = typeof mime === 'string' && imageMimeTypes.has(mime);
-    const isSupportedText = typeof mime === 'string' && Object.values(textMimeExtensions).includes(mime);
-    if (typeof filename !== 'string' || (typeof mime !== 'string') || (!isSupportedImage && !isSupportedText)) return [];
-    if (isSupportedImage && (typeof dataUrl !== 'string' || !dataUrl.startsWith(`data:${mime};base64,`))) return [];
+    if (typeof filename !== 'string' || typeof mime !== 'string') return [];
+    const type = supportedAttachmentType(filename);
+    if (!type || type.mime !== mime) return [];
+    const hasVerifiedDataUrl = typeof dataUrl === 'string' && dataUrl.startsWith(`data:${mime};base64,`);
+    const hasAssetReference = typeof item['assetId'] === 'string' && /^[a-f0-9]{64}$/i.test(item['assetId']);
+    if (!hasVerifiedDataUrl && !type.text && !hasAssetReference) return [];
     totalBytes += typeof size === 'number' ? size : 0;
     return [{
       id: typeof item['id'] === 'string' ? item['id'] : crypto.randomUUID(),
       filename: filename.slice(0, 180),
       mime,
       size: typeof size === 'number' && Number.isFinite(size) ? size : 0,
-      dataUrl: typeof dataUrl === 'string' ? dataUrl : '',
-      role: role === 'current' || role === 'target' ? role : null,
+      dataUrl: hasVerifiedDataUrl ? dataUrl : '',
+      role: role === 'current' || role === 'target' || role === 'reference' ? role : null,
+      ...(typeof item['assetId'] === 'string' && /^[a-f0-9]{64}$/i.test(item['assetId']) ? { assetId: item['assetId'] } : {}),
+      ...(item['usage'] === 'exact_asset' || item['usage'] === 'visual_reference' ? { usage: item['usage'] } : {}),
+      ...(typeof item['referenceLabel'] === 'string' && item['referenceLabel'].trim().length > 0
+        && [...item['referenceLabel'].trim()].length <= MAX_REFERENCE_LABEL_LENGTH
+        && !/[\u0000-\u001f\u007f]/.test(item['referenceLabel'].trim())
+        ? { referenceLabel: item['referenceLabel'].trim() }
+        : {}),
     }];
   });
 }

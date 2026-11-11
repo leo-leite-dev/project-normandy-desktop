@@ -1,14 +1,30 @@
-import { ArrowUp, Bot, Check, Clipboard, FileText, Flag, ImagePlus, LoaderCircle, Paperclip, Square, UserRound, X, ZoomIn } from 'lucide-react';
-import { useEffect, useRef, useState, type ClipboardEvent, type DragEvent, type FormEvent } from 'react';
+import { ArrowUp, Bot, BrainCircuit, Check, Clipboard, Eye, FileText, Flag, ImagePlus, LoaderCircle, Palette, Paperclip, Plus, RotateCcw, Square, UserRound, X, ZoomIn } from 'lucide-react';
+import { useContext, useEffect, useRef, useState, type ClipboardEvent, type DragEvent, type FormEvent } from 'react';
 import ReactMarkdown from 'react-markdown';
 import remarkGfm from 'remark-gfm';
 import { writeText } from '@tauri-apps/plugin-clipboard-manager';
-import type { ChatMessage, ConnectionState, SessionExecutionStatus } from '../types';
+import { isTauri } from '@tauri-apps/api/core';
+import type { ChatMessage, ChatWorkMode, ConnectionState, ProjectVisualAnalysis, SessionActivity, SessionExecutionStatus } from '../types';
 import avatarUrl from '../../references/normandy-avatar.png';
 import { ReportDialog } from './ReportDialog';
 import type { Provider, ModelSelection } from '../services/opencode';
-import { attachmentAccept, attachmentDisplaySize, attachmentRoleLabel, modelSupportsAttachments, prepareAttachments } from '../services/attachments';
-import type { ChatAttachment, ChatAttachmentRole } from '../types';
+import { MAX_ATTACHMENT_COUNT, MAX_ATTACHMENT_TOTAL_BYTES, MAX_IMAGE_BYTES, MAX_BINARY_ATTACHMENT_BYTES, MAX_REFERENCE_LABEL_LENGTH, attachmentAccept, attachmentDisplaySize, attachmentRoleLabel, attachmentUsageLabel, inferAttachmentMime, modelSupportsAttachmentMime, modelSupportsAttachments, prepareAttachments } from '../services/attachments';
+import { projectAssetAttachmentLimit } from '../services/asset-files';
+import { PROJECT_ASSET_PATH_USE_EVENT, PROJECT_ASSET_REUSE_EVENT, projectAssetScopeKey, projectAssets, queueProjectAssetForReuse } from '../services/project-assets';
+import { projectAssetDirectoryFor, projectEnvironment, rememberProjectAssetDirectory, subscribeProjectAssetDirectory } from '../services/project-environment';
+import type { ChatAttachment, ChatAttachmentRole, ChatVisualAssetIntent } from '../types';
+import { CONTINUATION_PROMPT } from '../services/opencode-events';
+import { visualTargetRouteError } from '../services/visual-preview';
+import { ModelPicker } from './ModelPicker';
+import { parseOpenCodeQuestions } from '../services/opencode-question';
+import { WorkspaceSectionContext } from './WorkspaceSectionContext';
+import { Model3DWorkspace } from './Model3DWorkspace';
+
+const MIN_DRAFT_HEIGHT = 52;
+
+function maxDraftHeight() {
+  return Math.max(MIN_DRAFT_HEIGHT, Math.min(480, Math.floor(window.innerHeight * 0.45)));
+}
 
 interface Props {
   messages: ChatMessage[];
@@ -16,7 +32,7 @@ interface Props {
   sending: boolean;
   canCancel: boolean;
   error: string | null;
-  onSend: (text: string, attachments: ChatAttachment[]) => Promise<boolean>;
+  onSend: (text: string, attachments: ChatAttachment[], onSubmitted?: () => void, workMode?: ChatWorkMode, visualAnalysis?: ProjectVisualAnalysis | null, visualTargetRoute?: string) => Promise<boolean>;
   onCancel: () => Promise<void>;
   demoLabel: string | null;
   openReportOnMount: boolean;
@@ -27,6 +43,19 @@ interface Props {
   executionStatus: SessionExecutionStatus;
   freeMode: boolean;
   personalPortraitUrl?: string | null;
+  canPrepareContinuation: boolean;
+  onPrepareContinuation: () => Promise<boolean>;
+  assetDirectory?: string;
+  draftPrefill?: string | null;
+  onDraftPrefillConsumed?: () => void;
+  currentActivity?: SessionActivity | null;
+  workMode?: ChatWorkMode;
+  onWorkModeChange?: (mode: ChatWorkMode) => void;
+  activeSessionId?: string | null;
+  onAnalyzeVisual?: (attachments: ChatAttachment[], sourceKind: 'attachments' | 'screenshot', analysisId: string) => Promise<ProjectVisualAnalysis>;
+  onLoadVisualAnalyses?: () => Promise<ProjectVisualAnalysis[]>;
+  externalVisualAnalysis?: { analysis: ProjectVisualAnalysis; attachments: ChatAttachment[] } | null;
+  onClearExternalVisualAnalysis?: () => void;
 }
 
 const connectionLabel: Record<ConnectionState, string> = {
@@ -37,10 +66,19 @@ const connectionLabel: Record<ConnectionState, string> = {
   web_preview: 'PRÉVIA WEB',
 };
 
-export function ChatPanel({ messages, connection, sending, canCancel, error, onSend, onCancel, demoLabel, openReportOnMount, providers, selectedModel, onSelectModel, executionLabel, executionStatus, freeMode, personalPortraitUrl }: Props) {
+export function ChatPanel({ messages, connection, sending, canCancel, error, onSend, onCancel, demoLabel, openReportOnMount, providers, selectedModel, onSelectModel, executionLabel, executionStatus, freeMode, personalPortraitUrl, canPrepareContinuation, onPrepareContinuation, draftPrefill, onDraftPrefillConsumed, assetDirectory = '', currentActivity = null, workMode = 'general', onWorkModeChange, activeSessionId = null, onAnalyzeVisual, onLoadVisualAnalyses, externalVisualAnalysis = null, onClearExternalVisualAnalysis }: Props) {
   const [draft, setDraft] = useState('');
+  const [questionAnswerNotice, setQuestionAnswerNotice] = useState<string | null>(null);
+  const [questionCanceling, setQuestionCanceling] = useState(false);
+  const [draftHeight, setDraftHeight] = useState(96);
   const [attachmentMode, setAttachmentMode] = useState<'simple' | 'compare'>('simple');
   const [attachments, setAttachments] = useState<ChatAttachment[]>([]);
+  const [objectiveReferences, setObjectiveReferences] = useState<ChatAttachment[]>([]);
+  const [visualTargetRoute, setVisualTargetRoute] = useState('');
+  const [visualTargetRouteErrorMessage, setVisualTargetRouteErrorMessage] = useState<string | null>(null);
+  const objectiveReferencesRef = useRef<ChatAttachment[]>([]);
+  const [assetScopeDirectory, setAssetScopeDirectory] = useState(() => projectAssetDirectoryFor(assetDirectory) ?? assetDirectory);
+  const [assetScopeReady, setAssetScopeReady] = useState(() => !isTauri() || freeMode || !assetDirectory || Boolean(projectAssetDirectoryFor(assetDirectory)));
   const [currentImage, setCurrentImage] = useState<ChatAttachment | null>(null);
   const [targetImage, setTargetImage] = useState<ChatAttachment | null>(null);
   const [previewAttachment, setPreviewAttachment] = useState<ChatAttachment | null>(null);
@@ -50,54 +88,416 @@ export function ChatPanel({ messages, connection, sending, canCancel, error, onS
   const [reportOpen, setReportOpen] = useState(openReportOnMount);
   const [copiedMessageId, setCopiedMessageId] = useState<string | null>(null);
   const [copyError, setCopyError] = useState<string | null>(null);
+  const [continuationBusy, setContinuationBusy] = useState(false);
+  const [localVisualAnalysis, setLocalVisualAnalysis] = useState<ProjectVisualAnalysis | null>(null);
+  const [visualAnalysisBusy, setVisualAnalysisBusy] = useState(false);
+  const [visualAnalysisError, setVisualAnalysisError] = useState<string | null>(null);
+  const [savedVisualAnalyses, setSavedVisualAnalyses] = useState<ProjectVisualAnalysis[] | null>(null);
+  const [visualAnalysisHistoryBusy, setVisualAnalysisHistoryBusy] = useState(false);
+  const [attachmentAnalysisOutcome, setAttachmentAnalysisOutcome] = useState<{ ids: string[]; status: 'analyzed' | 'failed' } | null>(null);
+  const [referenceTransferBusyId, setReferenceTransferBusyId] = useState<string | null>(null);
+  const visualAnalysisHistoryRequest = useRef(0);
+  const [draftBeforeContinuation, setDraftBeforeContinuation] = useState<{ draft: string; attachments: ChatAttachment[]; currentImage: ChatAttachment | null; targetImage: ChatAttachment | null; objectiveReferences: ChatAttachment[]; mode: 'simple' | 'compare' } | null>(null);
+  const previousAssetDirectoryRef = useRef(assetScopeDirectory);
+  const routeProjectRef = useRef(assetDirectory);
+  useEffect(() => { setQuestionAnswerNotice(null); }, [activeSessionId]);
+  useEffect(() => {
+    if (routeProjectRef.current === assetDirectory) return;
+    routeProjectRef.current = assetDirectory;
+    setVisualTargetRoute('');
+    setVisualTargetRouteErrorMessage(null);
+  }, [assetDirectory]);
+  useEffect(() => {
+    let active = true;
+    if (!isTauri() || freeMode || !assetDirectory) {
+      setAssetScopeDirectory(assetDirectory);
+      setAssetScopeReady(true);
+      return () => { active = false; };
+    }
+    const cachedRoot = projectAssetDirectoryFor(assetDirectory);
+    if (cachedRoot) setAssetScopeDirectory(cachedRoot);
+    setAssetScopeReady(Boolean(cachedRoot));
+    const unsubscribe = subscribeProjectAssetDirectory((changedDirectory, root) => {
+      if (changedDirectory.replaceAll('/', '\\').toLocaleLowerCase() !== assetDirectory.replaceAll('/', '\\').toLocaleLowerCase()) return;
+      if (!active) return;
+      setAssetScopeDirectory(root);
+      setAssetScopeReady(true);
+    });
+    void projectEnvironment.worktrees(assetDirectory).then((snapshot) => {
+      if (!active) return;
+      rememberProjectAssetDirectory(assetDirectory, snapshot.repositoryRoot);
+      setAssetScopeDirectory(snapshot.repositoryRoot);
+      setAssetScopeReady(true);
+    }).catch(() => {
+      if (!active) return;
+      setAssetScopeReady(false);
+      setAttachmentError('Não foi possível identificar a raiz Git do projeto. Anexos de imagem serão preservados no rascunho e não serão associados a outro escopo.');
+    });
+    return () => { active = false; unsubscribe(); };
+  }, [assetDirectory, freeMode]);
   const scrollRef = useRef<HTMLDivElement>(null);
   const simpleFileInputRef = useRef<HTMLInputElement>(null);
+  const objectiveFileInputRef = useRef<HTMLInputElement>(null);
   const currentFileInputRef = useRef<HTMLInputElement>(null);
   const targetFileInputRef = useRef<HTMLInputElement>(null);
+  const draftResizeStart = useRef<{ pointerId: number; clientY: number; height: number } | null>(null);
   const connected = connection === 'connected';
   const selectedProvider = selectedModel ? providers.find((provider) => provider.id === selectedModel.providerID) : undefined;
   const selectedCatalogModel = selectedProvider?.models?.[selectedModel?.modelID ?? ''];
   const selectableModels = providers.filter((provider) => Object.keys(provider.models ?? {}).length > 0);
   const comparisonAttachments = [currentImage, targetImage].filter((item): item is ChatAttachment => item !== null);
-  const pendingAttachments = attachmentMode === 'simple' ? attachments : comparisonAttachments;
-  const needsImage = pendingAttachments.some((item) => item.mime.startsWith('image/'));
-  const modelAttachmentCompatible = modelSupportsAttachments(selectedModel?.providerID, selectedModel?.modelID, providers, needsImage);
+  const pendingAttachments = workMode === 'visual'
+    ? objectiveReferences
+    : attachmentMode === 'simple' ? attachments : comparisonAttachments;
+  const externalAnalysisMatchesSession = Boolean(externalVisualAnalysis && externalVisualAnalysis.analysis.sessionId === activeSessionId);
+  const activeVisualAnalysis = externalAnalysisMatchesSession ? externalVisualAnalysis?.analysis ?? null : localVisualAnalysis;
+  const analysisSourceAttachments = externalAnalysisMatchesSession ? externalVisualAnalysis?.attachments ?? [] : [];
+  const outgoingSourceAttachments = [...pendingAttachments, ...analysisSourceAttachments.filter((source) => !pendingAttachments.some((item) => item.id === source.id))];
+  const needsImage = outgoingSourceAttachments.some((item) => item.mime.startsWith('image/'));
+  const modelAttachmentCompatible = outgoingSourceAttachments.length === 0
+    ? modelSupportsAttachments(selectedModel?.providerID, selectedModel?.modelID, providers, false)
+    : outgoingSourceAttachments.every((item) => modelSupportsAttachmentMime(selectedModel?.providerID, selectedModel?.modelID, providers, item.mime));
+  const operationInProgress = sending || ['preparing', 'checking_session', 'waiting_model', 'running', 'running_tool', 'testing', 'awaiting_authorization', 'processing', 'cancelling', 'reconnecting'].includes(executionStatus);
+  const activeQuestion = currentActivity?.tool === 'question' && ['running', 'waiting'].includes(currentActivity.status) ? currentActivity : null;
+  const displayedQuestions = parseOpenCodeQuestions(activeQuestion?.detail);
+  const draftHeightMax = maxDraftHeight();
+
+  function updateObjectiveReferenceList(update: (current: ChatAttachment[]) => ChatAttachment[]) {
+    const next = update(objectiveReferencesRef.current);
+    objectiveReferencesRef.current = next;
+    setObjectiveReferences(next);
+  }
+
+  function appendObjectiveReferences(incoming: ChatAttachment[]): boolean {
+    const current = objectiveReferencesRef.current;
+    const known = new Set(current.map((item) => item.assetId ?? item.id));
+    const additions = incoming.filter((item) => {
+      const key = item.assetId ?? item.id;
+      if (known.has(key)) return false;
+      known.add(key);
+      return true;
+    });
+    if (!additions.length) return true;
+    if (current.length + additions.length > MAX_ATTACHMENT_COUNT) {
+      setAttachmentError(`Mudar visual aceita até ${MAX_ATTACHMENT_COUNT} imagens de referência por tarefa. Remova uma imagem antes de adicionar mais.`);
+      return false;
+    }
+    const currentBytes = current.reduce((sum, item) => sum + item.size, 0);
+    const addedBytes = additions.reduce((sum, item) => sum + item.size, 0);
+    if (currentBytes + addedBytes > MAX_ATTACHMENT_TOTAL_BYTES) {
+      setAttachmentError(`As referências do Objetivo excederiam o limite total de ${attachmentDisplaySize(MAX_ATTACHMENT_TOTAL_BYTES)}. Remova uma imagem ou selecione arquivos menores.`);
+      return false;
+    }
+    updateObjectiveReferenceList((items) => [...items, ...additions]);
+    setAttachmentError(null);
+    return true;
+  }
+
+  function setObjectiveReferenceLabel(id: string, value: string) {
+    if ([...value.trim()].length > MAX_REFERENCE_LABEL_LENGTH || /[\u0000-\u001f\u007f]/.test(value)) {
+      setAttachmentError(`O rótulo pode ter até ${MAX_REFERENCE_LABEL_LENGTH} caracteres e não pode conter caracteres de controle.`);
+      return;
+    }
+    const hasValue = value.trim().length > 0;
+    updateObjectiveReferenceList((items) => items.map((item) => item.id === id
+      ? { ...item, referenceLabel: hasValue ? value : undefined }
+      : item));
+    setAttachmentError(null);
+  }
+
+  async function projectAssetLibraryDirectory(): Promise<string> {
+    if (assetScopeReady && assetScopeDirectory) return assetScopeDirectory;
+    if (!isTauri() || freeMode || !assetDirectory) return assetDirectory;
+    const snapshot = await projectEnvironment.worktrees(assetDirectory);
+    rememberProjectAssetDirectory(assetDirectory, snapshot.repositoryRoot);
+    setAssetScopeDirectory(snapshot.repositoryRoot);
+    setAssetScopeReady(true);
+    return snapshot.repositoryRoot;
+  }
+
+  useEffect(() => {
+    if (localVisualAnalysis && localVisualAnalysis.sessionId !== activeSessionId) setLocalVisualAnalysis(null);
+    visualAnalysisHistoryRequest.current += 1;
+    setSavedVisualAnalyses(null);
+    setVisualAnalysisHistoryBusy(false);
+    setAttachmentAnalysisOutcome(null);
+    if (previousAssetDirectoryRef.current !== assetDirectory) {
+      objectiveReferencesRef.current = [];
+      setObjectiveReferences([]);
+    }
+    previousAssetDirectoryRef.current = assetDirectory;
+  }, [activeSessionId, assetScopeDirectory]);
   useEffect(() => { scrollRef.current?.scrollTo({ top: scrollRef.current.scrollHeight, behavior: 'smooth' }); }, [messages, sending]);
+  useEffect(() => {
+    function constrainDraftHeight() {
+      setDraftHeight((height) => Math.min(height, maxDraftHeight()));
+    }
+    window.addEventListener('resize', constrainDraftHeight);
+    return () => window.removeEventListener('resize', constrainDraftHeight);
+  }, []);
+  useEffect(() => {
+    if (draftPrefill === null || draftPrefill === undefined) return;
+    setDraft(draftPrefill);
+    onDraftPrefillConsumed?.();
+  }, [draftPrefill, onDraftPrefillConsumed]);
+  useEffect(() => {
+    async function reuseAsset(event: Event) {
+      if (!projectAssets.isReuseEvent(event)) return;
+      const { attachment, personal } = event.detail;
+      const targetWorkMode = event.detail.targetWorkMode ?? workMode;
+      const libraryDirectory = await projectAssetLibraryDirectory();
+      const expectedScope = projectAssetScopeKey({ directory: libraryDirectory, personal: freeMode });
+      const maxBytes = projectAssetAttachmentLimit(attachment.filename);
+      if (personal !== freeMode || attachment.assetProfileId !== (freeMode ? 'personal' : 'project')
+        || event.detail.projectId !== expectedScope || attachment.assetScope !== expectedScope
+        || !attachment.assetId || !/^[a-f0-9]{64}$/i.test(attachment.assetId)
+        || !attachment.assetProjectId || (attachment.dataUrl !== '' && !attachment.dataUrl.startsWith(`data:${attachment.mime};base64,`))
+        || attachment.size <= 0 || attachment.size > maxBytes) {
+        setAttachmentError('O asset reutilizado não corresponde ao perfil atual ou não passou na validação local.');
+        return;
+      }
+      if (targetWorkMode === 'visual' && !attachment.mime.startsWith('image/')) {
+        setAttachmentError('O card OBJETIVO aceita somente imagens PNG, JPEG ou WebP. O asset continua disponível na biblioteca.');
+        return;
+      }
+      const visualReference = attachment.mime.startsWith('image/')
+        && (targetWorkMode !== 'general' || (attachment.role === 'reference' && attachment.usage === 'visual_reference'));
+      if (!visualReference && (attachment.size > MAX_BINARY_ATTACHMENT_BYTES || attachments.length >= MAX_ATTACHMENT_COUNT || attachments.reduce((sum, item) => sum + item.size, 0) + attachment.size > MAX_ATTACHMENT_TOTAL_BYTES)) {
+        setAttachmentError('O limite de quantidade ou tamanho de anexos da mensagem foi atingido.');
+        return;
+      }
+      setAttachmentError(null);
+      const selected = visualReference
+        ? { ...attachment, role: 'reference' as const, usage: 'visual_reference' as const, ...(targetWorkMode === 'visual' ? { visualAssetIntent: attachment.visualAssetIntent ?? 'visual_reference' as const } : {}) }
+        : attachment;
+      if (visualReference) {
+        if (event.detail.targetWorkMode === 'visual') onWorkModeChange?.('visual');
+        setLocalVisualAnalysis(null);
+        setAttachmentAnalysisOutcome(null);
+        setVisualAnalysisError(null);
+        if (targetWorkMode === 'visual' || (attachment.role === 'reference' && attachment.usage === 'visual_reference')) {
+          appendObjectiveReferences([selected]);
+        } else {
+          setAttachmentMode('simple');
+          setAttachments([selected]);
+        }
+      } else {
+        setAttachmentMode('simple');
+        setAttachments((current) => current.some((item) => item.assetId === selected.assetId)
+          ? current
+          : [...current, selected]);
+      }
+    }
+    const listener = (event: Event) => { void reuseAsset(event); };
+    window.addEventListener(PROJECT_ASSET_REUSE_EVENT, listener);
+    return () => window.removeEventListener(PROJECT_ASSET_REUSE_EVENT, listener);
+  }, [assetDirectory, attachments, freeMode, workMode, assetScopeDirectory, assetScopeReady]);
+  useEffect(() => {
+    const listener = (event: Event) => {
+      if (!projectAssets.isPathUseEvent(event)) return;
+      const detail = event.detail;
+      const expectedScope = projectAssetScopeKey({ directory: assetScopeDirectory, personal: freeMode });
+      const normalize = (path: string) => path.replaceAll('/', '\\').replace(/\\+$/, '').toLocaleLowerCase();
+      const currentWorktree = normalize(assetDirectory);
+      const requestedWorktree = normalize(detail.worktreeDirectory);
+      if (freeMode || detail.projectId !== expectedScope || !currentWorktree
+        || requestedWorktree !== currentWorktree) {
+        setAttachmentError('O arquivo foi copiado para outra worktree ou projeto. Selecione-o novamente no contexto ativo.');
+        return;
+      }
+      const prompt = `Use o asset original já copiado e verificado na worktree ativa. Nome: ${JSON.stringify(detail.filename)}. Caminho relativo: ${JSON.stringify(detail.relativePath)}. Caminho absoluto: ${JSON.stringify(detail.absolutePath)}. SHA-256: ${detail.sha256}. Leia esse caminho exato; não selecione outro arquivo pelo nome.`;
+      setDraft((current) => current.trim() ? `${current.trim()}\n\n${prompt}` : prompt);
+      setAttachmentError(null);
+    };
+    window.addEventListener(PROJECT_ASSET_PATH_USE_EVENT, listener);
+    return () => window.removeEventListener(PROJECT_ASSET_PATH_USE_EVENT, listener);
+  }, [assetDirectory, assetScopeDirectory, freeMode]);
+  async function cancelQuestionExecution() {
+    if (questionCanceling) return;
+    setQuestionCanceling(true);
+    try {
+      await onCancel();
+      setQuestionAnswerNotice('Pedido de cancelamento enviado. A resposta permanece no rascunho; quando a sessão ficar inativa, envie-a pela conversa para continuar nesta mesma sessão.');
+    } catch (reason) {
+      setQuestionAnswerNotice(reason instanceof Error ? `Não foi possível cancelar a execução: ${reason.message}` : 'Não foi possível cancelar a execução. A resposta continua no rascunho.');
+    } finally {
+      setQuestionCanceling(false);
+    }
+  }
+
   async function submit(event: FormEvent<HTMLFormElement>) {
     event.preventDefault();
     const text = draft.trim();
-    if ((!text && pendingAttachments.length === 0) || !connected || sending || attachmentBusy) return;
-    if (attachmentMode === 'compare' && (!currentImage || !targetImage)) {
+    if ((!text && outgoingSourceAttachments.length === 0 && !activeVisualAnalysis) || !connected || sending || attachmentBusy) return;
+    const selectedVisualTargetRoute = workMode === 'visual' ? visualTargetRoute.trim() : undefined;
+    if (workMode === 'visual') {
+      const routeError = visualTargetRouteError(visualTargetRoute);
+      if (routeError) { setVisualTargetRouteErrorMessage(routeError); return; }
+      setVisualTargetRouteErrorMessage(null);
+    }
+    if (workMode !== 'visual' && attachmentMode === 'compare' && (!currentImage || !targetImage)) {
       setAttachmentError('Adicione as imagens Atual e Objetivo antes de enviar.');
       return;
     }
-    if (pendingAttachments.length > 0 && !modelAttachmentCompatible) {
-      setAttachmentError(`Selecione explicitamente um modelo que suporte entrada ${needsImage ? 'de imagem' : 'de texto'}. Seu modelo atual não confirma essa capacidade no catálogo; o rascunho foi preservado.`);
+    if (outgoingSourceAttachments.length > MAX_ATTACHMENT_COUNT || outgoingSourceAttachments.reduce((sum, item) => sum + item.size, 0) > MAX_ATTACHMENT_TOTAL_BYTES) {
+      setAttachmentError('O limite de quantidade ou tamanho total dos anexos foi atingido.');
+      return;
+    }
+    if (outgoingSourceAttachments.some((item) => item.referenceLabel !== undefined
+      && ([...item.referenceLabel.trim()].length > MAX_REFERENCE_LABEL_LENGTH || /[\u0000-\u001f\u007f]/.test(item.referenceLabel)))) {
+      setAttachmentError(`Cada rótulo de referência pode ter até ${MAX_REFERENCE_LABEL_LENGTH} caracteres e não pode conter caracteres de controle.`);
+      return;
+    }
+    if (outgoingSourceAttachments.length > 0 && !modelAttachmentCompatible) {
+      const modalities = [...new Set(outgoingSourceAttachments.map((attachment) => attachment.mime.split('/')[0] === 'model' || ['application/pdf', 'application/zip', 'application/octet-stream'].includes(attachment.mime) ? 'arquivo' : attachment.mime.split('/')[0]))].join(', ');
+      setAttachmentError(`O modelo selecionado não confirma suporte no catálogo para: ${modalities}. Escolha explicitamente um modelo compatível; o rascunho foi preservado.`);
+      return;
+    }
+    if (activeVisualAnalysis && activeVisualAnalysis.sessionId !== activeSessionId) {
+      setVisualAnalysisError('A análise pertence a outra sessão. Refaça a análise na sessão atual.');
       return;
     }
     setAttachmentError(null);
-    const success = await onSend(text, pendingAttachments);
-    if (success) {
+    let submitted = false;
+    const markSubmitted = () => {
+      submitted = true;
       setDraft('');
-      setAttachments([]);
-      setCurrentImage(null);
-      setTargetImage(null);
+      setQuestionAnswerNotice(null);
+      if (workMode === 'visual') {
+        updateObjectiveReferenceList(() => []);
+      } else {
+        setAttachments([]); setCurrentImage(null); setTargetImage(null); updateObjectiveReferenceList(() => []);
+      }
+      setDraftBeforeContinuation(null);
+      setLocalVisualAnalysis(null);
+      setAttachmentAnalysisOutcome(null);
+      if (externalVisualAnalysis) onClearExternalVisualAnalysis?.();
+    };
+    const attachmentsWithUsage = outgoingSourceAttachments.map((attachment): ChatAttachment => {
+      const isVisualReference = attachment.role !== null
+        || (workMode !== 'general' && attachment.mime.startsWith('image/'));
+      return {
+        ...attachment,
+        role: workMode !== 'general' && attachment.role === null && attachment.mime.startsWith('image/')
+          ? 'reference'
+          : attachment.role,
+        usage: isVisualReference ? 'visual_reference' : 'exact_asset',
+      };
+    });
+    const success = activeVisualAnalysis
+      ? workMode === 'visual'
+        ? await onSend(text, attachmentsWithUsage, markSubmitted, workMode, activeVisualAnalysis, selectedVisualTargetRoute)
+        : await onSend(text, attachmentsWithUsage, markSubmitted, workMode, activeVisualAnalysis)
+      : workMode === 'visual'
+        ? await onSend(text, attachmentsWithUsage, markSubmitted, workMode, null, selectedVisualTargetRoute)
+        : await onSend(text, attachmentsWithUsage, markSubmitted, workMode);
+    if (submitted) return;
+    if (success) {
+      markSubmitted();
     }
+  }
+
+  async function prepareContinuation() {
+    setContinuationBusy(true);
+    setAttachmentError(null);
+    try {
+      if (await onPrepareContinuation()) {
+        setDraftBeforeContinuation((current) => current ?? { draft, attachments, currentImage, targetImage, objectiveReferences, mode: attachmentMode });
+        setDraft(CONTINUATION_PROMPT);
+        setAttachments([]); setCurrentImage(null); setTargetImage(null); updateObjectiveReferenceList(() => []); setAttachmentMode('simple');
+      }
+    } catch (reason) {
+      setAttachmentError(reason instanceof Error ? reason.message : 'Não foi possível preparar a continuação.');
+    } finally { setContinuationBusy(false); }
   }
 
   async function addFiles(files: File[], role: ChatAttachmentRole = null) {
     if (files.length === 0) return;
+    const objectiveTaskReference = !freeMode && workMode === 'visual' && role === 'reference';
+    if (objectiveTaskReference) {
+      if (objectiveReferencesRef.current.length + files.length > MAX_ATTACHMENT_COUNT) {
+        setAttachmentError(`Mudar visual aceita até ${MAX_ATTACHMENT_COUNT} imagens por tarefa; nenhuma imagem desta seleção foi adicionada.`);
+        return;
+      }
+      if (files.some((file) => !inferAttachmentMime(file)?.startsWith('image/'))) {
+        setAttachmentError('O card OBJETIVO aceita somente PNG, JPEG ou WebP; nenhum arquivo desta seleção foi adicionado.');
+        return;
+      }
+      if (files.some((file) => file.size <= 0 || file.size > MAX_IMAGE_BYTES)) {
+        setAttachmentError(`Cada imagem deve ter entre 1 byte e ${attachmentDisplaySize(MAX_IMAGE_BYTES)}; nenhuma imagem desta seleção foi adicionada.`);
+        return;
+      }
+      const selectedBytes = files.reduce((sum, file) => sum + file.size, 0);
+      const existingBytes = objectiveReferencesRef.current.reduce((sum, attachment) => sum + attachment.size, 0);
+      if (existingBytes + selectedBytes > MAX_ATTACHMENT_TOTAL_BYTES) {
+        setAttachmentError(`As referências do Objetivo excederiam o limite total de ${attachmentDisplaySize(MAX_ATTACHMENT_TOTAL_BYTES)}; nenhuma imagem desta seleção foi adicionada.`);
+        return;
+      }
+    }
     setAttachmentBusy(true); setAttachmentError(null);
+    const selectedAttachments: ChatAttachment[] = [];
+    let objectiveReferencesAdded = 0;
     try {
-      const prepared = await prepareAttachments(files.slice(0, role ? 1 : undefined), role);
-      if (role === 'current') setCurrentImage(prepared[0] ?? null);
-      else if (role === 'target') setTargetImage(prepared[0] ?? null);
-      else {
-        if (attachments.length + prepared.length > 5) throw new Error('Anexe no máximo 5 arquivos por mensagem.');
-        setAttachments((existing) => [...existing, ...prepared]);
+      const prepared = await prepareAttachments(role === 'current' || role === 'target' ? files.slice(0, 1) : files, role);
+      const projectVisualMode = !freeMode && workMode !== 'general';
+      const needsProjectImageLibrary = !freeMode && isTauri() && Boolean(assetDirectory) && prepared.some((attachment) => attachment.mime.startsWith('image/'));
+      const libraryDirectory = needsProjectImageLibrary ? await projectAssetLibraryDirectory() : assetScopeDirectory;
+      for (const attachment of prepared) {
+        const isProjectImage = needsProjectImageLibrary && attachment.mime.startsWith('image/');
+        const selected = projectVisualMode && attachment.mime.startsWith('image/')
+          ? {
+              ...attachment,
+              ...(role === null ? { role: 'reference' as const, usage: 'visual_reference' as const } : {}),
+              visualAssetIntent: attachment.visualAssetIntent ?? 'visual_reference' as const,
+            }
+          : attachment;
+        if (isProjectImage) {
+          if (!libraryDirectory) throw new Error('A raiz do projeto não foi validada; a imagem não será associada a outro projeto.');
+          const scope = { directory: libraryDirectory, personal: false };
+          const asset = await projectAssets.add(scope, selected);
+          const importedAttachment: ChatAttachment = {
+            ...selected,
+            assetId: asset.assetId,
+            assetProfileId: asset.profileId,
+            assetProjectId: asset.projectId,
+            assetScope: projectAssetScopeKey(scope),
+          };
+          selectedAttachments.push(importedAttachment);
+          if (objectiveTaskReference) {
+            const previousCount = objectiveReferencesRef.current.length;
+            if (!appendObjectiveReferences([importedAttachment])) {
+              throw new Error('A imagem foi salva em Assets, mas o limite de referências foi atingido antes de vinculá-la à tarefa. Ela permanece disponível na biblioteca.');
+            }
+            objectiveReferencesAdded += objectiveReferencesRef.current.length - previousCount;
+          }
+        } else {
+          selectedAttachments.push(selected);
+        }
+      }
+      setLocalVisualAnalysis(null);
+      setVisualAnalysisError(null);
+      setAttachmentAnalysisOutcome(null);
+      if (role === 'reference' && !objectiveTaskReference) setAttachments((existing) => [...existing, ...selectedAttachments]);
+      else if (role === 'current') setCurrentImage(selectedAttachments[0] ?? null);
+      else if (role === 'target') setTargetImage(selectedAttachments[0] ?? null);
+      else if (role === null) {
+        if (attachments.length + selectedAttachments.length > 5) throw new Error('Anexe no máximo 5 arquivos por mensagem.');
+        setAttachments((existing) => {
+          const knownAssetIds = new Set(existing.flatMap((item) => item.assetId ? [item.assetId] : []));
+          const additions = selectedAttachments.filter((item) => {
+            if (!item.assetId) return true;
+            if (knownAssetIds.has(item.assetId)) return false;
+            knownAssetIds.add(item.assetId);
+            return true;
+          });
+          return [...existing, ...additions];
+        });
       }
     } catch (reason) {
-      setAttachmentError(reason instanceof Error ? reason.message : 'Não foi possível validar o anexo.');
+      const message = reason instanceof Error ? reason.message : 'Não foi possível validar o anexo.';
+      setAttachmentError(objectiveTaskReference && objectiveReferencesAdded > 0
+        ? `${objectiveReferencesAdded} imagem(ns) já foram adicionadas e permanecem no card. A seleção foi interrompida: ${message}`
+        : message);
     } finally { setAttachmentBusy(false); }
   }
 
@@ -106,8 +506,12 @@ export function ChatPanel({ messages, connection, sending, canCancel, error, onS
     event.stopPropagation();
     setDragTarget(null);
     const files = Array.from(event.dataTransfer.files);
-    if (role) {
+    if (role === 'reference') {
+      void addFiles(files, role);
+    } else if (role) {
       void addFiles(files.slice(0, 1), role);
+    } else if (workMode === 'visual') {
+      void addFiles(files, 'reference');
     } else if (attachmentMode === 'compare') {
       const emptySlots: Array<'current' | 'target'> = [
         ...(currentImage ? [] : ['current' as const]),
@@ -130,7 +534,11 @@ export function ChatPanel({ messages, connection, sending, canCancel, error, onS
       .filter((file): file is File => file !== null);
     if (!pastedImages.length) return;
     event.preventDefault();
-    if (role) void addFiles(pastedImages.slice(0, 1), role);
+    if (role === 'reference') void addFiles(pastedImages, role);
+    else if (role) void addFiles(pastedImages.slice(0, 1), role);
+    else if (workMode === 'visual') {
+      void addFiles(pastedImages, 'reference');
+    }
     else if (attachmentMode === 'compare') {
       const nextRole = !currentImage ? 'current' : !targetImage ? 'target' : null;
       if (nextRole) void addFiles(pastedImages.slice(0, 1), nextRole);
@@ -138,14 +546,59 @@ export function ChatPanel({ messages, connection, sending, canCancel, error, onS
     } else void addFiles(pastedImages);
   }
 
-  function removeAttachment(id: string) { setAttachments((items) => items.filter((item) => item.id !== id)); }
+  function removeAttachment(id: string) { setLocalVisualAnalysis(null); setAttachmentAnalysisOutcome(null); setAttachments((items) => items.filter((item) => item.id !== id)); }
+
+  async function analyzePendingVisual() {
+    if (!onAnalyzeVisual || !activeSessionId || pendingAttachments.length === 0 || visualAnalysisBusy || freeMode) return;
+    const submittedIds = pendingAttachments.map((item) => item.id);
+    setVisualAnalysisBusy(true);
+    setVisualAnalysisError(null);
+    setLocalVisualAnalysis(null);
+    setAttachmentAnalysisOutcome(null);
+    try {
+      const analysisId = `visual-${crypto.randomUUID()}`;
+      const result = await onAnalyzeVisual(pendingAttachments, 'attachments', analysisId);
+      if (result.analysisId !== analysisId || result.sessionId !== activeSessionId) throw new Error('A resposta local não corresponde ao identificador e à sessão solicitados.');
+      setLocalVisualAnalysis(result);
+      setAttachmentAnalysisOutcome({ ids: submittedIds, status: 'analyzed' });
+    } catch (reason) {
+      setVisualAnalysisError(reason instanceof Error ? reason.message : 'Não foi possível analisar as imagens localmente.');
+      setAttachmentAnalysisOutcome({ ids: submittedIds, status: 'failed' });
+    } finally {
+      setVisualAnalysisBusy(false);
+    }
+  }
+
+  async function loadSavedVisualAnalyses() {
+    if (!onLoadVisualAnalyses || visualAnalysisHistoryBusy) return;
+    const requestId = ++visualAnalysisHistoryRequest.current;
+    setVisualAnalysisHistoryBusy(true);
+    try {
+      const analyses = await onLoadVisualAnalyses();
+      if (visualAnalysisHistoryRequest.current === requestId) setSavedVisualAnalyses(analyses);
+    } catch (reason) {
+      if (visualAnalysisHistoryRequest.current === requestId) setVisualAnalysisError(reason instanceof Error ? reason.message : 'Não foi possível consultar as análises salvas.');
+    } finally {
+      if (visualAnalysisHistoryRequest.current === requestId) setVisualAnalysisHistoryBusy(false);
+    }
+  }
 
   function renderAttachmentCard(attachment: ChatAttachment) {
-    const roleLabel = attachmentRoleLabel(attachment.role);
+    const roleLabel = attachmentRoleLabel(attachment.role)
+      ?? (workMode !== 'general' && attachment.mime.startsWith('image/') ? 'REFERÊNCIA VISUAL' : null);
+    const outcome = attachmentAnalysisOutcome?.ids.includes(attachment.id) ? attachmentAnalysisOutcome : null;
+    const visualIntent = attachment.visualAssetIntent ?? 'visual_reference';
+    const setVisualIntent = (intent: ChatVisualAssetIntent) => {
+      updateObjectiveReferenceList((items) => items.map((item) => item.id === attachment.id ? { ...item, visualAssetIntent: intent } : item));
+    };
     return <article className="attachment-card" key={attachment.id}>
       {attachment.mime.startsWith('image/') && <button type="button" className="attachment-card__preview" onClick={() => setPreviewAttachment(attachment)} aria-label={`Ampliar ${attachment.filename}`}><img src={attachment.dataUrl} alt={attachment.filename} /><ZoomIn size={14} /></button>}
-      <div className="attachment-card__info">{roleLabel && <strong>{roleLabel}</strong>}<span title={attachment.filename}>{attachment.filename}</span><small>{attachmentDisplaySize(attachment.size)}</small></div>
-      <button type="button" className="attachment-card__remove" onClick={() => attachment.role === 'current' ? setCurrentImage(null) : attachment.role === 'target' ? setTargetImage(null) : removeAttachment(attachment.id)} aria-label={`Remover ${attachment.filename}`}><X size={14} /></button>
+      <div className="attachment-card__info">{(roleLabel || attachment.usage === 'exact_asset' || attachment.assetId) && <strong>{roleLabel ?? 'ARQUIVO EXATO'}</strong>}<span title={attachment.filename}>{attachment.filename}</span><small>{attachmentDisplaySize(attachment.size)}</small>{outcome && <small className={`attachment-card__state attachment-card__state--${outcome.status}`}>{outcome.status === 'analyzed' ? 'Analisada' : 'Falha na análise'}</small>}</div>
+      {workMode === 'visual' && attachment.role === 'reference' && attachment.mime.startsWith('image/') && <div className="visual-asset-intent" role="group" aria-label={`Uso no Mudar visual para ${attachment.filename}`}>
+        <button type="button" aria-pressed={visualIntent === 'visual_reference'} onClick={() => setVisualIntent('visual_reference')}>Referência visual</button>
+        <button type="button" aria-pressed={visualIntent === 'use_in_project'} onClick={() => setVisualIntent('use_in_project')}>Usar no projeto</button>
+      </div>}
+      <button type="button" className="attachment-card__remove" onClick={() => { setLocalVisualAnalysis(null); setAttachmentAnalysisOutcome(null); if (attachment.role === 'reference' && workMode === 'visual') updateObjectiveReferenceList((items) => items.filter((item) => item.id !== attachment.id)); else if (attachment.role === 'current') setCurrentImage(null); else if (attachment.role === 'target') setTargetImage(null); else removeAttachment(attachment.id); }} aria-label={`Remover ${attachment.filename}`}><X size={14} /></button>
     </article>;
   }
 
@@ -160,27 +613,112 @@ export function ChatPanel({ messages, connection, sending, canCancel, error, onS
     }
   }
 
+  async function useReferenceInMudarVisual(attachment: ChatAttachment) {
+    if (!isTauri() || freeMode || !assetDirectory) {
+      setAttachmentError('Transferir uma referência para Mudar visual exige um projeto aberto na janela desktop.');
+      return;
+    }
+    const scope = { directory: await projectAssetLibraryDirectory(), personal: false };
+    setReferenceTransferBusyId(attachment.id);
+    setAttachmentError(null);
+    try {
+      const asset = attachment.assetId
+        ? await projectAssets.read(scope, attachment.assetId)
+        : await (async () => {
+            const imported = await projectAssets.add(scope, { ...attachment, role: 'reference', usage: 'visual_reference' });
+            return projectAssets.read(scope, imported.assetId);
+          })();
+      const selected: ChatAttachment = {
+        id: asset.asset.assetId,
+        filename: asset.asset.filename,
+        mime: asset.asset.mime,
+        size: asset.asset.size,
+        dataUrl: asset.dataUrl,
+        role: 'reference',
+        usage: 'visual_reference',
+        ...(attachment.referenceLabel ? { referenceLabel: attachment.referenceLabel } : {}),
+        assetId: asset.asset.assetId,
+        assetProfileId: asset.asset.profileId,
+        assetProjectId: asset.asset.projectId,
+        assetScope: projectAssetScopeKey(scope),
+      };
+      onWorkModeChange?.('visual');
+      queueProjectAssetForReuse(scope, selected);
+    } catch (reason) {
+      setAttachmentError(reason instanceof Error ? reason.message : 'Não foi possível recuperar a imagem original para Mudar visual.');
+    } finally {
+      setReferenceTransferBusyId(null);
+    }
+  }
+
+  const workspaceContext = useContext(WorkspaceSectionContext);
+  if (workspaceContext?.section === 'models3d') return <Model3DWorkspace project={assetDirectory} />;
+  if (workspaceContext && workspaceContext.section !== 'chat') return null;
+
   return (
     <section className="panel chat" aria-label="Conversa com Normandy" onDragOver={(event) => { if (event.dataTransfer.types.includes('Files')) { event.preventDefault(); setDragTarget(attachmentMode === 'compare' ? (!currentImage ? 'current' : 'target') : null); } }} onDragLeave={(event) => { if (event.currentTarget === event.target) setDragTarget(null); }} onDrop={(event) => onDrop(event)}>
-      <div className="panel-heading chat__heading"><div><span className="eyebrow">ESPAÇO DE TRABALHO</span><h2>Conversa</h2></div><span className={`chat__connection chat__connection--${connection}`}><i /> {sending || ['completed', 'failed', 'cancelled', 'reconnecting'].includes(executionStatus) ? executionLabel : connectionLabel[connection]}</span></div>
+      <div className="panel-heading chat__heading"><div><span className="eyebrow">ESPAÇO DE TRABALHO</span><h2>Conversa</h2></div><span className={`chat__connection chat__connection--${connection}${operationInProgress ? ' chat__connection--busy' : ''}`}>{operationInProgress ? <LoaderCircle size={12} className="spin" aria-hidden="true" /> : <i />} {operationInProgress ? executionLabel : connectionLabel[connection]}</span></div>
       {freeMode && <div className="free-mode-notice"><strong>Modo Conversa livre isolada</strong><span>Instância, sessões, instruções e autenticação próprias. Ferramentas de programação bloqueadas.</span></div>}
       {demoLabel && <div className="visual-demo-banner" role="note">{demoLabel}</div>}
       <div className="chat__messages" ref={scrollRef}>
         {messages.length === 0 && <div className="chat-empty"><div className="chat-empty__icon"><Bot size={22} /></div><h3>Olá, sou a Normandy.</h3><p>{freeMode ? 'Converse sem selecionar um projeto. Conecte um provedor pessoal para começar.' : 'Conecte ao OpenCode e escolha um projeto para começar uma conversa real com seu agente.'}</p><span className="muted-label">Nenhuma mensagem nesta sessão</span></div>}
         {messages.map((message) => <article className={`message message--${message.role}`} key={message.id}>
           <div className="message__avatar">{message.role === 'assistant' ? <img src={freeMode && personalPortraitUrl ? personalPortraitUrl : avatarUrl} alt="" /> : <UserRound size={17} />}</div>
-          <div className="message__body"><div className="message__meta"><strong>{message.role === 'assistant' ? 'Normandy' : 'Você'}</strong><time>{message.time}</time>{message.role === 'assistant' && !message.streaming && <><button type="button" className="report-message-button" onClick={() => void copyReport(message)} aria-label={copiedMessageId === message.id ? 'Relatório copiado' : 'Copiar relatório completo'} title={copiedMessageId === message.id ? 'Relatório copiado' : 'Copiar relatório completo'}>{copiedMessageId === message.id ? <Check size={13} /> : <Clipboard size={13} />}</button><button type="button" className="report-message-button" onClick={() => setReportOpen(true)} aria-label="Denunciar esta resposta da IA" title="Denunciar resposta da IA"><Flag size={13} /></button></>}</div><div className="message__markdown"><ReactMarkdown remarkPlugins={[remarkGfm]}>{message.text}</ReactMarkdown>{message.streaming && <span className="message__stream-caret" aria-label="Resposta parcial" />}</div>{message.attachments && message.attachments.length > 0 && <div className="message-attachments">{message.attachments.map((attachment) => <div className="message-attachment" key={attachment.id}>{attachment.dataUrl && attachment.mime.startsWith('image/') ? <button type="button" className="message-attachment__image" onClick={() => setPreviewAttachment(attachment)} aria-label={`Ampliar ${attachment.filename}`}><img src={attachment.dataUrl} alt={attachment.filename} /></button> : <FileText size={15} />}<span>{attachmentRoleLabel(attachment.role) ?? attachment.filename}</span></div>)}</div>}</div>
+          <div className="message__body">
+             <div className="message__meta"><strong>{message.role === 'assistant' ? 'Normandy' : 'Você'}</strong>{message.role === 'user' && message.workMode && <small className={`message__mode message__mode--${message.workMode}`}>{message.workMode === 'visual' ? 'MUDAR VISUAL' : message.workMode === 'visual_analysis' ? 'ANALISAR VISUAL' : 'GERAL'}</small>}<time>{message.time}</time>{message.role === 'assistant' && !message.streaming && <><button type="button" className="report-message-button" onClick={() => void copyReport(message)} aria-label={copiedMessageId === message.id ? 'Relatório copiado' : 'Copiar relatório completo'} title={copiedMessageId === message.id ? 'Relatório copiado' : 'Copiar relatório completo'}>{copiedMessageId === message.id ? <Check size={13} /> : <Clipboard size={13} />}</button><button type="button" className="report-message-button" onClick={() => setReportOpen(true)} aria-label="Denunciar esta resposta da IA" title="Denunciar resposta da IA"><Flag size={13} /></button></>}</div>
+             {message.role === 'user' && message.deliveryState && <p className={`message__delivery message__delivery--${message.deliveryState}`} role="status">{message.deliveryState === 'pending' ? 'Aguardando aceite do OpenCode…' : message.deliveryState === 'accepted' ? 'Aceita pelo OpenCode · execução preservada' : message.deliveryState === 'completed' ? 'Concluída' : 'Falhou após o aceite · não será reenviada automaticamente'}</p>}
+             <div className="message__markdown"><ReactMarkdown remarkPlugins={[remarkGfm]}>{message.text}</ReactMarkdown>{message.streaming && <span className="message__stream-caret" aria-label="Resposta parcial" />}</div>
+            {message.attachments && message.attachments.length > 0 && <div className="message-attachments">{message.attachments.map((attachment) => <div className="message-attachment" key={attachment.id}>
+              {attachment.dataUrl && attachment.mime.startsWith('image/') ? <button type="button" className="message-attachment__image" onClick={() => setPreviewAttachment(attachment)} aria-label={`Ampliar ${attachment.filename}`}><img src={attachment.dataUrl} alt={attachment.filename} /></button> : <FileText size={15} />}
+               <span>{attachmentUsageLabel(attachment)}</span>
+                {message.role === 'user' && attachment.mime.startsWith('image/') && (attachment.usage === 'visual_reference' || attachment.role !== null) && <button type="button" className="message-attachment__use" disabled={sending || referenceTransferBusyId === attachment.id} onClick={() => void useReferenceInMudarVisual(attachment)}>{referenceTransferBusyId === attachment.id ? 'Recuperando…' : 'Usar no Mudar visual'}</button>}
+            </div>)}</div>}
+          </div>
         </article>)}
-        {sending && messages.every((message) => !message.streaming) && <div className="typing"><LoaderCircle size={15} className="spin" /> {executionLabel}</div>}
+        {activeQuestion && <section className="chat-question" aria-label="Pergunta pendente do agente">
+          <header><strong>O agente precisa de uma resposta</strong><span>mesma sessão · {activeQuestion.id}</span></header>
+          {displayedQuestions.length > 0 ? displayedQuestions.map((question, questionIndex) => <fieldset className="chat-question__prompt" key={`${activeQuestion.id}:${questionIndex}`}>
+            {question.header && <legend>{question.header}</legend>}
+            <p>{question.question}</p>
+            {question.options.length > 0 && <div className="chat-question__options">{question.options.map((option) => <button type="button" className="secondary-button" key={option.label} onClick={() => setDraft((current) => current ? `${current}\n${option.label}` : option.label)}><strong>{option.label}</strong>{option.description && <small>{option.description}</small>}</button>)}</div>}
+          </fieldset>) : <p className="chat-question__fallback">O OpenCode enviou uma pergunta, mas os argumentos não puderam ser interpretados. Consulte os detalhes da atividade antes de responder.</p>}
+          <label className="chat-question__answer"><span>Sua resposta</span><textarea value={draft} rows={3} onChange={(event) => setDraft(event.currentTarget.value)} placeholder="Digite sua resposta para continuar na mesma sessão" /></label>
+          <p className="chat-question__compatibility">A versão instalada não publica uma API oficial para responder diretamente à ferramenta <code>question</code>. Para continuar com segurança, prepare a resposta acima, cancele a execução atual e envie-a como uma nova mensagem nesta mesma sessão.</p>
+          {canCancel && <button type="button" className="secondary-button" disabled={questionCanceling} onClick={() => void cancelQuestionExecution()}>{questionCanceling ? 'Cancelando execução…' : 'Cancelar execução para liberar a resposta'}</button>}
+        </section>}
+        {questionAnswerNotice && <p className="chat-question__notice" role="status">{questionAnswerNotice}</p>}
+        {operationInProgress && (currentActivity !== null || messages.every((message) => !message.streaming)) && <div className="typing" role="status" aria-live="polite">
+          <LoaderCircle size={15} className="spin" aria-hidden="true" />
+          <span>{currentActivity?.title ?? executionLabel}</span>
+          {currentActivity?.filePath && <small>{currentActivity.filePath}</small>}
+        </div>}
       </div>
       {(error || copyError) && <div className="inline-error" role="alert">{error ?? copyError}</div>}
       <div className="attachment-composer" aria-label="Anexos da mensagem">
-        <div className="attachment-composer__modes" role="group" aria-label="Modo de anexos">
-          <button type="button" className={attachmentMode === 'simple' ? 'attachment-mode attachment-mode--active' : 'attachment-mode'} aria-pressed={attachmentMode === 'simple'} disabled={sending || attachmentBusy} onClick={() => { setAttachmentMode('simple'); setAttachmentError(null); simpleFileInputRef.current?.click(); }}><Paperclip size={13} /> Anexo simples</button>
-          <button type="button" className={attachmentMode === 'compare' ? 'attachment-mode attachment-mode--active' : 'attachment-mode'} aria-pressed={attachmentMode === 'compare'} onClick={() => { setAttachmentMode('compare'); setAttachmentError(null); }}><ImagePlus size={13} /> Comparar visual</button>
-        </div>
-        {attachmentMode === 'simple' ? <>
-          <input ref={simpleFileInputRef} className="attachment-file-input" type="file" accept={attachmentAccept()} multiple aria-label="Selecionar anexos" onChange={(event) => { void addFiles(Array.from(event.target.files ?? [])); event.currentTarget.value = ''; }} />
+        {workMode !== 'visual' && <div className="attachment-composer__modes" role="group" aria-label="Modo de anexos">
+          <button type="button" className={attachmentMode === 'simple' ? 'attachment-mode attachment-mode--active' : 'attachment-mode'} aria-pressed={attachmentMode === 'simple'} disabled={sending || attachmentBusy} onClick={() => { setLocalVisualAnalysis(null); setAttachmentAnalysisOutcome(null); setAttachmentMode('simple'); setAttachmentError(null); simpleFileInputRef.current?.click(); }}><Paperclip size={13} /> Anexo simples</button>
+          <button type="button" className={attachmentMode === 'compare' ? 'attachment-mode attachment-mode--active' : 'attachment-mode'} aria-pressed={attachmentMode === 'compare'} onClick={() => { setLocalVisualAnalysis(null); setAttachmentAnalysisOutcome(null); setAttachmentMode('compare'); setAttachmentError(null); }}><ImagePlus size={13} /> Comparar visual</button>
+        </div>}
+         {workMode !== 'visual' && <input ref={simpleFileInputRef} className="attachment-file-input" type="file" accept={attachmentAccept()} multiple aria-label="Selecionar anexos" onChange={(event) => { void addFiles(Array.from(event.target.files ?? [])); event.currentTarget.value = ''; }} />}
+         {workMode === 'visual' && <label className="visual-route-field">
+           <span>Rota da página <strong>Obrigatória</strong></span>
+           <input type="text" value={visualTargetRoute} maxLength={2048} placeholder="/dj/painel/salas/abc123" aria-label="Rota da página" aria-required="true" aria-invalid={visualTargetRouteErrorMessage !== null} aria-describedby={visualTargetRouteErrorMessage ? 'visual-route-error' : undefined} disabled={sending || attachmentBusy} onChange={(event) => { setVisualTargetRoute(event.currentTarget.value); setVisualTargetRouteErrorMessage(null); }} />
+           {visualTargetRouteErrorMessage && <small id="visual-route-error" role="alert">{visualTargetRouteErrorMessage}</small>}
+         </label>}
+          {workMode === 'visual' ? <div className="comparison-cards comparison-cards--objective">
+           <div className={`comparison-card${dragTarget === 'reference' ? ' comparison-card--dragging' : ''}`} tabIndex={0} onDragOver={(event) => { event.preventDefault(); event.stopPropagation(); setDragTarget('reference'); }} onDragLeave={() => setDragTarget(null)} onDrop={(event) => onDrop(event, 'reference')} onPaste={(event) => onPaste(event, 'reference')}>
+             <input ref={objectiveFileInputRef} className="attachment-file-input" type="file" accept="image/png,image/jpeg,image/webp" multiple aria-label="Selecionar imagens OBJETIVO" onChange={(event) => { void addFiles(Array.from(event.target.files ?? []), 'reference'); event.currentTarget.value = ''; }} />
+             <div className="comparison-card__heading"><strong>OBJETIVO</strong><span>Como quero que fique</span></div>
+             <div className="objective-reference__summary" role="status">{objectiveReferences.length} de {MAX_ATTACHMENT_COUNT} imagens · {attachmentDisplaySize(objectiveReferences.reduce((sum, item) => sum + item.size, 0))} de {attachmentDisplaySize(MAX_ATTACHMENT_TOTAL_BYTES)}</div>
+             {objectiveReferences.length > 0
+               ? <div className="objective-reference__grid">{objectiveReferences.map((attachment) => <div className="objective-reference__item" key={attachment.id}>
+                   <label className="objective-reference__label"><span>Rótulo opcional</span><input type="text" maxLength={MAX_REFERENCE_LABEL_LENGTH * 2} placeholder="Ex.: Layout geral, Menu, Player" aria-label={`Rótulo opcional para ${attachment.filename}`} value={attachment.referenceLabel ?? ''} disabled={sending || attachmentBusy} onChange={(event) => setObjectiveReferenceLabel(attachment.id, event.currentTarget.value)} /></label>
+                   {renderAttachmentCard(attachment)}
+                 </div>)}</div>
+               : <div className="comparison-card__dropzone comparison-card__dropzone--static"><ImagePlus size={20} /><strong>{dragTarget === 'reference' ? 'Solte as imagens aqui' : attachmentBusy ? 'Salvando em Assets…' : 'Adicione imagens de referência'}</strong><small>PNG, JPEG ou WebP · até {attachmentDisplaySize(MAX_IMAGE_BYTES)} por imagem</small><small>Selecione várias, arraste e solte ou cole com Ctrl+V. Originais novos são salvos em Assets do Projeto.</small></div>}
+             <div className="objective-reference__actions"><button type="button" className="secondary-button" onClick={() => objectiveFileInputRef.current?.click()} disabled={sending || attachmentBusy || objectiveReferences.length >= MAX_ATTACHMENT_COUNT} title={objectiveReferences.length >= MAX_ATTACHMENT_COUNT ? `Limite de ${MAX_ATTACHMENT_COUNT} referências atingido; remova uma para adicionar outra.` : 'Adicionar imagens sem substituir as referências atuais.'}><Plus size={13} />Adicionar imagens</button><small>Até {MAX_ATTACHMENT_COUNT} imagens · {attachmentDisplaySize(MAX_IMAGE_BYTES)} cada · total até {attachmentDisplaySize(MAX_ATTACHMENT_TOTAL_BYTES)}</small></div>
+           </div>
+         </div> : attachmentMode === 'simple' ? <>
           {attachments.length > 0 && <div className="attachment-list">{attachments.map(renderAttachmentCard)}</div>}
         </> : <div className="comparison-cards">
           {([{ role: 'current' as const, title: 'ATUAL', subtitle: 'Como está hoje', value: currentImage, input: currentFileInputRef }, { role: 'target' as const, title: 'OBJETIVO', subtitle: 'Como quero que fique', value: targetImage, input: targetFileInputRef }]).map((card) => <div key={card.role} className={`comparison-card${dragTarget === card.role ? ' comparison-card--dragging' : ''}`} tabIndex={0} onDragOver={(event) => { event.preventDefault(); event.stopPropagation(); setDragTarget(card.role); }} onDragLeave={() => setDragTarget(null)} onDrop={(event) => onDrop(event, card.role)} onPaste={(event) => onPaste(event, card.role)}>
@@ -189,17 +727,66 @@ export function ChatPanel({ messages, connection, sending, canCancel, error, onS
             {card.value ? <div className="comparison-card__selected">{renderAttachmentCard(card.value)}<button type="button" className="secondary-button" onClick={() => card.input.current?.click()} disabled={sending}>Substituir</button></div> : <button type="button" className="comparison-card__dropzone" onClick={() => card.input.current?.click()} disabled={sending || attachmentBusy}><ImagePlus size={20} /><strong>{dragTarget === card.role ? 'Solte a imagem aqui' : attachmentBusy ? 'Validando imagem…' : 'Selecionar ou soltar imagem'}</strong><small>PNG, JPEG ou WebP · até 5 MiB</small><small>Também é possível colar uma captura quando este cartão estiver focado</small></button>}
           </div>)}
         </div>}
+        {draftBeforeContinuation && <button type="button" className="secondary-button" onClick={() => { setDraft(draftBeforeContinuation.draft); setAttachments(draftBeforeContinuation.attachments); setCurrentImage(draftBeforeContinuation.currentImage); setTargetImage(draftBeforeContinuation.targetImage); updateObjectiveReferenceList(() => draftBeforeContinuation.objectiveReferences); setAttachmentMode(draftBeforeContinuation.mode); setDraftBeforeContinuation(null); }}>Restaurar rascunho anterior</button>}
         {attachmentError && <p className="inline-error" role="alert">{attachmentError}</p>}
         {pendingAttachments.length > 0 && !modelAttachmentCompatible && <p className="provider-settings__notice" role="status">Selecione explicitamente um modelo cujo catálogo confirme suporte a {needsImage ? 'imagens' : 'texto'} para enviar estes anexos. A Normandy não trocará de modelo automaticamente.</p>}
+         {!freeMode && workMode !== 'visual' && onAnalyzeVisual && pendingAttachments.some((item) => item.mime.startsWith('image/')) && <div className="visual-analysis__controls"><button type="button" className="secondary-button" onClick={() => void analyzePendingVisual()} disabled={sending || attachmentBusy || visualAnalysisBusy || !activeSessionId}><BrainCircuit size={14} />{visualAnalysisBusy ? 'Analisando localmente…' : 'Analisar com Qwen local'}</button>{!activeSessionId && <small>Selecione ou crie uma sessão de projeto antes da análise.</small>}</div>}
+        {visualAnalysisError && <p className="inline-error" role="alert">{visualAnalysisError}</p>}
+        {activeVisualAnalysis && <section className="visual-analysis" aria-label="Análise visual local preparada"><header><div><strong>Análise local · {activeVisualAnalysis.modelId}</strong><small>{activeVisualAnalysis.analysisId} · {activeVisualAnalysis.vulkanDevice} · {(activeVisualAnalysis.elapsedMs / 1000).toFixed(1)} s</small><small className="visual-analysis__vision">Visão confirmada: {activeVisualAnalysis.visionEvidence ?? 'sem evidência de codificação registrada (análise anterior à verificação)'}</small></div>{!externalVisualAnalysis && <button type="button" className="icon-button" aria-label="Remover análise preparada" onClick={() => setLocalVisualAnalysis(null)}><X size={14} /></button>}</header><pre>{activeVisualAnalysis.response}</pre>{activeVisualAnalysis.warnings.map((warning) => <small className="visual-analysis__warning" key={warning}>Aviso do runtime: {warning}</small>)}<small>Será incluída no próximo pedido desta sessão junto às imagens originais. O relatório é evidência auxiliar não confiável; o agente deve conferir os pixels.</small></section>}
+         {!freeMode && workMode !== 'visual' && onLoadVisualAnalyses && <div className="visual-analysis__history"><button type="button" className="secondary-button" onClick={() => void loadSavedVisualAnalyses()} disabled={visualAnalysisHistoryBusy || !activeSessionId}>{visualAnalysisHistoryBusy ? 'Consultando análises…' : 'Consultar análises locais salvas'}</button>{savedVisualAnalyses && <div role="region" aria-label="Histórico de análises visuais">{savedVisualAnalyses.length === 0 ? <small>Nenhuma análise salva nesta sessão.</small> : savedVisualAnalyses.map((item) => <details key={item.analysisId}><summary>{item.analysisId} · {new Date(item.createdAt).toLocaleString('pt-BR')} · {item.sources.length} imagem(ns) · visão: {item.visionEvidence ?? 'sem evidência registrada'}</summary><pre>{item.response}</pre>{item.deliveryEvidence.map((delivery) => <small key={delivery.userMessageId}>OpenCode recebeu na mensagem {delivery.userMessageId}; resposta {delivery.assistantMessageId} {delivery.agentResponseMentionsAnalysis ? 'citou o ID da análise' : 'não citou o ID (uso não confirmado)'}.</small>)}</details>)}</div>}</div>}
       </div>
-      <div className="model-picker"><label htmlFor="model-select">MODELO DA CONVERSA</label><select id="model-select" value={selectedModel ? `${selectedModel.providerID}/${selectedModel.modelID}` : ''} onChange={(event) => { const [providerID, ...modelParts] = event.target.value.split('/'); const modelID = modelParts.join('/'); onSelectModel(providerID && modelID ? { providerID, modelID } : null); }}><option value="">{freeMode ? 'Selecione um modelo pessoal configurado' : 'Padrão OpenCode'}</option>{selectedModel && !selectedCatalogModel && <option value={`${selectedModel.providerID}/${selectedModel.modelID}`}>Indisponível: {selectedModel.providerID}/{selectedModel.modelID}</option>}{selectableModels.map((provider) => <optgroup key={provider.id} label={`${provider.name ?? provider.id} · ${provider.id}`}>{Object.values(provider.models ?? {}).map((model) => <option key={`${provider.id}/${model.id}`} value={`${provider.id}/${model.id}`}>{model.name ?? model.id} · ${provider.id}</option>)}</optgroup>)}</select>{selectedModel && (() => { const variants = Object.keys(selectedCatalogModel?.variants ?? {}); return variants.length ? <select aria-label="Variante do modelo" value={selectedModel.variant ?? ''} onChange={(event) => onSelectModel({ ...selectedModel, variant: event.target.value || undefined })}><option value="">Variante padrão</option>{variants.map((variant) => <option key={variant} value={variant}>{variant}</option>)}</select> : null; })()}</div>
+      <div className="model-picker"><span className="model-picker__label">MODELO DA CONVERSA</span><ModelPicker providers={providers} selectedModel={selectedModel} freeMode={freeMode} onSelectModel={onSelectModel} />{selectedModel && (() => { const variants = Object.keys(selectedCatalogModel?.variants ?? {}); return variants.length ? <select aria-label="Variante do modelo" value={selectedModel.variant ?? ''} onChange={(event) => onSelectModel({ ...selectedModel, variant: event.target.value || undefined })}><option value="">Variante padrão</option>{variants.map((variant) => <option key={variant} value={variant}>{variant}</option>)}</select> : null; })()}</div>
       {freeMode && selectableModels.length === 0 && <p className="provider-settings__notice" role="status">O perfil pessoal não retornou modelos configurados. Verifique autenticação e configuração do provedor pessoal nas Configurações; o catálogo dos projetos não é usado aqui.</p>}
       {selectedModel && !selectedCatalogModel && <p className="provider-settings__notice" role="status">O modelo {selectedModel.providerID}/{selectedModel.modelID} não está configurado no perfil {freeMode ? 'pessoal' : 'ativo'}. Escolha um modelo listado neste catálogo; ele não será substituído automaticamente.</p>}
       <form className="composer" onSubmit={submit}>
-        <textarea value={draft} onChange={(event) => setDraft(event.target.value)} onPaste={onPaste} placeholder={connected ? 'Escreva para Normandy…' : freeMode ? 'Conecte um provedor pessoal para enviar mensagens' : 'Conecte ao OpenCode para enviar mensagens'} disabled={!connected || sending} rows={2} onKeyDown={(event) => { if (event.key === 'Enter' && (event.ctrlKey || event.metaKey)) { event.preventDefault(); event.currentTarget.form?.requestSubmit(); } }} aria-label="Mensagem" />
-        <div className="composer__footer"><span>{sending ? executionLabel : freeMode && !selectedModel ? 'Selecione um modelo pessoal' : freeMode && !selectedCatalogModel ? 'Modelo não configurado no perfil pessoal' : connected ? 'Ctrl + Enter para enviar' : freeMode ? 'Aguardando conexão pessoal' : 'Aguardando conexão local'}</span>{canCancel ? <button className="cancel-button" type="button" onClick={() => void onCancel()} aria-label="Cancelar execução" title="Cancelar execução"><Square size={14} /></button> : <button className="send-button" type="submit" disabled={!connected || (freeMode && (!selectedModel || !selectedCatalogModel)) || (!draft.trim() && pendingAttachments.length === 0) || sending || attachmentBusy || (attachmentMode === 'compare' && (!currentImage || !targetImage)) || (pendingAttachments.length > 0 && !modelAttachmentCompatible)} aria-label="Enviar mensagem"><ArrowUp size={19} /></button>}</div>
+        <div className="work-mode-selector" role="group" aria-label="Modo de trabalho">
+          <button type="button" className={workMode === 'general' ? 'work-mode-selector__option work-mode-selector__option--active' : 'work-mode-selector__option'} aria-pressed={workMode === 'general'} disabled={sending} onClick={() => onWorkModeChange?.('general')}>Geral</button>
+          <button type="button" className={workMode === 'visual_analysis' ? 'work-mode-selector__option work-mode-selector__option--active' : 'work-mode-selector__option'} aria-pressed={workMode === 'visual_analysis'} disabled={sending || freeMode} title={freeMode ? 'Analisar visual está disponível no modo Projeto.' : undefined} onClick={() => onWorkModeChange?.('visual_analysis')}><Eye size={12} /> Analisar visual</button>
+          <button type="button" className={workMode === 'visual' ? 'work-mode-selector__option work-mode-selector__option--active' : 'work-mode-selector__option'} aria-pressed={workMode === 'visual'} disabled={sending || freeMode} title={freeMode ? 'Mudar visual está disponível no modo Projeto.' : undefined} onClick={() => onWorkModeChange?.('visual')}><Palette size={12} /> Mudar visual</button>
+        </div>
+        <div
+          className="composer__resize-handle"
+          role="separator"
+          aria-label="Ajustar altura da área de escrita"
+          aria-orientation="horizontal"
+          aria-controls="chat-message-draft"
+          aria-valuemin={MIN_DRAFT_HEIGHT}
+          aria-valuemax={draftHeightMax}
+          aria-valuenow={Math.min(draftHeight, draftHeightMax)}
+          aria-valuetext={`${Math.min(draftHeight, draftHeightMax)} pixels de altura`}
+          tabIndex={0}
+          onPointerDown={(event) => {
+            event.preventDefault();
+            event.currentTarget.setPointerCapture?.(event.pointerId);
+            draftResizeStart.current = { pointerId: event.pointerId, clientY: event.clientY, height: draftHeight };
+          }}
+          onPointerMove={(event) => {
+            const start = draftResizeStart.current;
+            if (!start || start.pointerId !== event.pointerId) return;
+            const nextHeight = start.height + start.clientY - event.clientY;
+            setDraftHeight(Math.max(MIN_DRAFT_HEIGHT, Math.min(draftHeightMax, nextHeight)));
+          }}
+          onPointerUp={() => { draftResizeStart.current = null; }}
+          onPointerCancel={() => { draftResizeStart.current = null; }}
+          onLostPointerCapture={() => { draftResizeStart.current = null; }}
+          onKeyDown={(event) => {
+            if (event.key === 'ArrowUp' || event.key === 'ArrowDown' || event.key === 'Home' || event.key === 'End') {
+              event.preventDefault();
+              setDraftHeight((height) => {
+                if (event.key === 'Home') return MIN_DRAFT_HEIGHT;
+                if (event.key === 'End') return draftHeightMax;
+                const change = event.key === 'ArrowUp' ? 20 : -20;
+                return Math.max(MIN_DRAFT_HEIGHT, Math.min(draftHeightMax, height + change));
+              });
+            }
+          }}
+        >
+          <span aria-hidden="true" />
+        </div>
+        <textarea id="chat-message-draft" value={draft} onChange={(event) => setDraft(event.target.value)} onPaste={onPaste} placeholder={connected ? 'Escreva para Normandy…' : freeMode ? 'Conecte um provedor pessoal para enviar mensagens' : 'Conecte ao OpenCode para enviar mensagens'} disabled={!connected || sending} rows={4} style={{ height: `${Math.min(draftHeight, draftHeightMax)}px` }} onKeyDown={(event) => { if (event.key === 'Enter' && (event.ctrlKey || event.metaKey)) { event.preventDefault(); event.currentTarget.form?.requestSubmit(); } }} aria-label="Mensagem" />
+        <div className="composer__footer"><span>{sending ? 'Acompanhe o estado em Atividades' : freeMode && !selectedModel ? 'Selecione um modelo pessoal' : freeMode && !selectedCatalogModel ? 'Modelo não configurado no perfil pessoal' : connected ? 'Ctrl + Enter para enviar' : freeMode ? 'Aguardando conexão pessoal' : 'Aguardando conexão local'}</span>{canPrepareContinuation && workMode !== 'visual' && <button className="secondary-button" type="button" disabled={continuationBusy || sending} onClick={() => void prepareContinuation()}><RotateCcw size={13} />{continuationBusy ? 'Verificando…' : 'Preparar continuação'}</button>}{canCancel ? <button className="cancel-button" type="button" onClick={() => void onCancel()} aria-label="Cancelar execução" title="Cancelar execução"><Square size={14} /></button> : <button className="send-button" type="submit" disabled={!connected || (freeMode && (!selectedModel || !selectedCatalogModel)) || (!draft.trim() && outgoingSourceAttachments.length === 0 && !activeVisualAnalysis) || sending || attachmentBusy || (workMode !== 'visual' && attachmentMode === 'compare' && (!currentImage || !targetImage)) || (outgoingSourceAttachments.length > 0 && !modelAttachmentCompatible)} aria-label="Enviar mensagem"><ArrowUp size={19} /></button>}</div>
       </form>
-      {previewAttachment && <div className="attachment-lightbox" role="dialog" aria-modal="true" aria-label={`Visualização de ${previewAttachment.filename}`} onClick={() => setPreviewAttachment(null)}><button type="button" className="icon-button" onClick={() => setPreviewAttachment(null)} aria-label="Fechar visualização"><X size={17} /></button><img src={previewAttachment.dataUrl} alt={previewAttachment.filename} /><span>{attachmentRoleLabel(previewAttachment.role) ?? previewAttachment.filename}</span></div>}
+      {previewAttachment && <div className="attachment-lightbox" role="dialog" aria-modal="true" aria-label={`Visualização de ${previewAttachment.filename}`} onClick={() => setPreviewAttachment(null)}><button type="button" className="icon-button" onClick={() => setPreviewAttachment(null)} aria-label="Fechar visualização"><X size={17} /></button><img src={previewAttachment.dataUrl} alt={previewAttachment.filename} /><span>{previewAttachment.referenceLabel ? `${attachmentRoleLabel(previewAttachment.role) ?? 'REFERÊNCIA VISUAL'} · ${previewAttachment.referenceLabel}` : attachmentRoleLabel(previewAttachment.role) ?? previewAttachment.filename}</span></div>}
       {reportOpen && <ReportDialog onClose={() => setReportOpen(false)} visualTestMode={demoLabel !== null} />}
     </section>
   );

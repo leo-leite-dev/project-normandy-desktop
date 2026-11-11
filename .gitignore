@@ -9,6 +9,8 @@ test-results/
 src-tauri/target/
 src-tauri/gen/
 artifacts/
+# Official OpenCode v2 runtime provisioned locally for development and Tauri bundles
+.opencode-v2.2.5/
 
 # Local environment and credentials
 .env
@@ -63,3 +65,5 @@ logs/
 Thumbs.db
 Desktop.ini
 screenshots/*.png
+.normandy/screenshots/*
+!.normandy/screenshots/.gitignore

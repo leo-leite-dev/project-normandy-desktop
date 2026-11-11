@@ -1,8 +1,16 @@
 import { useEffect, useMemo, useRef, useState } from 'react';
-import { ImagePlus, LoaderCircle, ScanEye, X } from 'lucide-react';
+import { isTauri } from '@tauri-apps/api/core';
+import { listen } from '@tauri-apps/api/event';
+import { BrainCircuit, ImagePlus, LoaderCircle, ScanEye, WandSparkles, X } from 'lucide-react';
 import { open } from '@tauri-apps/plugin-dialog';
-import type { MirrorImageGenerator, MirrorImagePreview, MirrorImageResult, MirrorMemory } from '../types';
+import type { LocalMirrorEvaluation, LocalMirrorGenerationProgress, LocalMirrorGenerationResult, LocalMirrorGeneratorStatus, LocalMirrorVisionProgress, LocalMirrorVisionRunResult, LocalMirrorVisionStatus, MirrorImageGenerator, MirrorImageGeneratorCatalog, MirrorImagePreview, MirrorImageResult, MirrorMemory } from '../types';
 import { mirrorImageDataUrl } from '../services/personal-mirror';
+import {
+  DEFAULT_LOCAL_MIRROR_AUTONOMY_INTERVAL_MINUTES,
+  DEFAULT_LOCAL_MIRROR_AUTONOMY_MAX_ATTEMPTS,
+  LOCAL_MIRROR_AUTONOMY_ATTEMPT_OPTIONS,
+  LOCAL_MIRROR_AUTONOMY_INTERVAL_OPTIONS_MINUTES,
+} from '../services/local-mirror-autonomy-scheduler';
 
 interface PendingPortrait {
   filename: string;
@@ -20,8 +28,21 @@ interface Props {
   canCancel: boolean;
   canAnalyzeImage: boolean;
   imageGenerators: MirrorImageGenerator[];
+  imageGeneratorCatalog: MirrorImageGeneratorCatalog | null;
+  imageGeneratorCatalogError: string | null;
+  localGeneratorStatus: LocalMirrorGeneratorStatus;
+  localVisionStatus: LocalMirrorVisionStatus;
+  enableAestheticAutonomy?: boolean;
   onReflect: (portraitDataUrl: string, portraitVersionId: string) => Promise<void>;
   onSetAutonomy: (enabled: boolean, generator?: MirrorImageGenerator | null) => Promise<void>;
+  onSetLocalAutonomy: (enabled: boolean) => Promise<void>;
+  onSetLocalAutonomySchedule: (intervalMinutes: number, maxAttempts: number) => Promise<void>;
+  onSelectLocalGenerator: (executablePath: string) => Promise<LocalMirrorGeneratorStatus>;
+  onSelectLocalVisionModel: (executablePath: string) => Promise<LocalMirrorVisionStatus>;
+  onEvaluateLocalVision: (kind: 'analysis' | 'comparison', comparedPortraitVersionId?: string) => Promise<LocalMirrorVisionRunResult>;
+  canCreatePersonalReflection: boolean;
+  onCreatePersonalReflection: (evaluationId: string) => Promise<void>;
+  onGenerateLocal: (operationId: string, prompt: string) => Promise<LocalMirrorGenerationResult>;
   onPreviewPortrait: (path: string) => Promise<MirrorImagePreview>;
   onSavePortrait: (portrait: PendingPortrait) => Promise<void>;
   onLoadPortraitVersion: (versionId: string) => Promise<MirrorImageResult>;
@@ -38,7 +59,44 @@ function observationDate(timestamp: number): string {
   return new Date(timestamp).toLocaleString('pt-BR', { dateStyle: 'medium', timeStyle: 'short' });
 }
 
-export function MirrorDialog({ memory, currentPortraitDataUrl, loading, loadError, automationNotice, canCancel, canAnalyzeImage, imageGenerators, onReflect, onSetAutonomy, onPreviewPortrait, onSavePortrait, onLoadPortraitVersion, onCancel, onRestorePortrait, onRetry, onClose }: Props) {
+function localRecommendationLabel(recommendation: LocalMirrorEvaluation['recommendation']): string {
+  switch (recommendation) {
+    case 'maintain_current': return 'Manter atual';
+    case 'prefer_candidate': return 'Preferir proposta';
+    case 'experiment': return 'Experimentar';
+    case 'inconclusive': return 'Inconclusivo';
+    default: return 'Sem recomendação explícita';
+  }
+}
+
+function confirmationLabel(status: LocalMirrorEvaluation['identityPreservation'] | LocalMirrorEvaluation['photorealisticStyle']): string {
+  if (status === 'confirmed') return 'Confirmada pelo Qwen';
+  if (status === 'not_confirmed') return 'Não confirmada pelo Qwen';
+  return 'Sem confirmação do Qwen';
+}
+
+function PersonalReflectionPanel({ evaluation, latest, available, busy, onCreate }: { evaluation: LocalMirrorEvaluation; latest: boolean; available: boolean; busy: boolean; onCreate: (evaluationId: string) => void }) {
+  return <div className="mirror-dialog__personal-reflection">
+    {evaluation.visualEvidence && <section className="mirror-dialog__local-evaluation" aria-label="Evidência visual registrada pelo Qwen">
+      <strong>Evidência visual registrada pelo Qwen</strong>
+      <p>{evaluation.visualEvidence}</p>
+    </section>}
+    {evaluation.personalReflection ? <section className="mirror-dialog__local-evaluation" aria-label="Reflexão pessoal da Normandy">
+      <strong>Minha reflexão estética</strong>
+      <p>{evaluation.personalReflection.text}</p>
+      <small>Formulada depois da avaliação registrada no Espelho.</small>
+    </section> : latest ? <div className="mirror-dialog__local-evaluation-actions">
+      <button type="button" className="secondary-button" onClick={() => onCreate(evaluation.id)} disabled={!available || busy}>
+        {busy ? 'Formulando reflexão…' : 'Formular reflexão estética'}
+      </button>
+      <small>{available
+        ? 'Usa o modelo de conversa pessoal selecionado e pode consumir sua cota; envia texto, sem anexar imagens.'
+        : 'Para registrar uma reflexão, selecione um modelo pessoal de texto configurado. Nenhum fallback é escolhido automaticamente.'}</small>
+    </div> : null}
+  </div>;
+}
+
+export function MirrorDialog({ memory, currentPortraitDataUrl, loading, loadError, automationNotice, canCancel, canAnalyzeImage, imageGenerators, imageGeneratorCatalog, imageGeneratorCatalogError, localGeneratorStatus, localVisionStatus, enableAestheticAutonomy = true, onReflect, onSetAutonomy, onSetLocalAutonomy, onSetLocalAutonomySchedule, onSelectLocalGenerator, onSelectLocalVisionModel, onEvaluateLocalVision, canCreatePersonalReflection, onCreatePersonalReflection, onGenerateLocal, onPreviewPortrait, onSavePortrait, onLoadPortraitVersion, onCancel, onRestorePortrait, onRetry, onClose }: Props) {
   const dialogRef = useRef<HTMLDialogElement>(null);
   const [panel, setPanel] = useState<Panel>('mirror');
   const [busy, setBusy] = useState(false);
@@ -49,6 +107,20 @@ export function MirrorDialog({ memory, currentPortraitDataUrl, loading, loadErro
   const [autonomyBusy, setAutonomyBusy] = useState(false);
   const [generatorKey, setGeneratorKey] = useState('');
   const [restoringVersion, setRestoringVersion] = useState<string | null>(null);
+  const [localGeneratorChoice, setLocalGeneratorChoice] = useState('');
+  const [localPrompt, setLocalPrompt] = useState('Transforme o cenário em um ambiente futurista com iluminação azul e ciano. Preserve ao máximo o rosto, olhos, cabelo, expressão, pose e proporções do retrato de referência.');
+  const [localGenerationRunning, setLocalGenerationRunning] = useState(false);
+  const [localGenerationOperationId, setLocalGenerationOperationId] = useState<string | null>(null);
+  const [localGenerationProgress, setLocalGenerationProgress] = useState<LocalMirrorGenerationProgress | null>(null);
+  const [localGeneratedPreview, setLocalGeneratedPreview] = useState<MirrorImageResult | null>(null);
+  const [localGeneratedElapsedMs, setLocalGeneratedElapsedMs] = useState<number | null>(null);
+  const [localGeneratedRuntimeInfo, setLocalGeneratedRuntimeInfo] = useState<string | null>(null);
+  const [localGeneratorBusy, setLocalGeneratorBusy] = useState(false);
+  const [localVisionBusy, setLocalVisionBusy] = useState(false);
+  const [localVisionOperationId, setLocalVisionOperationId] = useState<string | null>(null);
+  const [localVisionProgress, setLocalVisionProgress] = useState<LocalMirrorVisionProgress | null>(null);
+  const [localVisionResult, setLocalVisionResult] = useState<LocalMirrorEvaluation | null>(null);
+  const [personalReflectionBusyId, setPersonalReflectionBusyId] = useState<string | null>(null);
   const observations = useMemo(() => memory ? [
     ...memory.history,
     ...(memory.lastObservation ? [memory.lastObservation] : []),
@@ -59,6 +131,32 @@ export function MirrorDialog({ memory, currentPortraitDataUrl, loading, loadErro
     const chosen = imageGenerators.find((generator) => generator.providerId === memory?.autonomyGeneratorProviderId && generator.modelId === memory?.autonomyGeneratorModelId);
     setGeneratorKey(chosen ? `${chosen.providerId}/${chosen.modelId}` : '');
   }, [memory?.autonomyGeneratorProviderId, memory?.autonomyGeneratorModelId, imageGenerators]);
+
+  useEffect(() => {
+    if (!isTauri()) return;
+    let active = true;
+    let unlisten: (() => void) | undefined;
+    void listen<LocalMirrorGenerationProgress>('personal-mirror-generation-progress', ({ payload }) => {
+      if (payload.operationId === localGenerationOperationId) setLocalGenerationProgress(payload);
+    }).then((stop) => {
+      if (active) unlisten = stop;
+      else stop();
+    }).catch(() => undefined);
+    return () => { active = false; unlisten?.(); };
+  }, [localGenerationOperationId]);
+
+  useEffect(() => {
+    if (!isTauri()) return;
+    let active = true;
+    let unlisten: (() => void) | undefined;
+    void listen<LocalMirrorVisionProgress>('personal-mirror-vision-progress', ({ payload }) => {
+      if (payload.operationId === localVisionOperationId) setLocalVisionProgress(payload);
+    }).then((stop) => {
+      if (active) unlisten = stop;
+      else stop();
+    }).catch(() => undefined);
+    return () => { active = false; unlisten?.(); };
+  }, [localVisionOperationId]);
 
   useEffect(() => {
     const dialog = dialogRef.current;
@@ -93,6 +191,124 @@ export function MirrorDialog({ memory, currentPortraitDataUrl, loading, loadErro
     try { await onSetAutonomy(enabled, enabled ? generator : null); }
     catch (reason) { setError(reason instanceof Error ? reason.message : String(reason)); }
     finally { setAutonomyBusy(false); }
+  }
+
+  async function selectLocalGenerator() {
+    setError(null);
+    try {
+      const selected = await open({
+        multiple: false,
+        title: 'Selecionar sd-cli.exe do ambiente FLUX.2 Klein local',
+        filters: [{ name: 'sd-cli Windows', extensions: ['exe'] }],
+      });
+      if (typeof selected !== 'string') return;
+      setLocalGeneratorBusy(true);
+      const status = await onSelectLocalGenerator(selected);
+      setLocalGeneratorChoice(status.configured ? 'flux.2-klein-4b' : '');
+      if (!status.configured) setError(status.message);
+    } catch (reason) {
+      setError(reason instanceof Error ? reason.message : String(reason));
+    } finally { setLocalGeneratorBusy(false); }
+  }
+
+  async function selectLocalVisionModel() {
+    setError(null);
+    try {
+      const selected = await open({
+        multiple: false,
+        title: 'Selecionar llama-mtmd-cli.exe do ambiente Qwen3-VL local',
+        filters: [{ name: 'llama-mtmd-cli Windows', extensions: ['exe'] }],
+      });
+      if (typeof selected !== 'string') return;
+      setLocalGeneratorBusy(true);
+      const status = await onSelectLocalVisionModel(selected);
+      if (!status.configured) setError(status.message);
+    } catch (reason) {
+      setError(reason instanceof Error ? reason.message : String(reason));
+    } finally { setLocalGeneratorBusy(false); }
+  }
+
+  async function updateLocalAutonomySchedule(intervalMinutes: number, maxAttempts: number) {
+    setAutonomyBusy(true);
+    setError(null);
+    try {
+      await onSetLocalAutonomySchedule(intervalMinutes, maxAttempts);
+    } catch (reason) {
+      setError(reason instanceof Error ? reason.message : String(reason));
+    } finally {
+      setAutonomyBusy(false);
+    }
+  }
+
+  async function evaluateWithLocalVision(kind: 'analysis' | 'comparison', comparedPortraitVersionId?: string) {
+    if (!memory || !localVisionStatus.configured || (kind === 'comparison' && !comparedPortraitVersionId)) return;
+    const operationId = `vision-${globalThis.crypto?.randomUUID?.() ?? `${Date.now()}-${Math.random().toString(16).slice(2)}`}`;
+    setLocalVisionBusy(true);
+    setLocalVisionOperationId(operationId);
+    setLocalVisionProgress({ operationId, stage: 'queued', message: kind === 'analysis' ? 'Preparando a análise local do retrato…' : 'Preparando a comparação visual local…' });
+    setError(null);
+    try {
+      const result = await onEvaluateLocalVision(kind, comparedPortraitVersionId);
+      setLocalVisionResult(result.evaluation);
+      setLocalVisionProgress({ operationId, stage: 'completed', message: `Qwen3-VL concluiu em ${(result.evaluation.elapsedMs / 1000).toFixed(1)} s; recomendação textual: ${result.evaluation.recommendation}. Nenhuma versão foi aplicada.` });
+    } catch (reason) {
+      const message = reason instanceof Error ? reason.message : String(reason);
+      setLocalVisionProgress({ operationId, stage: 'failed', message });
+      setError(message);
+    } finally { setLocalVisionBusy(false); }
+  }
+
+  async function createPersonalReflection(evaluation: LocalMirrorEvaluation) {
+    if (!canCreatePersonalReflection || !evaluation.id) return;
+    setPersonalReflectionBusyId(evaluation.id);
+    setError(null);
+    try {
+      await onCreatePersonalReflection(evaluation.id);
+    } catch (reason) {
+      setError(reason instanceof Error ? reason.message : String(reason));
+    } finally {
+      setPersonalReflectionBusyId(null);
+    }
+  }
+
+  const inferenceBusy = busy || localGenerationRunning || localVisionBusy || personalReflectionBusyId !== null;
+  const latestLocalEvaluationId = memory?.localEvaluations?.at(-1)?.id;
+  const isLatestEvaluation = (evaluation: LocalMirrorEvaluation) => evaluation.id === latestLocalEvaluationId;
+  const currentLocalAnalysis = localVisionResult?.kind === 'analysis'
+    && localVisionResult.portraitVersionId === memory?.currentPortrait.versionId
+    ? localVisionResult
+    : [...(memory?.localEvaluations ?? [])].reverse().find((item) => item.kind === 'analysis' && item.portraitVersionId === memory?.currentPortrait.versionId);
+  const currentLocalComparison = localVisionResult?.kind === 'comparison'
+    && localVisionResult.portraitVersionId === memory?.currentPortrait.versionId
+    && localVisionResult.comparedPortraitVersionId === compareId
+    ? localVisionResult
+    : [...(memory?.localEvaluations ?? [])].reverse().find((item) => item.kind === 'comparison' && item.portraitVersionId === memory?.currentPortrait.versionId && item.comparedPortraitVersionId === compareId);
+
+  async function generateLocalPreview() {
+    if (!memory || localGeneratorChoice !== 'flux.2-klein-4b' || !localGeneratorStatus.configured) return;
+    const operationId = `local-${globalThis.crypto?.randomUUID?.() ?? `${Date.now()}-${Math.random().toString(16).slice(2)}`}`;
+    setBusy(true);
+    setLocalGenerationRunning(true);
+    setLocalGenerationOperationId(operationId);
+    setLocalGenerationProgress({ operationId, stage: 'queued', message: 'Validando retrato e ambiente local…', completed: null, total: null });
+    setLocalGeneratedPreview(null);
+    setLocalGeneratedElapsedMs(null);
+    setLocalGeneratedRuntimeInfo(null);
+    setError(null);
+    try {
+      const result = await onGenerateLocal(operationId, localPrompt);
+      setLocalGeneratedPreview(result.generated);
+      setLocalGeneratedElapsedMs(result.elapsedMs);
+      setLocalGeneratedRuntimeInfo([result.vulkanDevice, result.parameterMemory].filter((value): value is string => Boolean(value)).join(' · ') || 'Backend solicitado: Vulkan0; métricas adicionais do driver indisponíveis.');
+      setLocalGenerationProgress({ operationId, stage: 'completed', message: 'Prévia local salva como versão não escolhida; o retrato atual permanece igual.', completed: 1, total: 1 });
+    } catch (reason) {
+      const message = reason instanceof Error ? reason.message : String(reason);
+      setLocalGenerationProgress({ operationId, stage: 'failed', message, completed: null, total: null });
+      setError(message);
+    } finally {
+      setBusy(false);
+      setLocalGenerationRunning(false);
+    }
   }
 
   async function restorePortrait(versionId: string) {
@@ -144,19 +360,34 @@ export function MirrorDialog({ memory, currentPortraitDataUrl, loading, loadErro
 
   const displayedPortrait = pendingPortrait?.dataUrl ?? currentPortraitDataUrl;
   const latest = memory?.lastObservation;
+  const qwenDiagnostic = imageGeneratorCatalog?.qwen;
+  const qwenBlockerText = qwenDiagnostic?.blockers.map((blocker) => {
+    switch (blocker) {
+      case 'nvidia_not_connected': return 'A integração NVIDIA não tem conexão ativa neste perfil.';
+      case 'not_returned_by_image_endpoint': return 'O endpoint não retornou qwen/qwen-image-edit. A lista contém apenas modelos de imagem disponíveis; a ausência não permite distinguir registry ausente, modelo desabilitado ou configuração efetiva.';
+      case 'not_enabled': return 'O catálogo retornou o modelo como desabilitado.';
+      case 'text_input_not_confirmed': return 'Entrada de texto não confirmada pelo catálogo.';
+      case 'image_input_not_confirmed': return 'Entrada de imagem não confirmada pelo catálogo.';
+      case 'image_output_not_confirmed': return 'Saída de imagem não confirmada pelo catálogo.';
+      case 'zero_cost_not_confirmed': return qwenDiagnostic.costStatus === 'nonzero'
+        ? 'O catálogo informa custo não-zero; o modelo não pode ser selecionado.'
+        : 'O catálogo não confirma custo zero; o modelo não pode ser selecionado.';
+      default: return 'O catálogo não confirmou um requisito de elegibilidade.';
+    }
+  }) ?? [];
 
   return (
     <dialog
       ref={dialogRef}
       className="mirror-dialog"
       aria-labelledby="mirror-title"
-      onCancel={(event) => { event.preventDefault(); if (!busy) onClose(); }}
-      onClick={(event) => { if (event.target === event.currentTarget && !busy) onClose(); }}
+      onCancel={(event) => { event.preventDefault(); if (!inferenceBusy && !localGeneratorBusy) onClose(); }}
+      onClick={(event) => { if (event.target === event.currentTarget && !inferenceBusy && !localGeneratorBusy) onClose(); }}
     >
       <div className="mirror-dialog__content">
         <header className="mirror-dialog__header">
           <div><span className="eyebrow">CONVERSA LIVRE · MEMÓRIA PESSOAL</span><h2 id="mirror-title">Espelho da Normandy</h2></div>
-          <button type="button" className="icon-button" onClick={onClose} disabled={busy} aria-label="Fechar Espelho"><X size={17} /></button>
+          <button type="button" className="icon-button" onClick={onClose} disabled={inferenceBusy || localGeneratorBusy} aria-label="Fechar Espelho"><X size={17} /></button>
         </header>
 
         <nav className="mirror-dialog__nav" aria-label="Painéis do Espelho">
@@ -170,12 +401,51 @@ export function MirrorDialog({ memory, currentPortraitDataUrl, loading, loadErro
         {loadError && <div className="mirror-dialog__error" role="alert"><p>{loadError}</p><button type="button" className="secondary-button" onClick={onRetry}>Tentar novamente</button></div>}
         {automationNotice && <p className="mirror-dialog__notice" role="status">{automationNotice}</p>}
 
+        {!loading && memory && panel === 'mirror' && <section className="mirror-dialog__local-generator" aria-label="Geração local manual">
+          <div className="mirror-dialog__local-heading"><div><strong>Gerador local · execução manual</strong><small>FLUX.2 Klein 4B · stable-diffusion.cpp · Vulkan</small></div><span className={localGeneratorStatus.configured ? 'mirror-dialog__local-status mirror-dialog__local-status--ready' : 'mirror-dialog__local-status'}>{localGeneratorStatus.configured ? 'PRONTO' : 'NÃO CONFIGURADO'}</span></div>
+          <p>{localGeneratorStatus.message}</p>
+          {localGeneratorStatus.executablePath && <code className="mirror-dialog__local-path">{localGeneratorStatus.executablePath}</code>}
+          <div className="mirror-dialog__local-controls">
+            <label><span>Gerador manual</span><select aria-label="Gerador manual do Espelho" value={localGeneratorChoice} disabled={inferenceBusy || localGeneratorBusy} onChange={(event) => setLocalGeneratorChoice(event.currentTarget.value)}><option value="">Selecione um gerador local</option><option value="flux.2-klein-4b" disabled={!localGeneratorStatus.configured}>FLUX.2 Klein 4B · Vulkan local</option></select></label>
+            <button type="button" className="secondary-button" onClick={() => void selectLocalGenerator()} disabled={inferenceBusy || localGeneratorBusy}>{localGeneratorBusy ? <><LoaderCircle className="spin" size={14} /> Validando…</> : 'Selecionar sd-cli.exe'}</button>
+          </div>
+          <label className="mirror-dialog__local-prompt"><span>Instrução de edição</span><textarea value={localPrompt} maxLength={4096} disabled={inferenceBusy || localGeneratorBusy} onChange={(event) => setLocalPrompt(event.currentTarget.value)} rows={3} /></label>
+          <div className="mirror-dialog__actions"><button type="button" className="primary-button" onClick={() => void generateLocalPreview()} disabled={inferenceBusy || localGeneratorBusy || !localGeneratorStatus.configured || localGeneratorChoice !== 'flux.2-klein-4b' || !localPrompt.trim() || !currentPortraitDataUrl}>{localGenerationRunning ? <><LoaderCircle className="spin" size={15} /> Gerando localmente…</> : <><WandSparkles size={14} /> Gerar prévia local</>}</button></div>
+          {localGenerationProgress && <div className="mirror-dialog__local-progress" role="status" aria-live="polite"><LoaderCircle className={localGenerationRunning ? 'spin' : ''} size={14} /><span>{localGenerationProgress.message}{localGenerationProgress.completed !== null && localGenerationProgress.total ? ` · ${localGenerationProgress.completed}/${localGenerationProgress.total}` : ''}</span>{localGenerationRunning && localGenerationProgress.completed !== null && localGenerationProgress.total ? <progress max={localGenerationProgress.total} value={localGenerationProgress.completed} aria-label="Progresso real do FLUX local" /> : null}</div>}
+          {localGeneratedPreview && <div className="mirror-dialog__local-preview"><div className="mirror-dialog__last-seen"><strong>Comparação visual · proposta local não aplicada</strong><span>{localGeneratedElapsedMs === null ? '' : `${(localGeneratedElapsedMs / 1000).toFixed(1)} s`}</span></div><div className="mirror-dialog__local-preview-grid"><figure><img src={currentPortraitDataUrl ?? ''} alt="Retrato atual preservado" /><figcaption>Retrato atual · não alterado</figcaption></figure><figure><img className="mirror-dialog__local-preview-image--mirrored" src={localGeneratedPreview.dataUrl} alt="Prévia gerada localmente pelo FLUX.2 Klein 4B" /><figcaption>Prévia FLUX.2 Klein 4B · arquivada como não escolhida</figcaption></figure></div><p>{localGeneratedRuntimeInfo}</p><p>A prévia foi salva em Versões e pode ser comparada. O retrato atual não foi substituído; a autonomia estética não foi usada.</p><button type="button" className="secondary-button" onClick={() => { setPanel('versions'); }} disabled={inferenceBusy}>Abrir versões do retrato</button></div>}
+        </section>}
+
+        {!loading && memory && panel === 'mirror' && <section className="mirror-dialog__local-generator" aria-label="Avaliação visual local Qwen3-VL">
+          <div className="mirror-dialog__local-heading"><div><strong>Visão local · Qwen3-VL 2B</strong><small>llama.cpp · Vulkan · análise e comparação textuais</small></div><span className={localVisionStatus.configured ? 'mirror-dialog__local-status mirror-dialog__local-status--ready' : 'mirror-dialog__local-status'}>{localVisionStatus.configured ? 'PRONTO' : 'NÃO CONFIGURADO'}</span></div>
+          <p>{localVisionStatus.message}</p>
+          {localVisionStatus.executablePath && <code className="mirror-dialog__local-path">{localVisionStatus.executablePath}</code>}
+          <div className="mirror-dialog__local-controls">
+            <button type="button" className="secondary-button" onClick={() => void selectLocalVisionModel()} disabled={inferenceBusy || localGeneratorBusy}>{localGeneratorBusy ? <><LoaderCircle className="spin" size={14} /> Validando…</> : 'Selecionar llama-mtmd-cli.exe'}</button>
+            <button type="button" className="primary-button" onClick={() => void evaluateWithLocalVision('analysis')} disabled={inferenceBusy || localGeneratorBusy || !localVisionStatus.configured || !currentPortraitDataUrl}><BrainCircuit size={14} /> Analisar retrato local</button>
+          </div>
+          {localVisionProgress && <div className="mirror-dialog__local-progress" role="status" aria-live="polite"><LoaderCircle className={localVisionBusy ? 'spin' : ''} size={14} /><span>{localVisionProgress.message}</span></div>}
+          {currentLocalAnalysis && <article className="mirror-dialog__local-evaluation"><div className="mirror-dialog__last-seen"><strong>Avaliação do Qwen · {localRecommendationLabel(currentLocalAnalysis.recommendation)}</strong><time>{observationDate(currentLocalAnalysis.evaluatedAt)}</time></div><p>{currentLocalAnalysis.response}</p><small>{currentLocalAnalysis.vulkanDevice} · {currentLocalAnalysis.modelId} · {(currentLocalAnalysis.elapsedMs / 1000).toFixed(1)} s</small>{currentLocalAnalysis.gpuLayers && <small>Offload: {currentLocalAnalysis.gpuLayers}</small>}{currentLocalAnalysis.modelMemory && <small>Memória: {currentLocalAnalysis.modelMemory}</small>}<small>{currentLocalAnalysis.personalityContextUsed ? 'PERSONALITY.md foi incluída nesta avaliação.' : 'PERSONALITY.md estava vazia ou ausente nesta avaliação.'} {currentLocalAnalysis.aestheticPreferencesUsed ? 'Preferências estéticas registradas foram incluídas.' : 'Nenhuma preferência estética estava registrada para esta versão.'} Esta recomendação não altera o retrato.</small>{currentLocalAnalysis.warnings.length > 0 && <small className="mirror-dialog__local-warning">Aviso do runtime: {currentLocalAnalysis.warnings.join(' ')}</small>}</article>}
+          {currentLocalAnalysis && <PersonalReflectionPanel evaluation={currentLocalAnalysis} latest={isLatestEvaluation(currentLocalAnalysis)} available={canCreatePersonalReflection} busy={personalReflectionBusyId === currentLocalAnalysis.id} onCreate={() => void createPersonalReflection(currentLocalAnalysis)} />}
+        </section>}
+
         {!loading && memory && panel === 'mirror' && <section className="mirror-dialog__autonomy" aria-label="Autonomia estética">
-          <label><span><strong>Autonomia estética</strong><small>{memory.autonomyEnabled ? 'Ativada' : 'Desativada'}</small></span><input type="checkbox" checked={memory.autonomyEnabled} disabled={busy || autonomyBusy || (!memory.autonomyEnabled && (!imageGenerators.length || !generatorKey))} onChange={(event) => void setAutonomy(event.currentTarget.checked)} aria-label="Autonomia estética" /></label>
-          {imageGenerators.length > 0 && <label className="mirror-dialog__generator"><span><strong>Gerador permitido</strong><small>Seleção explícita do perfil pessoal</small></span><select value={generatorKey} disabled={busy || autonomyBusy || memory.autonomyEnabled} onChange={(event) => setGeneratorKey(event.target.value)} aria-label="Gerador permitido"><option value="">Escolha um gerador</option>{imageGenerators.map((generator) => <option key={`${generator.providerId}/${generator.modelId}`} value={`${generator.providerId}/${generator.modelId}`}>{generator.providerName} · {generator.modelName}</option>)}</select></label>}
-          <p>{imageGenerators.length > 0 ? `Geradores reportados a custo zero pelo catálogo OpenCode: ${imageGenerators.map((item) => `${item.providerName} · ${item.modelName}`).join(', ')}. A Normandy só usa um deles após ativação e decisão real de experimentar. O custo reportado não verifica termos ou cobranças externas ao OpenCode.` : 'Sem gerador NVIDIA autenticado, configurado, visual e marcado com custo zero no catálogo pessoal. Conecte-o manualmente nas Configurações; a Normandy não fará login nem usará modelos com custo listado.'}</p>
-          {memory.autonomyLastAttemptAt && <p>{Date.now() - memory.autonomyLastAttemptAt < 24 * 60 * 60 * 1000 ? `Próxima tentativa automática após ${observationDate(memory.autonomyLastAttemptAt + 24 * 60 * 60 * 1000)}.` : `Última tentativa automática: ${observationDate(memory.autonomyLastAttemptAt)}.`}</p>}
-          {memory.autonomyLastAttemptAt && <p>{Date.now() - memory.autonomyLastAttemptAt < 24 * 60 * 60 * 1000 ? `Próxima experiência automática após ${observationDate(memory.autonomyLastAttemptAt + 24 * 60 * 60 * 1000)}.` : `Última tentativa estética: ${observationDate(memory.autonomyLastAttemptAt)}.`}</p>}
+          {!enableAestheticAutonomy && <p className="mirror-dialog__notice" role="note">Os fluxos automáticos de autonomia estética estão desativados nesta versão. A observação, a análise local e a geração manual continuam disponíveis.</p>}
+          {enableAestheticAutonomy && <><label><span><strong>Autonomia local · Qwen + FLUX</strong><small>{memory.localAutonomyEnabled ? 'Ativada · sem geradores remotos' : 'Desativada'}</small></span><input type="checkbox" checked={memory.localAutonomyEnabled ?? false} disabled={inferenceBusy || localGeneratorBusy || autonomyBusy || (!memory.localAutonomyEnabled && (!localGeneratorStatus.configured || !localVisionStatus.configured))} onChange={async (event) => { setAutonomyBusy(true); setError(null); try { await onSetLocalAutonomy(event.currentTarget.checked); } catch (reason) { setError(reason instanceof Error ? reason.message : String(reason)); } finally { setAutonomyBusy(false); } }} aria-label="Autonomia local Qwen e FLUX" /></label>{memory.localAutonomyEnabled && <p>Enquanto a autonomia estiver ativa, a Normandy inicia reflexões estéticas locais após o intervalo escolhido, somente na Conversa livre e enquanto esta janela estiver aberta. Qwen3-VL decide se mantém ou experimenta. FLUX recebe o retrato oficial original como âncora facial fixa e o retrato atual como referência de composição. A proposta só é aplicada se Qwen preferir a proposta e confirmar tanto a identidade visual quanto o estilo fotorrealista; na dúvida, o retrato atual é preservado. Propostas e versões anteriores permanecem reversíveis.</p>}
+          <label><span><strong>Autonomia estética</strong><small>{memory.autonomyEnabled ? 'Ativada' : 'Desativada'}</small></span><input type="checkbox" checked={memory.autonomyEnabled} disabled={inferenceBusy || localGeneratorBusy || autonomyBusy || (!memory.autonomyEnabled && (!imageGenerators.length || !generatorKey))} onChange={(event) => void setAutonomy(event.currentTarget.checked)} aria-label="Autonomia estética" /></label>
+          {imageGenerators.length > 0 && <label className="mirror-dialog__generator"><span><strong>Gerador permitido</strong><small>Seleção explícita do perfil pessoal</small></span><select value={generatorKey} disabled={inferenceBusy || localGeneratorBusy || autonomyBusy || memory.autonomyEnabled} onChange={(event) => setGeneratorKey(event.target.value)} aria-label="Gerador permitido"><option value="">Escolha um gerador</option>{imageGenerators.map((generator) => <option key={`${generator.providerId}/${generator.modelId}`} value={`${generator.providerId}/${generator.modelId}`}>{generator.providerName} · {generator.modelName}</option>)}</select></label>}</>}
+          <p>{imageGenerators.length > 0 ? `Geradores reportados a custo zero pelo catálogo OpenCode: ${imageGenerators.map((item) => `${item.providerName} · ${item.modelName}`).join(', ')}. A Normandy só usa um deles após ativação e decisão real de experimentar. O custo reportado não verifica termos ou cobranças externas ao OpenCode.` : 'Sem gerador NVIDIA que satisfaça os requisitos confirmados pelo catálogo pessoal. Nenhum fallback para modelo pago é usado.'}</p>
+          {imageGeneratorCatalog && <details className="mirror-dialog__generator-diagnostic">
+            <summary>Diagnóstico do catálogo de imagens</summary>
+            <p>Consulta real autenticada ao endpoint pessoal <code>/api/model?types=image</code>. NVIDIA conectada: {imageGeneratorCatalog.nvidiaConnected ? 'sim' : 'não'}. Modelos de imagem NVIDIA retornados: {imageGeneratorCatalog.nvidiaImageModelCount}.</p>
+            <p>Qwen Image Edit retornado: {qwenDiagnostic?.returned ? 'sim' : 'não'}; habilitado: {qwenDiagnostic?.enabled === null || qwenDiagnostic?.enabled === undefined ? 'não informado' : qwenDiagnostic.enabled ? 'sim' : 'não'}; entrada texto: {qwenDiagnostic?.acceptsText === null || qwenDiagnostic?.acceptsText === undefined ? 'não informada' : qwenDiagnostic.acceptsText ? 'sim' : 'não'}; entrada imagem: {qwenDiagnostic?.acceptsImage === null || qwenDiagnostic?.acceptsImage === undefined ? 'não informada' : qwenDiagnostic.acceptsImage ? 'sim' : 'não'}; saída imagem: {qwenDiagnostic?.outputsImage === null || qwenDiagnostic?.outputsImage === undefined ? 'não informada' : qwenDiagnostic.outputsImage ? 'sim' : 'não'}; custo: {qwenDiagnostic?.costStatus === 'zero' ? '0 confirmado' : qwenDiagnostic?.costStatus === 'nonzero' ? 'não-zero' : 'não informado'}.</p>
+            <p>{qwenDiagnostic?.selectable ? 'Qwen pode ser selecionado como gerador.' : qwenBlockerText.join(' ')}</p>
+          </details>}
+          {imageGeneratorCatalogError && <p className="mirror-dialog__error" role="status">{imageGeneratorCatalogError}</p>}
+          {enableAestheticAutonomy && <div className="mirror-dialog__local-autonomy-schedule" aria-label="Agenda da iniciativa espontânea">
+            <label><span>Intervalo entre reflexões espontâneas</span><select aria-label="Intervalo entre reflexões espontâneas" value={memory.localAutonomyIntervalMinutes ?? DEFAULT_LOCAL_MIRROR_AUTONOMY_INTERVAL_MINUTES} disabled={inferenceBusy || localGeneratorBusy || autonomyBusy} onChange={(event) => void updateLocalAutonomySchedule(Number(event.currentTarget.value), memory.localAutonomyMaxAttempts ?? DEFAULT_LOCAL_MIRROR_AUTONOMY_MAX_ATTEMPTS)}>{LOCAL_MIRROR_AUTONOMY_INTERVAL_OPTIONS_MINUTES.map((minutes) => <option key={minutes} value={minutes}>{minutes < 60 ? `${minutes} minutos` : `${minutes / 60} h`}</option>)}</select></label>
+            <label><span>Limite de tentativas por sessão aberta</span><select aria-label="Limite de tentativas por sessão aberta" value={memory.localAutonomyMaxAttempts ?? DEFAULT_LOCAL_MIRROR_AUTONOMY_MAX_ATTEMPTS} disabled={inferenceBusy || localGeneratorBusy || autonomyBusy} onChange={(event) => void updateLocalAutonomySchedule(memory.localAutonomyIntervalMinutes ?? DEFAULT_LOCAL_MIRROR_AUTONOMY_INTERVAL_MINUTES, Number(event.currentTarget.value))}>{LOCAL_MIRROR_AUTONOMY_ATTEMPT_OPTIONS.map((attempts) => <option key={attempts} value={attempts}>{attempts} {attempts === 1 ? 'tentativa' : 'tentativas'}</option>)}</select></label>
+            <small>Inicia após o intervalo escolhido somente na Conversa livre enquanto esta janela estiver aberta. O limite reinicia ao reabrir o aplicativo.</small>
+          </div>}
         </section>}
 
         {!loading && memory && currentPortraitDataUrl && panel === 'mirror' && <div className="mirror-dialog__main">
@@ -193,10 +463,19 @@ export function MirrorDialog({ memory, currentPortraitDataUrl, loading, loadErro
         </div>}
 
         {!loading && memory && panel === 'history' && <div className="mirror-dialog__history">
-          {observations.length === 0 ? <p className="mirror-dialog__empty">Ainda não há reflexões registradas. As observações aparecerão aqui somente após uma resposta real do modelo.</p> : observations.map((item) => <article className="mirror-dialog__history-item" key={item.id}>
+          {observations.length === 0 && (memory.localEvaluations?.length ?? 0) === 0 ? <p className="mirror-dialog__empty">Ainda não há reflexões registradas. As observações aparecerão aqui somente após uma resposta real do modelo.</p> : observations.map((item) => <article className="mirror-dialog__history-item" key={item.id}>
             <div className="mirror-dialog__last-seen"><span>{item.portraitVersionId === memory.currentPortrait.versionId ? 'Retrato atual' : 'Versão anterior'}</span><time>{observationDate(item.observedAt)}</time></div>
             <h3>O que vejo</h3><p>{item.description || 'Sem descrição separada.'}</p>
             <h3>Reflexão</h3><p>{item.reflection}</p>
+          </article>)}
+          {(memory.localEvaluations ?? []).slice().sort((left, right) => left.evaluatedAt - right.evaluatedAt).map((evaluation) => <article className="mirror-dialog__history-item mirror-dialog__local-evaluation" key={evaluation.id}>
+            <div className="mirror-dialog__last-seen"><span>{evaluation.kind === 'analysis' ? 'Avaliação local do Qwen' : 'Comparação avaliada pelo Qwen'} · {localRecommendationLabel(evaluation.recommendation)}</span><time>{observationDate(evaluation.evaluatedAt)}</time></div>
+            <p>{evaluation.response}</p>
+            <small>{evaluation.vulkanDevice} · {evaluation.modelId} · {(evaluation.elapsedMs / 1000).toFixed(1)} s · proposta não aplicada</small>
+            {evaluation.kind === 'comparison' && <small>Identidade visual: {confirmationLabel(evaluation.identityPreservation)} · Fotorrealismo: {confirmationLabel(evaluation.photorealisticStyle)}</small>}
+            {evaluation.modelMemory && <small>Memória: {evaluation.modelMemory}</small>}
+            {evaluation.warnings.length > 0 && <small className="mirror-dialog__local-warning">Aviso: {evaluation.warnings.join(' ')}</small>}
+            <PersonalReflectionPanel evaluation={evaluation} latest={isLatestEvaluation(evaluation)} available={canCreatePersonalReflection} busy={personalReflectionBusyId === evaluation.id} onCreate={() => void createPersonalReflection(evaluation)} />
           </article>)}
         </div>}
 
@@ -208,24 +487,25 @@ export function MirrorDialog({ memory, currentPortraitDataUrl, loading, loadErro
               <article><h3>Atual · reflexo</h3>{currentPortraitDataUrl && <img src={currentPortraitDataUrl} alt="Retrato atual espelhado" />}{latest?.portraitVersionId === memory.currentPortrait.versionId ? <p>{latest.reflection}</p> : <p>Esta versão ainda não foi observada.</p>}</article>
               <article><h3>Versão anterior</h3>{compareImage ? <img src={compareImage} alt="Retrato anterior espelhado" /> : <div className="mirror-dialog__image-loading"><LoaderCircle className="spin" size={18} /> Carregando snapshot…</div>}{(() => { const observed = [...observations].reverse().find((item) => item.portraitVersionId === compareId); return <p>{observed?.reflection ?? 'Esta versão ainda não tem uma reflexão registrada.'}</p>; })()}</article>
             </div>}
+            {compareId && <div className="mirror-dialog__local-evaluation-actions"><button type="button" className="primary-button" onClick={() => void evaluateWithLocalVision('comparison', compareId)} disabled={inferenceBusy || !localVisionStatus.configured}>{localVisionBusy ? <><LoaderCircle className="spin" size={14} /> Comparando localmente…</> : <><BrainCircuit size={14} /> Avaliar com Qwen3-VL local</>}</button>{localVisionProgress && <p role="status" aria-live="polite">{localVisionProgress.message}</p>}{currentLocalComparison && <article className="mirror-dialog__local-evaluation"><div className="mirror-dialog__last-seen"><strong>Observação do Qwen · {localRecommendationLabel(currentLocalComparison.recommendation)}</strong><time>{observationDate(currentLocalComparison.evaluatedAt)}</time></div><p>{currentLocalComparison.response}</p><small>{currentLocalComparison.vulkanDevice} · {currentLocalComparison.modelId} · {(currentLocalComparison.elapsedMs / 1000).toFixed(1)} s</small>{currentLocalComparison.gpuLayers && <small>Offload: {currentLocalComparison.gpuLayers}</small>}{currentLocalComparison.modelMemory && <small>Memória: {currentLocalComparison.modelMemory}</small>}<small>Identidade visual: {confirmationLabel(currentLocalComparison.identityPreservation)} · Fotorrealismo: {confirmationLabel(currentLocalComparison.photorealisticStyle)}</small><small>Esta recomendação é textual; somente uma comparação que prefira a proposta e confirme identidade e fotorrealismo permite aplicação automática.</small>{currentLocalComparison.warnings.length > 0 && <small className="mirror-dialog__local-warning">Aviso: {currentLocalComparison.warnings.join(' ')}</small>}<PersonalReflectionPanel evaluation={currentLocalComparison} latest={isLatestEvaluation(currentLocalComparison)} available={canCreatePersonalReflection} busy={personalReflectionBusyId === currentLocalComparison.id} onCreate={() => void createPersonalReflection(currentLocalComparison)} /></article>}</div>}
           </>}
         </div>}
 
         {!loading && memory && panel === 'versions' && <div className="mirror-dialog__versions">
           {memory.portraitHistory.length === 0 ? <p className="mirror-dialog__empty">Ainda não há versões anteriores. O retrato oficial atual permanece preservado.</p> : [...memory.portraitHistory].sort((left, right) => (right.changedAt ?? 0) - (left.changedAt ?? 0)).map((version) => <article className="mirror-dialog__version" key={`${version.versionId}-${version.origin}`}>
             <div><strong>{version.origin === 'autonomous' ? 'Gerado e escolhido pela Normandy' : version.origin === 'generated-not-selected' ? 'Gerado, não escolhido' : version.origin === 'restored' ? 'Versão restaurada' : version.origin === 'user-selected' ? 'Selecionado pelo usuário' : 'Versão anterior'}</strong><time>{observationDate(version.changedAt ?? 0)}</time><small>{version.generatorProviderId && version.generatorModelId ? `${version.generatorProviderId}/${version.generatorModelId}` : version.versionId}</small><p>{version.changeReason || 'Sem justificativa registrada.'}</p></div>
-            <button type="button" className="secondary-button" disabled={busy || restoringVersion === version.versionId} onClick={() => void restorePortrait(version.versionId)}>{restoringVersion === version.versionId ? 'Restaurando…' : 'Restaurar versão'}</button>
+            <button type="button" className="secondary-button" disabled={inferenceBusy || restoringVersion === version.versionId} onClick={() => void restorePortrait(version.versionId)}>{restoringVersion === version.versionId ? 'Restaurando…' : 'Restaurar versão'}</button>
           </article>)}
         </div>}
 
         {error && <p className="mirror-dialog__error" role="alert">{error}</p>}
-        {memory && !canAnalyzeImage && panel === 'mirror' && !pendingPortrait && <p className="mirror-dialog__notice" role="status">O modelo pessoal selecionado precisa confirmar entrada de imagem e saída de texto. Escolha explicitamente um modelo visual nas opções do chat; nenhuma análise será simulada.</p>}
-        {pendingPortrait && <div className="mirror-dialog__actions"><button type="button" className="secondary-button" onClick={() => setPendingPortrait(null)} disabled={busy}>Cancelar prévia</button><button type="button" className="primary-button" onClick={() => void confirmPortrait()} disabled={busy}>{busy ? 'Salvando…' : 'Confirmar retrato'}</button></div>}
+        {memory && !canAnalyzeImage && !memory.localAutonomyEnabled && panel === 'mirror' && !pendingPortrait && <p className="mirror-dialog__notice" role="status">O modelo pessoal selecionado precisa confirmar entrada de imagem e saída de texto. Escolha explicitamente um modelo visual nas opções do chat; nenhuma análise será simulada.</p>}
+        {pendingPortrait && <div className="mirror-dialog__actions"><button type="button" className="secondary-button" onClick={() => setPendingPortrait(null)} disabled={inferenceBusy}>Cancelar prévia</button><button type="button" className="primary-button" onClick={() => void confirmPortrait()} disabled={inferenceBusy}>{busy ? 'Salvando…' : 'Confirmar retrato'}</button></div>}
         {!pendingPortrait && panel === 'mirror' && <div className="mirror-dialog__actions">
-          <button type="button" className="secondary-button" onClick={() => void choosePortrait()} disabled={busy || loading || !memory}><ImagePlus size={14} /> Alterar retrato</button>
-          <button type="button" className="primary-button" onClick={() => void look()} disabled={busy || loading || !memory || !currentPortraitDataUrl || !canAnalyzeImage}>{busy ? <><LoaderCircle className="spin" size={15} /> Observando…</> : <><ScanEye size={15} /> Olhar no espelho</>}</button>
+          <button type="button" className="secondary-button" onClick={() => void choosePortrait()} disabled={inferenceBusy || loading || !memory}><ImagePlus size={14} /> Alterar retrato</button>
+          <button type="button" className="primary-button" onClick={() => void look()} disabled={inferenceBusy || loading || !memory || !currentPortraitDataUrl || (!(memory.localAutonomyEnabled && localVisionStatus.configured && localGeneratorStatus.configured) && !canAnalyzeImage)}>{busy ? <><LoaderCircle className="spin" size={15} /> Observando…</> : <><ScanEye size={15} /> Olhar no espelho</>}</button>
         </div>}
-        {busy && canCancel && <div className="mirror-dialog__actions"><button type="button" className="secondary-button" onClick={() => void onCancel()}>Cancelar observação</button></div>}
+        {busy && !localGenerationRunning && !localVisionBusy && canCancel && <div className="mirror-dialog__actions"><button type="button" className="secondary-button" onClick={() => void onCancel()}>Cancelar observação</button></div>}
       </div>
     </dialog>
   );

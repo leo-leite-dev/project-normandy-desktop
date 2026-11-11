@@ -1,6 +1,6 @@
 // @vitest-environment jsdom
 import { afterEach, describe, expect, it, vi } from 'vitest';
-import { extractMirrorAutonomyDecision, extractMirrorObservation, mirrorComparisonPrompt, mirrorDecisionReason, mirrorGenerationPrompt, mirrorImageAttachment, mirrorImageDataUrl, mirrorObservationPrompt } from './personal-mirror';
+import { extractMirrorAutonomyDecision, extractMirrorObservation, mirrorComparisonPrompt, mirrorDecisionReason, mirrorGenerationPrompt, mirrorImageAttachment, mirrorImageDataUrl, mirrorObservationPrompt, personalMirrorReflectionPrompt } from './personal-mirror';
 
 afterEach(() => vi.unstubAllGlobals());
 
@@ -13,8 +13,23 @@ describe('Espelho da Normandy', () => {
     expect(prompt).toContain('O que talvez mudaria:');
   });
 
+  it('solicita preferência pessoal natural, separada da observação Qwen e sem nova análise de imagem', () => {
+    const prompt = personalMirrorReflectionPrompt();
+    expect(prompt).toContain('PERSONALITY.md já ativa');
+    expect(prompt).toContain('Distingue o que a avaliação do Qwen realmente observou');
+    expect(prompt).toContain('preferência estética que tu formulas');
+    expect(prompt).toContain('não peças a minha opinião');
+    expect(prompt).toContain('Não afirmes que acabaste de analisar uma imagem');
+    expect(prompt).toContain('Não anexes nem solicites imagens');
+    expect(prompt).toContain('Não exponhas JSON, IDs');
+  });
+
   it('fornece prompts separados para geração e comparação e não presume adoção do novo retrato', () => {
-    expect(mirrorGenerationPrompt('talvez uma franja')).toContain('nova proposta de retrato');
+    const generationPrompt = mirrorGenerationPrompt('talvez uma franja');
+    expect(generationPrompt).toContain('nova proposta de retrato');
+    expect(generationPrompt).toContain('referência 1 é o retrato original oficial da Normandy');
+    expect(generationPrompt).toContain('cabelo, maquiagem, roupas e cenário');
+    expect(generationPrompt).toContain('Mantém o estilo fotorrealista');
     expect(mirrorComparisonPrompt()).toContain('Decisão final: MANTER ATUAL');
     expect(mirrorComparisonPrompt()).toContain('Decisão final: ADOTAR NOVO');
     expect(extractMirrorAutonomyDecision('Decisão final: ADOTAR NOVO\nJustificativa da escolha: prefiro assim')).toBe('adopt_generated');

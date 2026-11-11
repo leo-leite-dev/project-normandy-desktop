@@ -1,5 +1,5 @@
 // @vitest-environment jsdom
-import { cleanup, fireEvent, render, screen, waitFor } from '@testing-library/react';
+import { act, cleanup, fireEvent, render, screen, waitFor } from '@testing-library/react';
 import { afterEach, describe, expect, it, vi } from 'vitest';
 import { SettingsDialog } from './SettingsDialog';
 import type { Provider } from '../services/opencode';
@@ -14,31 +14,57 @@ const providers: Provider[] = [
 const baseProps = {
   endpoint: 'http://127.0.0.1:4099', otherInstanceDetected: false, providers,
   connectedProviders: ['openai', 'opencode-go'], authMethods: { openai: [
-    { type: 'oauth' as const, label: 'ChatGPT Pro/Plus (browser)' },
-    { type: 'oauth' as const, label: 'ChatGPT Pro/Plus (headless)' },
+    { type: 'oauth' as const, label: 'ChatGPT Pro/Plus (browser)', methodId: 'chatgpt-browser' },
+    { type: 'oauth' as const, label: 'ChatGPT Pro/Plus (headless)', methodId: 'chatgpt-device' },
     { type: 'api' as const, label: 'Manually enter API Key' },
   ], anthropic: [{ type: 'api' as const, label: 'Anthropic API key' }], nvidia: [{ type: 'api' as const, label: 'NVIDIA API key' }] },
   selectedModel: null, onSelectModel: vi.fn(), onRefreshProviders: vi.fn().mockResolvedValue(['openai', 'opencode-go']),
-  onSetApiKey: vi.fn().mockResolvedValue(undefined), onStartOpenAIOAuth: vi.fn().mockResolvedValue({ methodIndex: 0, callbackMethod: 'auto' as const, instructions: 'Conclua no navegador' }),
-  onCompleteOpenAIOAuth: vi.fn().mockResolvedValue(undefined), onSetNvidiaApiKey: vi.fn().mockResolvedValue(undefined),
+  accounts: {}, onSetApiKey: vi.fn().mockResolvedValue(undefined), onStartOpenAIOAuth: vi.fn().mockResolvedValue({ integrationId: 'openai', attemptId: 'attempt-fixture', methodId: 'chatgpt-browser', callbackMethod: 'auto' as const, instructions: 'Conclua no navegador' }),
+  onCompleteOpenAIOAuth: vi.fn().mockResolvedValue(undefined), onCancelOpenAIOAuth: vi.fn().mockResolvedValue(undefined), onSetNvidiaApiKey: vi.fn().mockResolvedValue(undefined),
+  structuredPlanning: { enabled: false, activeServerEnabled: null, restartRequired: false }, structuredPlanningObserved: false,
+  onSetStructuredPlanning: vi.fn().mockImplementation(async (enabled: boolean) => ({ enabled, activeServerEnabled: null, restartRequired: false })),
   onRemoveNvidiaAuth: vi.fn().mockResolvedValue(true), onOpenPersonality: vi.fn(), onClose: vi.fn(),
 };
 
 describe('gestão visual de provedores', () => {
   afterEach(() => { cleanup(); vi.clearAllMocks(); });
 
+  it('habilita planejamento central do servidor de projetos e explica o reinício seguro', async () => {
+    const onSetStructuredPlanning = vi.fn().mockResolvedValue({ enabled: true, activeServerEnabled: false, restartRequired: true });
+    render(<SettingsDialog {...baseProps} onSetStructuredPlanning={onSetStructuredPlanning} />);
+    fireEvent.click(screen.getByRole('checkbox', { name: /Planejamento estruturado/ }));
+    await waitFor(() => expect(onSetStructuredPlanning).toHaveBeenCalledWith(true));
+    expect(screen.getByText(/Preferência salva\. O servidor atual ainda está usando/)).toBeTruthy();
+    expect(screen.getByText(/não altera arquivos dos projetos/)).toBeTruthy();
+  });
+
+  it('confirma disponibilidade somente após observar evento nativo todowrite', () => {
+    render(<SettingsDialog {...baseProps} structuredPlanning={{ enabled: true, activeServerEnabled: true, restartRequired: false }} structuredPlanningObserved />);
+    expect(screen.getByText(/Todowrite confirmado nesta sessão por evento estruturado/)).toBeTruthy();
+  });
+
+  it('não declara todowrite disponível quando ainda não há evento da sessão', () => {
+    render(<SettingsDialog {...baseProps} structuredPlanning={{ enabled: true, activeServerEnabled: true, restartRequired: false }} />);
+    expect(screen.getByText(/ainda não confirmou um evento todowrite/)).toBeTruthy();
+  });
+
+  it('não oferece o override de ferramentas no perfil pessoal isolado', () => {
+    render(<SettingsDialog {...baseProps} personalProfile />);
+    expect(screen.queryByLabelText(/Planejamento estruturado/)).toBeNull();
+  });
+
   it('exibe estado conectado e escolhe um modelo do catálogo recebido do servidor', () => {
     const onSelectModel = vi.fn();
     render(<SettingsDialog {...baseProps} selectedModel={null} onSelectModel={onSelectModel} />);
-    expect(screen.getAllByText('Autenticado · modelos listados')).toHaveLength(2);
-    fireEvent.click(screen.getByRole('button', { name: /OpenAI/ }));
+    expect(screen.getAllByText('Conectado · modelos listados')).toHaveLength(2);
+    fireEvent.click(screen.getByRole('button', { name: /OpenAI \/ ChatGPT openai/ }));
     fireEvent.change(screen.getByLabelText('Modelo padrão'), { target: { value: 'dynamic-test-model' } });
     expect(onSelectModel).toHaveBeenCalledWith({ providerID: 'openai', modelID: 'dynamic-test-model' });
   });
 
   it('separa credencial autenticada de catálogo de modelos configurados no perfil pessoal', () => {
     render(<SettingsDialog {...baseProps} personalProfile providers={[{ id: 'vercel', name: 'Vercel', models: {} }]} connectedProviders={['vercel']} />);
-    expect(screen.getByText('Autenticado · sem modelos')).toBeTruthy();
+    expect(screen.getByText('Conectado · sem modelos')).toBeTruthy();
     expect(screen.getByText(/não garante cota nem inferência bem-sucedida/)).toBeTruthy();
     expect((screen.getByLabelText('Modelo padrão') as HTMLSelectElement).disabled).toBe(true);
   });
@@ -83,7 +109,9 @@ describe('gestão visual de provedores', () => {
     expect(screen.getAllByText('Credencial registrada · sem modelos configurados')).toHaveLength(2);
     const diagnostic = screen.getByRole('status');
     expect(diagnostic.textContent).toContain('Modelos no registry local: 1. Modelos efetivamente configurados: 0.');
-    expect(diagnostic.textContent).toContain('Provider.list (limit.context ausente)');
+    expect(diagnostic.textContent).toContain('OpenCode v2.2.5');
+    expect(diagnostic.textContent).toContain('não são automaticamente elegíveis para conversa ou para o Espelho');
+    expect(diagnostic.textContent).not.toContain('Provider.list');
     expect(screen.getByText(/qwen\/qwen-image-edit/)).toBeTruthy();
     expect((screen.getByLabelText('Modelo padrão') as HTMLSelectElement).disabled).toBe(true);
   });
@@ -99,7 +127,7 @@ describe('gestão visual de provedores', () => {
 
   it('não apresenta avisos de substituição ou API Key na seção OpenAI quando conectada', () => {
     render(<SettingsDialog {...baseProps} connectedProviders={['openai', 'opencode-go']} />);
-    fireEvent.click(screen.getByRole('button', { name: /OpenAI/ }));
+    fireEvent.click(screen.getByRole('button', { name: /OpenAI \/ ChatGPT openai/ }));
     expect(screen.queryByRole('button', { name: 'Conectar com API key' })).toBeNull();
     expect(screen.queryByText(/substituí-la/)).toBeNull();
   });
@@ -110,6 +138,19 @@ describe('gestão visual de provedores', () => {
     fireEvent.click(screen.getByRole('button', { name: 'Usar chave de API' }));
     expect(screen.getByLabelText('Manually enter API Key')).toBeTruthy();
     expect(screen.getByText(/cobrança separada da assinatura ChatGPT/)).toBeTruthy();
+  });
+
+  it('permite adicionar uma conta OpenAI por API key sem desconectar a conta existente', async () => {
+    const onSetApiKey = vi.fn().mockResolvedValue(undefined);
+    const onRefreshProviders = vi.fn().mockResolvedValue(['openai', 'opencode-go']);
+    render(<SettingsDialog {...baseProps} onSetApiKey={onSetApiKey} onRefreshProviders={onRefreshProviders} />);
+    fireEvent.click(screen.getByRole('button', { name: 'Adicionar conta OpenAI por API key' }));
+    fireEvent.change(screen.getByPlaceholderText('Cole sua chave de API'), { target: { value: 'sensitive-fixture-key' } });
+    fireEvent.click(screen.getByRole('button', { name: 'Adicionar conta' }));
+    await waitFor(() => expect(onSetApiKey).toHaveBeenCalledWith('openai', 'sensitive-fixture-key'));
+    await waitFor(() => expect(screen.queryByPlaceholderText('Cole sua chave de API')).toBeNull());
+    expect(onRefreshProviders).toHaveBeenCalledOnce();
+    expect(screen.getByText('Conectada')).toBeTruthy();
   });
 
   it('envia chave somente após ação explícita, limpa o campo e atualiza o estado', async () => {
@@ -133,7 +174,7 @@ describe('gestão visual de provedores', () => {
     expect(screen.queryByText(/Métodos informados pelo OpenCode/)).toBeNull();
     expect(screen.queryByText(/OpenCode Go usa sua assinatura/)).toBeNull();
     expect(screen.queryByText(/Identificação manual/)).toBeNull();
-    expect(screen.getByRole('button', { name: 'Trocar conta ChatGPT' })).toBeTruthy();
+    expect(screen.getByRole('button', { name: 'Adicionar outra conta ChatGPT' })).toBeTruthy();
   });
 
   it('mostra ação de autenticação apropriada quando OpenAI está desconectada', () => {
@@ -143,38 +184,164 @@ describe('gestão visual de provedores', () => {
     expect(screen.queryByRole('button', { name: 'Conectar com API key' })).toBeNull();
   });
 
+  it('mantém OpenAI disponível para conexão mesmo sem modelos configurados e distingue não autenticada', () => {
+    render(<SettingsDialog
+      {...baseProps}
+      providers={[{ id: 'openai', name: 'OpenAI', models: {} }, { id: 'nvidia', name: 'NVIDIA', models: {} }]}
+      connectedProviders={['nvidia']}
+      authMethods={{ openai: [{ type: 'oauth', label: 'Sign in with ChatGPT', methodId: 'chatgpt-token-sharing' }] }}
+    />);
+    expect(screen.getByRole('button', { name: /OpenAI \/ ChatGPT.*Disponível · sem autenticação/ })).toBeTruthy();
+    expect(screen.getByRole('button', { name: 'Entrar com ChatGPT' })).toBeTruthy();
+  });
+
+  it('formata estado needs_auth como texto seguro e ativa/remove somente a credencial selecionada', async () => {
+    const onActivateAccount = vi.fn().mockResolvedValue(undefined);
+    const onRemoveAccount = vi.fn().mockResolvedValue(true);
+    vi.spyOn(window, 'confirm').mockReturnValue(true);
+    const view = render(<SettingsDialog
+      {...baseProps}
+      accounts={{ openai: [
+        { id: 'cred_openai_old', integrationId: 'openai', label: 'OpenCode Console', method: 'oauth', active: true },
+        { id: 'cred_openai_needs_auth', integrationId: 'openai', label: 'ChatGPT secundária', method: 'oauth', active: false, status: { status: 'needs_auth', message: 'Reautorização necessária' } },
+      ] }}
+      onActivateAccount={onActivateAccount}
+      onRemoveAccount={onRemoveAccount}
+      onRefreshProviders={vi.fn().mockResolvedValue(['openai', 'opencode-go'])}
+    />);
+    const selector = screen.getByRole('combobox', { name: 'Conta ativa de OpenAI / ChatGPT' }) as HTMLSelectElement;
+    expect(selector.options[1]?.textContent).toBe('ChatGPT secundária · Requer autenticação');
+    expect(selector.textContent).not.toContain('[object Object]');
+    fireEvent.change(selector, { target: { value: 'cred_openai_needs_auth' } });
+    await waitFor(() => expect(onActivateAccount).toHaveBeenCalledWith('openai', 'cred_openai_needs_auth'));
+    view.rerender(<SettingsDialog
+      {...baseProps}
+      accounts={{ openai: [
+        { id: 'cred_openai_old', integrationId: 'openai', label: 'OpenCode Console', method: 'oauth', active: false },
+        { id: 'cred_openai_needs_auth', integrationId: 'openai', label: 'ChatGPT secundária', method: 'oauth', active: true, status: { status: 'needs_auth', message: 'Reautorização necessária' } },
+      ] }}
+      onActivateAccount={onActivateAccount}
+      onRemoveAccount={onRemoveAccount}
+      onRefreshProviders={vi.fn().mockResolvedValue(['openai', 'opencode-go'])}
+    />);
+    fireEvent.click(screen.getByRole('button', { name: 'Remover conta ativa' }));
+    await waitFor(() => expect(onRemoveAccount).toHaveBeenCalledWith('openai', 'cred_openai_needs_auth'));
+    expect(onRemoveAccount).toHaveBeenCalledTimes(1);
+  });
+
   it('marca os dados de captura como fictícios e desativa ações reais na prévia visual', () => {
     render(<SettingsDialog {...baseProps} visualPreview />);
     expect(screen.getByText(/PRÉVIA VISUAL — estado de conexão ilustrativo/)).toBeTruthy();
-    expect((screen.getByRole('button', { name: 'Trocar conta ChatGPT' }) as HTMLButtonElement).disabled).toBe(true);
+    expect((screen.getByRole('button', { name: 'Adicionar outra conta ChatGPT' }) as HTMLButtonElement).disabled).toBe(true);
     expect((screen.getByRole('button', { name: 'Atualizar provedores' }) as HTMLButtonElement).disabled).toBe(true);
   });
 
   it('inicia o método browser oficial e só informa conclusão após confirmação do OpenCode', async () => {
-    const onStartOpenAIOAuth = vi.fn().mockResolvedValue({ methodIndex: 0, callbackMethod: 'auto' as const, instructions: 'Conclua na página oficial' });
+    const flow = { integrationId: 'openai', attemptId: 'attempt-fixture', methodId: 'chatgpt-browser', callbackMethod: 'auto' as const, instructions: 'Conclua na página oficial' };
+    const onStartOpenAIOAuth = vi.fn().mockResolvedValue(flow);
     const onCompleteOpenAIOAuth = vi.fn().mockResolvedValue(undefined);
     const onRefreshProviders = vi.fn().mockResolvedValue(['openai', 'opencode-go']);
     const authMethods = { openai: [
-      { type: 'oauth' as const, label: 'ChatGPT Pro/Plus (browser)' },
-      { type: 'oauth' as const, label: 'ChatGPT Pro/Plus (headless)' },
+      { type: 'oauth' as const, label: 'ChatGPT Pro/Plus (browser)', methodId: 'chatgpt-browser' },
+      { type: 'oauth' as const, label: 'ChatGPT Pro/Plus (headless)', methodId: 'chatgpt-device' },
     ] };
     render(<SettingsDialog {...baseProps} connectedProviders={[]} authMethods={authMethods} onStartOpenAIOAuth={onStartOpenAIOAuth} onCompleteOpenAIOAuth={onCompleteOpenAIOAuth} onRefreshProviders={onRefreshProviders} />);
     fireEvent.click(screen.getByRole('button', { name: 'Entrar com ChatGPT' }));
-    await waitFor(() => expect(onStartOpenAIOAuth).toHaveBeenCalledWith(0));
-    await waitFor(() => expect(onCompleteOpenAIOAuth).toHaveBeenCalledWith(0, undefined));
+    await waitFor(() => expect(onStartOpenAIOAuth).toHaveBeenCalledWith('chatgpt-browser'));
+    await waitFor(() => expect(onCompleteOpenAIOAuth).toHaveBeenCalledWith(flow, undefined));
     await waitFor(() => expect(screen.getByText('Conta conectada pelo OpenCode. Os provedores e modelos foram atualizados.')).toBeTruthy());
     expect(onRefreshProviders).toHaveBeenCalledOnce();
+  });
+
+  it('habilita Entrar com ChatGPT no método OAuth oficial do OpenCode v2.2.5', async () => {
+    const flow = { integrationId: 'openai', attemptId: 'attempt-entry-v2', methodId: 'chatgpt-token-sharing', callbackMethod: 'auto' as const, instructions: 'Conclua no navegador oficial.' };
+    const onStartOpenAIOAuth = vi.fn().mockResolvedValue(flow);
+    const onCompleteOpenAIOAuth = vi.fn().mockResolvedValue(undefined);
+    const authMethods = { openai: [{ type: 'oauth' as const, label: 'Sign in with ChatGPT', methodId: 'chatgpt-token-sharing' }] };
+    render(<SettingsDialog {...baseProps} connectedProviders={[]} authMethods={authMethods} onStartOpenAIOAuth={onStartOpenAIOAuth} onCompleteOpenAIOAuth={onCompleteOpenAIOAuth} />);
+    const button = screen.getByRole('button', { name: 'Entrar com ChatGPT' }) as HTMLButtonElement;
+    expect(button.disabled).toBe(false);
+    fireEvent.click(button);
+    await waitFor(() => expect(onStartOpenAIOAuth).toHaveBeenCalledWith('chatgpt-token-sharing'));
+  });
+
+  it('habilita e inicia o método ChatGPT oficial da API v2.2.5 pelo methodID', async () => {
+    const flow = { integrationId: 'openai', attemptId: 'attempt-v2', methodId: 'chatgpt-token-sharing', callbackMethod: 'auto' as const, instructions: 'Conclua no navegador oficial.' };
+    const onStartOpenAIOAuth = vi.fn().mockResolvedValue(flow);
+    const onCompleteOpenAIOAuth = vi.fn().mockResolvedValue(undefined);
+    const authMethods = { openai: [
+      { type: 'oauth' as const, label: 'Sign in with ChatGPT', methodId: 'chatgpt-token-sharing' },
+      { type: 'oauth' as const, label: 'Codex browser (legacy)', methodId: 'chatgpt-browser' },
+    ] };
+    render(<SettingsDialog {...baseProps} authMethods={authMethods} onStartOpenAIOAuth={onStartOpenAIOAuth} onCompleteOpenAIOAuth={onCompleteOpenAIOAuth} />);
+    const switchButton = screen.getByRole('button', { name: 'Adicionar outra conta ChatGPT' }) as HTMLButtonElement;
+    expect(switchButton.disabled).toBe(false);
+    expect((screen.getByLabelText('Método de autorização ChatGPT') as HTMLSelectElement).value).toBe('chatgpt-browser');
+    expect(screen.getByText(/reutilizar o registro OAuth da conta ativa/)).toBeTruthy();
+    fireEvent.click(switchButton);
+    expect(screen.getByRole('alertdialog', { name: 'Adicionar outra conta ChatGPT?' })).toBeTruthy();
+    fireEvent.click(screen.getByRole('button', { name: 'Continuar' }));
+    await waitFor(() => expect(onStartOpenAIOAuth).toHaveBeenCalledWith('chatgpt-browser'));
+  });
+
+  it('bloqueia adicionar outra conta pelo método que reutiliza client_id quando não há fallback', () => {
+    render(<SettingsDialog {...baseProps} authMethods={{ openai: [
+      { type: 'oauth', label: 'Sign in with ChatGPT', methodId: 'chatgpt-token-sharing' },
+    ] }} />);
+    expect(screen.getByText(/reutilizar o client_id da conta ativa/)).toBeTruthy();
+    expect((screen.getByRole('button', { name: 'Adicionar outra conta ChatGPT' }) as HTMLButtonElement).disabled).toBe(true);
+  });
+
+  it('mostra a conta ativa e cancela uma tentativa pendente pelo endpoint OpenCode', async () => {
+    const flow = { integrationId: 'openai', attemptId: 'attempt-cancel', methodId: 'chatgpt-browser', callbackMethod: 'code' as const, instructions: 'Conclua no navegador oficial.' };
+    const onStartOpenAIOAuth = vi.fn().mockResolvedValue(flow);
+    const onCancelOpenAIOAuth = vi.fn().mockResolvedValue(undefined);
+    render(<SettingsDialog
+      {...baseProps}
+      accounts={{ openai: [{ id: 'cred_active', integrationId: 'openai', label: 'Conta Trabalho', method: 'oauth', active: true }] }}
+      authMethods={{ openai: [{ type: 'oauth', label: 'Codex browser (legacy)', methodId: 'chatgpt-browser' }] }}
+      onStartOpenAIOAuth={onStartOpenAIOAuth}
+      onCancelOpenAIOAuth={onCancelOpenAIOAuth}
+    />);
+    expect(screen.getByText('Conta ativa: Conta Trabalho')).toBeTruthy();
+    fireEvent.click(screen.getByRole('button', { name: 'Adicionar outra conta ChatGPT' }));
+    fireEvent.click(screen.getByRole('button', { name: 'Continuar' }));
+    await waitFor(() => expect(screen.getByRole('button', { name: 'Cancelar tentativa' })).toBeTruthy());
+    fireEvent.click(screen.getByRole('button', { name: 'Cancelar tentativa' }));
+    await waitFor(() => expect(onCancelOpenAIOAuth).toHaveBeenCalledWith(flow));
+    expect(screen.queryByText(/Aguardando confirmação oficial/)).toBeNull();
+    expect(screen.getByText(/Tentativa OAuth cancelada/)).toBeTruthy();
+    expect(screen.getByText('Conta ativa: Conta Trabalho')).toBeTruthy();
+  });
+
+  it('cancela automaticamente uma tentativa que ultrapassa cinco minutos', async () => {
+    vi.useFakeTimers();
+    try {
+      const flow = { integrationId: 'openai', attemptId: 'attempt-timeout', methodId: 'chatgpt-browser', callbackMethod: 'code' as const, instructions: 'Conclua no navegador oficial.' };
+      const onStartOpenAIOAuth = vi.fn().mockResolvedValue(flow);
+      const onCancelOpenAIOAuth = vi.fn().mockResolvedValue(undefined);
+      render(<SettingsDialog {...baseProps} connectedProviders={[]} authMethods={{ openai: [{ type: 'oauth', label: 'Codex browser (legacy)', methodId: 'chatgpt-browser' }] }} onStartOpenAIOAuth={onStartOpenAIOAuth} onCancelOpenAIOAuth={onCancelOpenAIOAuth} />);
+      fireEvent.click(screen.getByRole('button', { name: 'Entrar com ChatGPT' }));
+      await act(async () => { await Promise.resolve(); });
+      expect(screen.getByRole('button', { name: 'Cancelar tentativa' })).toBeTruthy();
+      await act(async () => { await vi.advanceTimersByTimeAsync(5 * 60 * 1_000); });
+      expect(onCancelOpenAIOAuth).toHaveBeenCalledWith(flow);
+      expect(screen.queryByText(/Aguardando confirmação oficial/)).toBeNull();
+      expect(screen.getByText(/tentativa OAuth expirou e foi cancelada/i)).toBeTruthy();
+    } finally {
+      vi.useRealTimers();
+    }
   });
 
   it('exige confirmação para trocar conta e mantém o status anterior após falha OAuth', async () => {
     const onCompleteOpenAIOAuth = vi.fn().mockRejectedValue(new Error('O OpenCode não conseguiu concluir. A credencial anterior, se existente, foi preservada.'));
     render(<SettingsDialog {...baseProps} onCompleteOpenAIOAuth={onCompleteOpenAIOAuth} />);
-    fireEvent.click(screen.getByRole('button', { name: 'Trocar conta ChatGPT' }));
-    expect(screen.getByRole('alertdialog', { name: 'Trocar conta ChatGPT?' })).toBeTruthy();
+    fireEvent.click(screen.getByRole('button', { name: 'Adicionar outra conta ChatGPT' }));
+    expect(screen.getByRole('alertdialog', { name: 'Adicionar outra conta ChatGPT?' })).toBeTruthy();
     fireEvent.click(screen.getByRole('button', { name: 'Continuar' }));
-    await waitFor(() => expect(onCompleteOpenAIOAuth).toHaveBeenCalledWith(0, undefined));
+    await waitFor(() => expect(onCompleteOpenAIOAuth).toHaveBeenCalledWith(expect.objectContaining({ integrationId: 'openai' }), undefined));
     await waitFor(() => expect(screen.getByText('Falha na autenticação')).toBeTruthy());
-    expect(screen.getAllByText('Autenticado · modelos listados')).toHaveLength(2);
+    expect(screen.getAllByText('Conectado · modelos listados')).toHaveLength(2);
     expect(screen.getByText(/A credencial anterior, se existente, foi preservada/)).toBeTruthy();
   });
 

@@ -1,0 +1,501 @@
+import { Check, ChevronDown, ExternalLink, Folder, GitBranch, GitPullRequest, LoaderCircle, Play, RefreshCw, Square, Wifi, X } from 'lucide-react';
+import { listen } from '@tauri-apps/api/event';
+import { useCallback, useEffect, useRef, useState } from 'react';
+import type { FinishStagePlan, FinishStageProgress, ProjectDevScript, ProjectDevServerInfo, ProjectLocalhostCandidate, ProjectWorktree, ProjectWorktreeSnapshot } from '../types';
+import { PROJECT_WORKTREE_SWITCH_LOCK_EVENT, clearProjectLocalhostDraft, clearProjectLocalhostSelection, normalizedDirectory, parseFinishStageProgress, projectEnvironment, projectLocalhostDraftFor, projectLocalhostSelectionFor, projectWorktreeSwitchIsLocked, rememberProjectLocalhostDraft, rememberProjectLocalhostSelection, requestProjectWorktreeSelection, setProjectFinishStageRunning } from '../services/project-environment';
+
+interface Props {
+  activeDirectory: string;
+  nativeAvailable: boolean;
+  finishStageBlocked?: boolean;
+  onRepositoryRootChanged: (activeDirectory: string, repositoryRoot: string) => void;
+}
+
+function worktreeStatus(worktree: ProjectWorktree): string {
+  if (worktree.prunable) return 'Indisponível no disco';
+  if (!worktree.projectDirectoryAvailable) return 'Subpasta ausente nesta worktree';
+  if (worktree.locked) return 'Bloqueada por Git';
+  if (worktree.dirty) return `${worktree.changedFiles} alterações locais`;
+  return 'Sem alterações locais';
+}
+
+function worktreeStatusShort(worktree: ProjectWorktree): string {
+  if (worktree.prunable) return 'indisponível';
+  if (!worktree.projectDirectoryAvailable) return 'subpasta ausente';
+  if (worktree.locked) return 'bloqueada';
+  if (worktree.dirty) return `${worktree.changedFiles} alterações`;
+  return 'sem alterações';
+}
+
+function serverStateLabel(server: ProjectDevServerInfo | null): string {
+  if (!server || server.state === 'stopped') return 'Servidor parado';
+  if (server.state === 'starting') return server.verifiedForWorktree ? 'Iniciando · aguardando localhost' : 'Iniciando · origem não verificada';
+  if (server.state === 'running') return server.verifiedForWorktree ? 'Em execução · worktree verificada' : 'Em execução · origem não verificada';
+  if (server.state === 'failed') return 'Falha ao iniciar';
+  return server.verifiedForWorktree ? 'Conectado · worktree verificada' : 'Conectado · origem não verificada';
+}
+
+function serverStateTitle(server: ProjectDevServerInfo | null): string {
+  if (!server || server.state === 'stopped') return 'Nenhum servidor iniciado ou conectado pela Normandy.';
+  if (server.state === 'starting') return server.verifiedForWorktree ? 'Servidor iniciado nesta worktree; aguardando resposta do localhost.' : 'Servidor iniciado, mas a origem na worktree não pôde ser verificada.';
+  if (server.state === 'running') return server.verifiedForWorktree ? 'Servidor em execução iniciado nesta worktree.' : 'Servidor em execução com origem não verificada.';
+  if (server.state === 'failed') return 'O script de desenvolvimento falhou ao iniciar.';
+  return server.verifiedForWorktree ? 'Conectado e verificado nesta worktree.' : 'Conectado, mas a origem na worktree não pôde ser verificada.';
+}
+
+function serverOriginLabel(server: ProjectDevServerInfo | null): string {
+  if (!server) return 'Servidor local';
+  if (server.scriptName) return 'Servidor gerenciado';
+  return server.verifiedForWorktree ? 'Frontend detectado na worktree' : 'Conexão manual';
+}
+
+function pathTail(path: string): string {
+  const parts = path.split(/[\\/]+/).filter(Boolean);
+  return parts[parts.length - 1] ?? path;
+}
+
+function isCurrentNormandyOrigin(url: string): boolean {
+  try { return new URL(url).origin === window.location.origin; }
+  catch { return false; }
+}
+
+function currentLoopbackOrigin(): string | null {
+  try {
+    const url = new URL(window.location.origin);
+    return ['localhost', '127.0.0.1', '[::1]'].includes(url.hostname.toLocaleLowerCase()) ? url.origin : null;
+  } catch { return null; }
+}
+
+function urlPort(value: string): string {
+  try {
+    const url = new URL(value);
+    return url.port || (url.protocol === 'https:' ? '443' : '80');
+  } catch { return 'desconhecida'; }
+}
+
+export function ProjectEnvironmentSection({ activeDirectory, nativeAvailable, finishStageBlocked = false, onRepositoryRootChanged }: Props) {
+  const [expanded, setExpanded] = useState(true);
+  const [snapshot, setSnapshot] = useState<ProjectWorktreeSnapshot | null>(null);
+  const [scripts, setScripts] = useState<ProjectDevScript[]>([]);
+  const [candidates, setCandidates] = useState<ProjectLocalhostCandidate[]>([]);
+  const [managedServer, setManagedServer] = useState<ProjectDevServerInfo | null>(null);
+  const [manualServer, setManualServer] = useState<{ directory: string; info: ProjectDevServerInfo } | null>(null);
+  const [urlDraft, setUrlDraft] = useState('');
+  const [selectedScript, setSelectedScript] = useState('');
+  const [busy, setBusy] = useState(false);
+  const [switchBusy, setSwitchBusy] = useState(false);
+  const [operationInProgress, setOperationInProgress] = useState(projectWorktreeSwitchIsLocked);
+  const [finishPlan, setFinishPlan] = useState<FinishStagePlan | null>(null);
+  const [finishMessage, setFinishMessage] = useState('');
+  const [finishSelected, setFinishSelected] = useState<string[]>([]);
+  const [finishWorkflowAcknowledged, setFinishWorkflowAcknowledged] = useState(false);
+  const [finishProgress, setFinishProgress] = useState<FinishStageProgress[]>([]);
+  const [finishPlanBusy, setFinishPlanBusy] = useState(false);
+  const [finishRunning, setFinishRunning] = useState(false);
+  const [finishError, setFinishError] = useState<string | null>(null);
+  const [error, setError] = useState<string | null>(null);
+  const requestId = useRef(0);
+  const serverActionInFlight = useRef(false);
+  const serverStatusInFlight = useRef(new Set<string>());
+  const currentDirectory = useRef(activeDirectory);
+  currentDirectory.current = activeDirectory;
+  const activeWorktree = snapshot?.worktrees.find((item) => item.current) ?? null;
+
+  const refresh = useCallback(async () => {
+    if (!nativeAvailable || !activeDirectory) {
+      if (activeDirectory) onRepositoryRootChanged(activeDirectory, activeDirectory);
+      setSnapshot(null); setScripts([]); setCandidates([]); setManagedServer(null);
+      return;
+    }
+    const request = ++requestId.current;
+    const requestedDirectory = activeDirectory;
+    const isCurrentRequest = () => request === requestId.current && requestedDirectory === currentDirectory.current;
+    setBusy(true); setError(null);
+    const errors: string[] = [];
+    let serverSelectionDirectory = activeDirectory;
+    let savedManualSelection: ProjectDevServerInfo | null = null;
+    let savedLocalhostDraft: string | null = null;
+    try {
+      try {
+        const nextSnapshot = await projectEnvironment.worktrees(activeDirectory);
+        if (!isCurrentRequest()) return;
+        setSnapshot(nextSnapshot);
+        serverSelectionDirectory = nextSnapshot.worktrees.find((worktree) => worktree.current)?.path ?? activeDirectory;
+        savedManualSelection = projectLocalhostSelectionFor(serverSelectionDirectory);
+        savedLocalhostDraft = projectLocalhostDraftFor(serverSelectionDirectory);
+        onRepositoryRootChanged(activeDirectory, nextSnapshot.repositoryRoot);
+      } catch (reason) {
+        if (!isCurrentRequest()) return;
+        setSnapshot(null);
+        onRepositoryRootChanged(activeDirectory, activeDirectory);
+        errors.push(reason instanceof Error ? reason.message : 'Não foi possível consultar o ambiente do projeto.');
+      }
+      const [nextScripts, nextCandidates, nextServer, nextManualServer] = await Promise.allSettled([
+        projectEnvironment.devScripts(activeDirectory),
+        projectEnvironment.localhostCandidates(activeDirectory, currentLoopbackOrigin()),
+        projectEnvironment.devServerStatus(activeDirectory),
+        savedManualSelection?.url
+          ? projectEnvironment.connectLocalhost(activeDirectory, savedManualSelection.url)
+          : Promise.resolve(null),
+      ]);
+      if (!isCurrentRequest()) return;
+      if (nextScripts.status === 'fulfilled') setScripts(nextScripts.value.scripts);
+      else errors.push(nextScripts.reason instanceof Error ? nextScripts.reason.message : 'Não foi possível detectar scripts de desenvolvimento.');
+       const autoDetectedUrl = nextServer.status === 'fulfilled' && nextServer.value.verifiedForWorktree ? nextServer.value.url : null;
+       if (nextCandidates.status === 'fulfilled') setCandidates(nextCandidates.value.filter((candidate) => !isCurrentNormandyOrigin(candidate.url) && candidate.url !== autoDetectedUrl));
+      else errors.push(nextCandidates.reason instanceof Error ? nextCandidates.reason.message : 'Não foi possível detectar servidores localhost.');
+       if (nextServer.status === 'fulfilled') setManagedServer(nextServer.value);
+       else errors.push(nextServer.reason instanceof Error ? nextServer.reason.message : 'Não foi possível consultar o servidor gerenciado.');
+       if (savedManualSelection?.url && nextManualServer.status === 'fulfilled' && nextManualServer.value) {
+         rememberProjectLocalhostSelection(serverSelectionDirectory, nextManualServer.value);
+         setManualServer({ directory: serverSelectionDirectory, info: nextManualServer.value });
+         setUrlDraft(nextManualServer.value.url ?? savedManualSelection.url);
+        } else if (savedManualSelection?.url && nextManualServer.status === 'rejected') {
+         const failedManualServer = { ...savedManualSelection, state: 'failed' as const, httpStatus: null, error: nextManualServer.reason instanceof Error ? nextManualServer.reason.message : 'A conexão manual não pôde ser validada.' };
+         rememberProjectLocalhostSelection(serverSelectionDirectory, failedManualServer);
+         setManualServer({ directory: serverSelectionDirectory, info: failedManualServer });
+          setUrlDraft(savedManualSelection.url);
+          errors.push(failedManualServer.error ?? 'A conexão manual não pôde ser validada.');
+       } else if (savedLocalhostDraft) {
+         setUrlDraft(savedLocalhostDraft);
+       } else if (nextServer.status === 'fulfilled' && nextServer.value.url && ['running', 'connected'].includes(nextServer.value.state) && nextServer.value.verifiedForWorktree && nextServer.value.httpStatus !== null && nextServer.value.httpStatus >= 200 && nextServer.value.httpStatus < 300) {
+         setUrlDraft((current) => current.trim() ? current : nextServer.value.url ?? '');
+       } else if (nextServer.status === 'fulfilled' && nextServer.value.url && nextServer.value.state === 'running' && nextServer.value.scriptName && nextServer.value.verifiedForWorktree && nextServer.value.httpStatus === 404) {
+         setUrlDraft((current) => current.trim() ? current : nextServer.value.url ?? '');
+       } else if (nextServer.status === 'fulfilled' && nextServer.value.url && nextServer.value.httpStatus === 404) {
+         setUrlDraft((current) => current === nextServer.value.url ? '' : current);
+       } else if (nextServer.status === 'fulfilled' && nextServer.value.url && ['failed', 'stopped'].includes(nextServer.value.state)) {
+         setUrlDraft((current) => current === nextServer.value.url ? '' : current);
+       }
+      if (nextScripts.status === 'fulfilled') setSelectedScript((current) => nextScripts.value.scripts.some((item) => item.name === current) ? current : nextScripts.value.scripts[0]?.name ?? '');
+      if (errors.length > 0) setError(errors.join(' '));
+    } finally {
+      if (isCurrentRequest()) setBusy(false);
+    }
+  }, [activeDirectory, nativeAvailable, onRepositoryRootChanged]);
+
+  const refreshServer = useCallback(async () => {
+    if (!nativeAvailable || !activeDirectory) return;
+    const requestedDirectory = activeDirectory;
+    const requestKey = normalizedDirectory(requestedDirectory);
+    if (serverStatusInFlight.current.has(requestKey)) return;
+    serverStatusInFlight.current.add(requestKey);
+    try {
+      const nextServer = await projectEnvironment.devServerStatus(activeDirectory);
+      if (requestedDirectory !== currentDirectory.current) return;
+      setManagedServer(nextServer);
+      const selectionDirectory = activeWorktree?.path ?? activeDirectory;
+      const selectedManual = projectLocalhostSelectionFor(selectionDirectory);
+      if (selectedManual) {
+        setManualServer({ directory: selectionDirectory, info: selectedManual });
+        setUrlDraft(selectedManual.url ?? '');
+      } else if (projectLocalhostDraftFor(selectionDirectory)) {
+        setUrlDraft(projectLocalhostDraftFor(selectionDirectory) ?? '');
+      } else if (nextServer.url && ['running', 'connected'].includes(nextServer.state) && nextServer.verifiedForWorktree && nextServer.httpStatus !== null && nextServer.httpStatus >= 200 && nextServer.httpStatus < 300) {
+        setUrlDraft((current) => current.trim() ? current : nextServer.url ?? '');
+      } else if (nextServer.url && nextServer.state === 'running' && nextServer.scriptName && nextServer.verifiedForWorktree && nextServer.httpStatus === 404) {
+        setUrlDraft((current) => current.trim() ? current : nextServer.url ?? '');
+      } else if (nextServer.url && nextServer.httpStatus === 404) {
+        setUrlDraft((current) => current === nextServer.url ? '' : current);
+      } else if (nextServer.url && ['failed', 'stopped'].includes(nextServer.state)) {
+        setUrlDraft((current) => current === nextServer.url ? '' : current);
+      }
+    } catch (reason) {
+      if (requestedDirectory === currentDirectory.current) {
+        setError(reason instanceof Error ? reason.message : 'Não foi possível atualizar o servidor local.');
+      }
+    } finally {
+      serverStatusInFlight.current.delete(requestKey);
+    }
+  }, [activeDirectory, activeWorktree?.path, nativeAvailable]);
+
+  useEffect(() => {
+    setSnapshot(null); setScripts([]); setCandidates([]); setManagedServer(null);
+    setManualServer(null); setUrlDraft(''); setSelectedScript(''); setError(null);
+  }, [activeDirectory]);
+
+  useEffect(() => {
+    if (expanded) void refresh();
+    else requestId.current += 1;
+  }, [expanded, refresh]);
+
+  useEffect(() => {
+    if (!expanded || !managedServer || !['starting', 'running'].includes(managedServer.state)) return;
+    const interval = window.setInterval(() => void refreshServer(), 1_500);
+    return () => window.clearInterval(interval);
+  }, [expanded, managedServer?.state, refreshServer]);
+
+  useEffect(() => {
+    const listener = (event: Event) => setOperationInProgress((event as CustomEvent<boolean>).detail === true);
+    window.addEventListener(PROJECT_WORKTREE_SWITCH_LOCK_EVENT, listener);
+    return () => window.removeEventListener(PROJECT_WORKTREE_SWITCH_LOCK_EVENT, listener);
+  }, []);
+
+  const serverSelectionDirectory = activeWorktree?.path ?? activeDirectory;
+  const connectedServer = projectLocalhostSelectionFor(serverSelectionDirectory)
+    ?? (manualServer?.directory === serverSelectionDirectory ? manualServer.info : null);
+  const localhostDraft = projectLocalhostDraftFor(serverSelectionDirectory);
+  const server = connectedServer ?? managedServer;
+  const switchBlocked = operationInProgress || finishRunning || ['starting', 'running'].includes(managedServer?.state ?? '');
+  const rootIsWorktree = Boolean(snapshot && activeWorktree && normalizedDirectory(snapshot.repositoryRoot) === normalizedDirectory(activeWorktree.path));
+  const canStopServer = Boolean(managedServer?.scriptName && managedServer.worktreePath === activeWorktree?.path && ['starting', 'running'].includes(managedServer.state));
+  const verifiedFrontendAvailable = Boolean(managedServer?.verifiedForWorktree && !managedServer.scriptName && ['connected', 'running'].includes(managedServer.state));
+  const canOpenLocal = Boolean(server?.url && server.state !== 'stopped');
+  const finalizationBlocked = finishStageBlocked || operationInProgress || finishRunning;
+  const lastFinishResult = finishProgress[finishProgress.length - 1] ?? null;
+  const worktreeBlockedReason = finishRunning
+    ? 'Troca bloqueada enquanto Finalizar etapa está em andamento.'
+    : operationInProgress
+      ? 'Troca bloqueada enquanto uma tarefa ou prévia está ativa.'
+      : ['starting', 'running'].includes(managedServer?.state ?? '')
+        ? 'Troca bloqueada enquanto o servidor local está em execução.'
+        : switchBusy ? 'Aguarde a confirmação da troca de worktree.' : busy ? 'Aguarde a operação do ambiente terminar.' : null;
+  const finishBlockedReason = !nativeAvailable
+    ? 'Finalizar etapa está disponível somente na janela desktop.'
+    : finishRunning
+      ? 'Finalização já em andamento.'
+      : finishStageBlocked || operationInProgress
+        ? 'Finalização bloqueada enquanto uma tarefa ou prévia está ativa.'
+        : finishPlanBusy ? 'Aguarde a revisão dos arquivos terminar.'
+          : busy ? 'Aguarde a operação do ambiente terminar.'
+            : !activeWorktree ? 'A worktree ativa ainda não foi identificada.' : null;
+
+  useEffect(() => {
+    setFinishPlan(null); setFinishMessage(''); setFinishSelected([]); setFinishWorkflowAcknowledged(false); setFinishProgress([]); setFinishError(null);
+  }, [activeDirectory]);
+
+  async function selectWorktree(nextDirectory: string) {
+    if (!snapshot || switchBusy || switchBlocked) return;
+    const next = snapshot.worktrees.find((item) => item.projectDirectory === nextDirectory);
+    const current = activeWorktree;
+    if (!next || !current || next.current || next.prunable || next.locked) return;
+    if (operationInProgress) {
+      setError('Aguarde o envio, a execução e a revisão da prévia atual antes de trocar de worktree.');
+      return;
+    }
+    setSwitchBusy(true); setError(null);
+    try {
+      await requestProjectWorktreeSelection(next.projectDirectory);
+    } catch (reason) {
+      setError(reason instanceof Error ? reason.message : 'Não foi possível trocar de worktree.');
+    } finally { setSwitchBusy(false); }
+  }
+
+  async function connect(url: string) {
+    setBusy(true); setError(null);
+    try {
+      const connected = await projectEnvironment.connectLocalhost(activeDirectory, url);
+      const selectionDirectory = activeWorktree?.path ?? activeDirectory;
+      if (!connected.verifiedForWorktree) {
+        const accepted = window.confirm(`O servidor respondeu HTTP ${connected.httpStatus}, mas a Normandy não consegue comprovar que foi iniciado nesta worktree. Conectar mesmo assim?`);
+        if (!accepted) { clearProjectLocalhostDraft(selectionDirectory); return; }
+      }
+      rememberProjectLocalhostSelection(selectionDirectory, connected);
+      clearProjectLocalhostDraft(selectionDirectory);
+      setManualServer({ directory: selectionDirectory, info: connected });
+      setUrlDraft(connected.url ?? url);
+    } catch (reason) {
+      setError(reason instanceof Error ? reason.message : 'Não foi possível conectar ao localhost.');
+    } finally { setBusy(false); }
+  }
+
+  async function startServer() {
+    if (serverActionInFlight.current || !selectedScript || !activeDirectory
+      || ['starting', 'running'].includes(managedServer?.state ?? '')) return;
+    serverActionInFlight.current = true;
+    setBusy(true); setError(null);
+    try {
+      const started = await projectEnvironment.startDevServer(activeDirectory, selectedScript, currentLoopbackOrigin());
+      if (started.scriptName) {
+        clearProjectLocalhostSelection(activeWorktree?.path ?? activeDirectory);
+        clearProjectLocalhostDraft(activeWorktree?.path ?? activeDirectory);
+        setManualServer(null);
+      }
+      setManagedServer(started);
+      if (started.url) setUrlDraft(started.url);
+    } catch (reason) {
+      setError(reason instanceof Error ? reason.message : 'Não foi possível iniciar o script de desenvolvimento.');
+    } finally { serverActionInFlight.current = false; setBusy(false); }
+  }
+
+  async function stopServer() {
+    if (serverActionInFlight.current || !activeDirectory) return;
+    serverActionInFlight.current = true;
+    setBusy(true); setError(null);
+    try {
+      await projectEnvironment.stopDevServer(activeDirectory);
+      setManagedServer(await projectEnvironment.devServerStatus(activeDirectory));
+    } catch (reason) {
+      setError(reason instanceof Error ? reason.message : 'Não foi possível encerrar o servidor iniciado pela Normandy.');
+    } finally { serverActionInFlight.current = false; setBusy(false); }
+  }
+
+  async function openLocal() {
+    if (!server?.url) return;
+    setBusy(true); setError(null);
+    try { await projectEnvironment.openLocalhost(server.url); }
+    catch (reason) { setError(reason instanceof Error ? reason.message : 'Não foi possível abrir o localhost no navegador.'); }
+    finally { setBusy(false); }
+  }
+
+  async function prepareFinishStage() {
+    if (!nativeAvailable || !activeWorktree || finalizationBlocked || finishPlanBusy || finishRunning) return;
+    setFinishPlanBusy(true); setFinishError(null); setFinishProgress([]);
+    try {
+      const plan = await projectEnvironment.finishStagePlan(activeDirectory);
+      setFinishPlan(plan);
+      setFinishMessage(plan.proposedMessage);
+      setFinishSelected(plan.files.filter((file) => file.includedByDefault).map((file) => file.path));
+      setFinishWorkflowAcknowledged(false);
+    } catch (reason) {
+      setFinishError(reason instanceof Error ? reason.message : 'Não foi possível revisar a etapa.');
+    } finally { setFinishPlanBusy(false); }
+  }
+
+  function closeFinishStage() {
+    if (finishRunning) return;
+    setFinishPlan(null); setFinishError(null);
+  }
+
+  async function confirmFinishStage() {
+    if (!finishPlan || finishPlan.blockers.length || !finishSelected.length || !finishWorkflowAcknowledged || finalizationBlocked || finishRunning) return;
+    setFinishRunning(true); setFinishError(null); setFinishProgress([]);
+    setProjectFinishStageRunning(true);
+    let unlisten: (() => void) | undefined;
+    try {
+      unlisten = await listen<unknown>('project-finish-stage-progress', ({ payload }) => {
+        try {
+          const event = parseFinishStageProgress(payload);
+          if (event.runId !== finishPlan.planId) return;
+          setFinishProgress((current) => [...current.filter((item) => item.stage !== event.stage), event]);
+        } catch { /* Ignora eventos nativos malformados; o comando ainda retorna seu estado final. */ }
+      });
+      await projectEnvironment.finishStageRun(finishPlan.planId, finishMessage, finishSelected, finishWorkflowAcknowledged);
+      setFinishProgress((current) => current.some((item) => item.stage === 'merge' && item.state === 'completed')
+        ? current
+        : [...current, { runId: finishPlan.planId, stage: 'finished', state: 'completed', detail: 'Pull Request mesclado com sucesso.', completed: 6, total: 6 }]);
+    } catch (reason) {
+      const message = reason instanceof Error ? reason.message : 'A finalização foi interrompida.';
+      setFinishError(message);
+      setFinishProgress((current) => current.some((item) => item.state === 'failed') ? current : [...current, { runId: finishPlan.planId, stage: 'stopped', state: 'failed', detail: message, completed: current.filter((item) => item.state === 'completed').length, total: 6 }]);
+    } finally {
+      unlisten?.();
+      setProjectFinishStageRunning(false);
+      setFinishRunning(false);
+    }
+  }
+
+  return <section className="project-environment" aria-label="Ambiente do Projeto">
+    <header className="project-environment__header">
+      <button type="button" className="project-environment__toggle" aria-expanded={expanded} onClick={() => setExpanded((value) => !value)}>
+        <GitBranch size={14} /><strong>Ambiente do Projeto</strong><small>{activeWorktree ? (activeWorktree.branch ?? 'HEAD destacado') : 'worktrees / localhost'}</small><ChevronDown size={13} className={expanded ? 'project-environment__chevron project-environment__chevron--open' : 'project-environment__chevron'} />
+      </button>
+      <button type="button" className="icon-button" aria-label="Atualizar Ambiente do Projeto" title="Atualizar" disabled={!nativeAvailable || busy} onClick={() => void refresh()}><RefreshCw size={13} /></button>
+    </header>
+    {expanded && <div className="project-environment__body">
+      {error && <p className="project-environment__error" role="alert">{error}</p>}
+      {!nativeAvailable && <p className="project-environment__muted">Disponível na janela desktop.</p>}
+      {nativeAvailable && !activeDirectory && <p className="project-environment__muted">Selecione um projeto.</p>}
+      {nativeAvailable && !!activeDirectory && busy && !snapshot && !error && <p className="project-environment__muted"><LoaderCircle size={12} className="spin" /> Consultando…</p>}
+      {nativeAvailable && !!activeDirectory && !busy && !snapshot && !error && <p className="project-environment__muted">Ambiente ainda não consultado; use Atualizar.</p>}
+      {snapshot && <div className="project-environment__block">
+        <div className="project-environment__section-title"><Folder size={12} /><strong>Projeto principal</strong><span className="project-environment__chip">{rootIsWorktree ? 'raiz + worktree' : 'raiz do repositório'}</span></div>
+        <code className="project-environment__path" title={snapshot.repositoryRoot}>{snapshot.repositoryRoot}</code>
+        {activeWorktree
+          ? rootIsWorktree
+            ? <small className="project-environment__muted" title="A pasta principal é também a worktree em uso; Assets do Projeto e OpenCode usam esta pasta.">Assets e OpenCode usam esta pasta.</small>
+            : <small className="project-environment__muted" title="A biblioteca Assets do Projeto fica na raiz do repositório; o OpenCode executa na worktree de desenvolvimento abaixo.">Assets usam a raiz; OpenCode usa a worktree.</small>
+          : <small className="project-environment__error">O Git não identificou a worktree ativa deste projeto.</small>}
+      </div>}
+      {snapshot && activeWorktree && <div className="project-environment__block">
+        <div className="project-environment__section-title">
+          <GitBranch size={12} /><strong>Worktree ativa</strong>
+          <span className="project-environment__chip project-environment__chip--branch" title={activeWorktree.path}>{activeWorktree.branch ?? 'HEAD destacado'}</span>
+          <span className={`project-environment__chip ${activeWorktree.prunable || activeWorktree.locked || activeWorktree.dirty || !activeWorktree.projectDirectoryAvailable ? 'project-environment__chip--dirty' : 'project-environment__chip--clean'}`} title={worktreeStatus(activeWorktree)}>{worktreeStatusShort(activeWorktree)}</span>
+        </div>
+        {!rootIsWorktree && <code className="project-environment__path" title={activeWorktree.path}>{activeWorktree.path}</code>}
+        <label className="project-environment__field">Worktree
+          <span className="project-environment__disabled-tooltip project-environment__disabled-tooltip--block" tabIndex={worktreeBlockedReason ? 0 : undefined} role={worktreeBlockedReason ? 'note' : undefined} aria-label={worktreeBlockedReason ?? undefined} title={worktreeBlockedReason ?? undefined} data-tooltip={worktreeBlockedReason ?? undefined}>
+          <select aria-label="Selecionar worktree" value={activeWorktree.projectDirectory} disabled={switchBlocked || switchBusy || busy} title={worktreeBlockedReason ?? undefined} onChange={(event) => void selectWorktree(event.currentTarget.value)}>
+          {snapshot.worktrees.map((worktree) => {
+            const isRepositoryRoot = normalizedDirectory(worktree.path) === normalizedDirectory(snapshot.repositoryRoot);
+            return <option key={worktree.path} value={worktree.projectDirectory} title={`${worktree.path} · ${worktreeStatus(worktree)}`} disabled={worktree.prunable || worktree.locked || !worktree.projectDirectoryAvailable}>
+              {isRepositoryRoot ? 'Pasta principal' : 'Worktree'} · {worktree.branch ?? 'HEAD destacado'} · {pathTail(worktree.path)} · {worktreeStatusShort(worktree)}
+            </option>;
+          })}
+          </select>
+          </span>
+        </label>
+        <div className="project-environment__actions">
+          <span className="project-environment__disabled-tooltip project-environment__disabled-tooltip--inline" tabIndex={finishBlockedReason ? 0 : undefined} role={finishBlockedReason ? 'note' : undefined} aria-label={finishBlockedReason ?? undefined} title={finishBlockedReason ?? undefined} data-tooltip={finishBlockedReason ?? undefined}>
+          <button type="button" className="secondary-button project-environment__finish" disabled={!nativeAvailable || busy || finishPlanBusy || finishRunning || finalizationBlocked || !activeWorktree} title={finishBlockedReason ?? 'Revisar arquivos, commit e Pull Request antes de confirmar.'} onClick={() => void prepareFinishStage()}>
+            {finishPlanBusy || finishRunning ? <LoaderCircle size={12} className="spin" /> : <GitPullRequest size={12} />}
+            {finishPlanBusy ? 'Revisando…' : finishRunning ? 'Finalizando…' : 'Finalizar etapa'}
+          </button>
+          </span>
+          {finishError && !finishPlan && <small className="project-environment__error" role="alert">{finishError}</small>}
+          {!finishPlan && lastFinishResult && <small className={lastFinishResult.state === 'failed' ? 'finish-stage-result finish-stage-result--failed' : 'finish-stage-result'} role="status">{lastFinishResult.detail}</small>}
+        </div>
+      </div>}
+      <div className="project-environment__block">
+        <div className="project-environment__section-title">
+          <Wifi size={12} /><strong>Servidor local</strong>
+          <span className={`project-environment__chip project-environment__chip--${server?.state ?? 'stopped'}`} role="status" title={serverStateTitle(server)}>
+            {connectedServer ? 'Selecionado manualmente · ' : `${serverOriginLabel(server)} · `}{serverStateLabel(server)}{server?.url ? ` · :${urlPort(server.url)}` : ''}
+          </span>
+          {(server?.httpStatus ?? null) !== null && <small className="project-environment__muted">HTTP {server?.httpStatus}</small>}
+        </div>
+        {server?.error && <small className="project-environment__error">{server.error}</small>}
+        {server?.logs && <details className="project-environment__logs"><summary>Saída do processo</summary><pre>{server.logs}</pre></details>}
+        {connectedServer && managedServer?.url && managedServer.url !== connectedServer.url && <details className="project-environment__managed-diagnostics">
+          <summary>Diagnóstico técnico · servidor gerenciado · :{urlPort(managedServer.url)} · {serverStateLabel(managedServer)}</summary>
+          <small className={managedServer.state === 'failed' ? 'project-environment__error' : 'project-environment__muted'} role="status">
+            Servidor gerenciado · {serverStateLabel(managedServer)} · :{urlPort(managedServer.url)}{managedServer.httpStatus !== null ? ` · HTTP ${managedServer.httpStatus}` : ''}{managedServer.error ? ` · ${managedServer.error}` : ''}
+          </small>
+        </details>}
+        <div className="project-environment__row">
+          <input aria-label="URL localhost" value={urlDraft} onChange={(event) => { setUrlDraft(event.target.value); rememberProjectLocalhostDraft(serverSelectionDirectory, event.target.value); }} placeholder="http://localhost:porta" disabled={busy || !nativeAvailable || !activeDirectory} />
+          <button type="button" className="secondary-button" disabled={busy || !nativeAvailable || !activeDirectory || !urlDraft.trim()} onClick={() => void connect(urlDraft)}><Wifi size={12} /> Conectar</button>
+        </div>
+        {localhostDraft && <small className="project-environment__muted" role="status">URL informada; Mudar visual validará e usará esta origem no próximo envio.</small>}
+        {candidates.length > 0 && <div className="project-environment__candidates">
+          <small title="Frontends cujo processo não pôde ser associado automaticamente à worktree; revise a origem antes de conectar.">{candidates.some((candidate) => candidate.verifiedForWorktree) ? 'Frontends identificados nesta worktree:' : 'Detectados — confirmar origem:'}</small>
+          {candidates.map((candidate) => <button type="button" key={candidate.url} disabled={busy} title={`HTTP ${candidate.httpStatus} · ${candidate.verifiedForWorktree ? 'origem da worktree verificada' : 'origem não verificada'}`} onClick={() => { setUrlDraft(candidate.url); void connect(candidate.url); }}>{candidate.url} · HTTP {candidate.httpStatus}</button>)}
+        </div>}
+        {scripts.length > 0 && <div className="project-environment__start">
+          <label className="project-environment__field">Script
+            <select aria-label="Script de desenvolvimento" value={selectedScript} onChange={(event) => setSelectedScript(event.target.value)} disabled={busy || !nativeAvailable || !activeDirectory || ['starting', 'running'].includes(managedServer?.state ?? '')}>
+              {scripts.map((script) => <option key={script.name} value={script.name} title={script.packageDirectory}>{script.name} · {script.packageManager}</option>)}
+            </select>
+          </label>
+          <small className="project-environment__muted" title="O script é executado na worktree ativa; nenhuma dependência é instalada e nenhuma configuração é alterada.">Executa na worktree ativa · sem instalar dependências.</small>
+        </div>}
+        {(scripts.length > 0 || canStopServer || canOpenLocal) && <div className="project-environment__actions">
+           {scripts.length > 0 && <button type="button" className="secondary-button" disabled={busy || !selectedScript || verifiedFrontendAvailable || candidates.some((candidate) => candidate.verifiedForWorktree) || ['starting', 'running'].includes(managedServer?.state ?? '')} title="Executa o script dev/start/serve declarado pelo projeto e respeita sua configuração normal de porta; não instala dependências." onClick={() => void startServer()}><Play size={12} /> Iniciar servidor</button>}
+          {canStopServer && <button type="button" className="secondary-button" disabled={busy} onClick={() => void stopServer()}><Square size={12} /> Parar servidor</button>}
+          {canOpenLocal && <button type="button" className="secondary-button" disabled={busy || server?.state === 'starting' || (server?.httpStatus ?? null) === null || (server?.httpStatus ?? 0) < 200 || (server?.httpStatus ?? 0) >= 300} onClick={() => void openLocal()}><ExternalLink size={12} /> Abrir local</button>}
+        </div>}
+      </div>
+      {nativeAvailable && snapshot && snapshot.worktrees.length === 1 && <small className="project-environment__muted">Nenhuma outra worktree registrada.</small>}
+      {nativeAvailable && scripts.length === 0 && activeDirectory && <small className="project-environment__muted" title="Nenhum script dev/start/serve/preview conhecido foi detectado no package.json. Nenhuma dependência será instalada.">Nenhum script dev/start/serve/preview conhecido.</small>}
+    </div>}
+    {finishPlan && <div className="finish-stage-backdrop" role="presentation" onMouseDown={(event) => { if (event.target === event.currentTarget) closeFinishStage(); }}>
+      <section className="finish-stage-dialog" role="dialog" aria-modal="true" aria-labelledby="finish-stage-title" onKeyDown={(event) => { if (event.key === 'Escape') { event.preventDefault(); closeFinishStage(); } }}>
+        <header className="finish-stage-dialog__header"><div><h2 id="finish-stage-title">Finalizar etapa</h2><p>Revise a seleção antes de criar o commit e atualizar o PR.</p></div><button type="button" className="icon-button" aria-label="Fechar confirmação" disabled={finishRunning} onClick={closeFinishStage}><X size={16} /></button></header>
+        <div className="finish-stage-dialog__meta"><span><strong>Branch</strong><code>{finishPlan.branch || 'HEAD destacado'}</code></span><span><strong>Destino</strong><code>{finishPlan.pullRequest ? `PR #${finishPlan.pullRequest.number} → ${finishPlan.pullRequest.baseBranch}` : 'PR não identificado'}</code></span><span><strong>Repositório</strong><code>{finishPlan.repository}</code></span></div>
+        {finishPlan.pullRequest && <a className="finish-stage-dialog__pr" href={finishPlan.pullRequest.url} target="_blank" rel="noreferrer"><GitPullRequest size={13} /> Abrir PR #{finishPlan.pullRequest.number}</a>}
+        {finishPlan.blockers.length > 0 && <div className="finish-stage-dialog__blockers" role="alert"><strong>Execução bloqueada</strong>{finishPlan.blockers.map((blocker) => <p key={blocker}>{blocker}</p>)}</div>}
+        <label className="finish-stage-dialog__message">Mensagem Conventional Commit <input autoFocus value={finishMessage} maxLength={120} onChange={(event) => setFinishMessage(event.target.value)} disabled={finishRunning} /><small>Proposta automática; revise ou edite antes de confirmar.</small></label>
+        <div className="finish-stage-dialog__files"><h3>Arquivos ({finishSelected.length} incluídos)</h3>{finishPlan.files.length === 0 ? <p>Nenhuma alteração local encontrada.</p> : finishPlan.files.map((file) => <label className={file.includedByDefault ? '' : 'finish-stage-dialog__file--excluded'} key={file.path}>
+          <input type="checkbox" checked={finishSelected.includes(file.path)} disabled={!file.includedByDefault || finishRunning} onChange={(event) => setFinishSelected((current) => event.target.checked ? [...current, file.path] : current.filter((path) => path !== file.path))} />
+          <code title={file.path}>{file.path}</code><small>{file.includedByDefault ? file.status : file.reason}</small>
+        </label>)}</div>
+        <p className="finish-stage-dialog__notice">Arquivos ignorados, outras pastas, alterações staged não selecionadas e arquivos excluídos pela revisão não entram no commit. A detecção de segredos é heurística; revise o conteúdo dos arquivos incluídos. A API usa a autenticação GitHub configurada; o push depende da autenticação Git já disponível. Se o push falhar, o commit local permanece e as etapas seguintes param. Push/merge podem disparar workflows externos; a Normandy não inicia deploys.</p>
+        <label className="finish-stage-dialog__ack"><input type="checkbox" checked={finishWorkflowAcknowledged} disabled={finishRunning} onChange={(event) => setFinishWorkflowAcknowledged(event.target.checked)} />Revisei os workflows do repositório e entendo que push/merge podem disparar automações externas.</label>
+        {finishProgress.length > 0 && <ol className="finish-stage-dialog__progress" aria-label="Progresso da finalização" aria-live="polite">{finishProgress.map((item, index) => <li key={`${item.stage}-${index}`} className={`finish-stage-dialog__step--${item.state}`}><span>{item.state === 'completed' ? <Check size={13} /> : item.state === 'failed' ? <X size={13} /> : <LoaderCircle size={13} className="spin" />}</span><div><strong>{item.stage === 'review' ? 'Revisão' : item.stage === 'commit' ? 'Commit' : item.stage === 'push' ? 'Push' : item.stage === 'pr' ? 'Atualização do PR' : item.stage === 'checks' ? 'Checks e aprovação' : item.stage === 'merge' ? 'Merge' : 'Interrompido'}</strong><small>{item.detail}</small></div></li>)}</ol>}
+        {finishError && <p className="finish-stage-dialog__error" role="alert">{finishError}</p>}
+        <footer className="finish-stage-dialog__actions"><button type="button" className="secondary-button" disabled={finishRunning} onClick={closeFinishStage}>{finishProgress.some((item) => item.state === 'completed') || finishError ? 'Fechar' : 'Cancelar'}</button><button type="button" className="primary-button" disabled={finishPlan.blockers.length > 0 || !finishSelected.length || !finishWorkflowAcknowledged || finishError !== null || !/^(feat|fix|docs|style|refactor|perf|test|build|ci|chore|revert)(\([^)]+\))?!?: .{1,100}$/.test(finishMessage.trim()) || finalizationBlocked || finishRunning} onClick={() => void confirmFinishStage()}>{finishRunning ? 'Finalizando…' : 'Confirmar commit, push e merge'}</button></footer>
+      </section>
+    </div>}
+  </section>;
+}
