@@ -134,7 +134,7 @@ describe('biblioteca de assets por escopo', () => {
     invokeMock.mockResolvedValueOnce([image]).mockResolvedValueOnce(imageFile).mockResolvedValueOnce({ asset: imported, dataUrl: imageFile.dataUrl });
     const scope = { directory: 'C:/repo', personal: false };
 
-    await expect(projectAssets.listWorktreeImages('C:/repo-worktrees/feature')).resolves.toEqual([image]);
+    await expect(projectAssets.listWorktreeImages('C:/repo-worktrees/feature')).resolves.toEqual({ assets: [image], errors: [] });
     await expect(projectAssets.readWorktreeImage('C:/repo-worktrees/feature', image.relativePath, image.sha256)).resolves.toEqual(imageFile);
     await expect(projectAssets.importWorktreeImage(scope, 'C:/repo-worktrees/feature', image.relativePath, image.sha256))
       .resolves.toMatchObject({ asset: imported, dataUrl: 'data:image/png;base64,AAAA' });
@@ -144,5 +144,18 @@ describe('biblioteca de assets por escopo', () => {
       assetDirectory: 'C:/repo', worktreeDirectory: 'C:/repo-worktrees/feature', relativePath: image.relativePath, sha256: image.sha256,
     });
     expect(invokeMock).toHaveBeenNthCalledWith(2, 'project_worktree_image_read', { worktreeDirectory: 'C:/repo-worktrees/feature', relativePath: image.relativePath, sha256: image.sha256 });
+  });
+
+  it('normaliza caminhos canônicos estendidos do Windows e conserva apenas caminhos dentro da worktree', async () => {
+    const valid = { path: '\\\\?\\C:\\repo\\src\\assets\\logo.png', relativePath: 'src/assets/logo.png', filename: 'logo.png', mime: 'image/png', category: 'images', size: 4, sha256: 'b'.repeat(64) };
+    const outside = { ...valid, path: '\\\\?\\C:\\repo-foreign\\src\\assets\\outside.png', relativePath: 'src/assets/outside.png', filename: 'outside.png', sha256: 'c'.repeat(64) };
+    invokeMock.mockResolvedValueOnce({ assets: [outside, valid], errors: [] });
+
+    const inventory = await projectAssets.listWorktreeImages('C:/repo');
+
+    expect(inventory.assets).toEqual([valid]);
+    expect(inventory.errors).toHaveLength(1);
+    expect(inventory.errors[0]).toContain('\\\\?\\C:\\repo-foreign\\src\\assets\\outside.png');
+    expect(inventory.errors[0]).toContain('fora da worktree selecionada');
   });
 });

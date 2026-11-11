@@ -178,6 +178,57 @@ describe('Assets do Projeto', () => {
     expect(audioEvent.detail.attachment.dataUrl).toBe(dataByHash[audioHash]);
   });
 
+  it('seleciona a imagem exata entre arquivos de mesmo nome e mantém acesso pelo conteúdo de Assets', async () => {
+    const firstHash = '3'.repeat(64);
+    const selectedHash = '4'.repeat(64);
+    const first = { path: 'C:/repo/src/assets/logo.png', relativePath: 'src/assets/logo.png', filename: 'logo.png', mime: 'image/png', category: 'images' as const, size: 10, sha256: firstHash };
+    const selected = { path: 'C:/repo/public/logo.png', relativePath: 'public/logo.png', filename: 'logo.png', mime: 'image/png', category: 'images' as const, size: 11, sha256: selectedHash };
+    const selectedAsset = { ...asset, assetId: selectedHash, sha256: selectedHash, filename: 'logo.png', size: 11 };
+    invokeMock.mockImplementation(async (command: string, args: { relativePath?: string; sha256?: string } = {}) => {
+      if (command === 'project_assets_list') return [asset];
+      if (command === 'project_worktree_images') return [first, selected];
+      if (command === 'project_worktree_image_read') {
+        if (args.relativePath !== selected.relativePath || args.sha256 !== selectedHash) throw new Error('arquivo diferente do selecionado');
+        return { image: selected, dataUrl: 'data:image/png;base64,SELECTED' };
+      }
+      if (command === 'project_asset_import_from_worktree') {
+        if (args.relativePath !== selected.relativePath || args.sha256 !== selectedHash) throw new Error('arquivo diferente do selecionado');
+        return { asset: selectedAsset, dataUrl: 'data:image/png;base64,SELECTED' };
+      }
+      throw new Error(`unexpected command ${command}`);
+    });
+    render(<ProjectAssetsSection directory="C:/repo" personal={false} nativeAvailable worktreeDirectory="C:/repo" defaultExpanded />);
+
+    const rows = await screen.findAllByText('logo.png');
+    const worktreeRow = rows.map((item) => item.closest('li')).find((row) => row?.textContent?.includes('public/logo.png'))!;
+    const reuse = new Promise<Event>((resolve) => window.addEventListener(PROJECT_ASSET_REUSE_EVENT, resolve, { once: true }));
+    fireEvent.click(within(worktreeRow).getByRole('button', { name: 'Adicionar ao Assets e usar' }));
+    const event = await reuse as CustomEvent;
+
+    expect(invokeMock).toHaveBeenCalledWith('project_asset_import_from_worktree', {
+      assetDirectory: 'C:/repo', worktreeDirectory: 'C:/repo', relativePath: 'public/logo.png', sha256: selectedHash,
+    });
+    expect(event.detail.attachment).toMatchObject({ assetId: selectedHash, filename: 'logo.png', dataUrl: 'data:image/png;base64,SELECTED', role: 'reference', usage: 'visual_reference' });
+    expect(event.detail.attachment.assetId).not.toBe(firstHash);
+  });
+
+  it('mantém assets válidos visíveis quando o inventário rejeita um caminho externo e informa o arquivo', async () => {
+    const valid = { path: '\\\\?\\C:\\repo\\public\\assets\\valid.png', relativePath: 'public/assets/valid.png', filename: 'valid.png', mime: 'image/png', category: 'images', size: 10, sha256: '5'.repeat(64) };
+    const outside = { ...valid, path: '\\\\?\\C:\\outside\\invalid.png', relativePath: 'public/assets/invalid.png', filename: 'invalid.png', sha256: '6'.repeat(64) };
+    invokeMock.mockImplementation(async (command: string) => {
+      if (command === 'project_assets_list') return [];
+      if (command === 'project_worktree_images') return { assets: [outside, valid], errors: [] };
+      throw new Error(`unexpected command ${command}`);
+    });
+    render(<ProjectAssetsSection directory="C:/repo" personal={false} nativeAvailable worktreeDirectory="C:/repo" defaultExpanded />);
+
+    expect(await screen.findByText('valid.png')).toBeTruthy();
+    const warning = await screen.findByRole('alert');
+    expect(warning.textContent).toContain('invalid.png');
+    expect(warning.textContent).toContain('fora da worktree selecionada');
+    expect(screen.getByText('valid.png').closest('li')?.textContent).toContain('Imagens');
+  });
+
   it('mostra prévia local com controles para áudio original de Assets', async () => {
     const audioAsset = { ...asset, filename: 'track.wav', mime: 'audio/wav', size: 16, sha256: 'e'.repeat(64), assetId: 'e'.repeat(64) };
     const createObjectURL = vi.spyOn(URL, 'createObjectURL').mockReturnValue('blob:verified-local-audio');

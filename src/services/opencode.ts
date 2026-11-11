@@ -1,6 +1,6 @@
 import { invoke } from '@tauri-apps/api/core';
 import { INSTRUCTION_STATUS_TIMEOUT_MS, parseInstructionContextStatus, withInstructionStatusTimeout } from './instruction-context';
-import type { ActivityDismissal, ActivityDismissalKind, ChatAttachment, InstructionAgentEvidence, LocalMirrorGenerationResult, LocalMirrorGeneratorStatus, LocalMirrorVisionRunResult, LocalMirrorVisionStatus, ManualTaskCompletion, MirrorAutonomyRun, MirrorGeneratedChoiceDraft, MirrorGeneratedImage, MirrorImageGeneratorCatalog, MirrorImagePreview, MirrorImageResult, MirrorObservationDraft, MirrorReadResult, OpenCodeHealth, OpenCodeRuntimeEvent, OpenCodeSession, ProjectAsset, ProjectAssetDeletionPlan, ProjectAssetDeletionResult, ProjectAssetExportResult, ProjectAssetFile, ProjectAssetImportResult, ProjectVisualAnalysis, ProjectVisualAssetSelection, ProjectWorktreeImage, ProjectWorktreeImageFile, StructuredPlanningSettings, TaskChangeRecord, VisualPreviewConversation, VisualPreviewRecord, VisualPreviewSessionReference } from '../types';
+import type { ActivityDismissal, ActivityDismissalKind, ChatAttachment, InstructionAgentEvidence, LocalMirrorGenerationResult, LocalMirrorGeneratorStatus, LocalMirrorVisionRunResult, LocalMirrorVisionStatus, ManualTaskCompletion, MirrorAutonomyRun, MirrorGeneratedChoiceDraft, MirrorGeneratedImage, MirrorImageGeneratorCatalog, MirrorImagePreview, MirrorImageResult, MirrorObservationDraft, MirrorReadResult, OpenCodeHealth, OpenCodeRuntimeEvent, OpenCodeSession, ProjectAsset, ProjectAssetDeletionPlan, ProjectAssetDeletionResult, ProjectAssetExportResult, ProjectAssetFile, ProjectAssetImportResult, ProjectVisualAnalysis, ProjectVisualAssetSelection, ProjectWorktreeAssetInventory, ProjectWorktreeImageFile, StructuredPlanningSettings, TaskChangeRecord, VisualPreviewConversation, VisualPreviewRecord, VisualPreviewSessionReference } from '../types';
 
 export const ACTIVITY_STREAM_RECONNECT_EVENT = 'normandy:activity-stream-reconnect';
 
@@ -132,7 +132,7 @@ export const openCode = {
   readProjectAsset: (directory: string, assetId: string) => invoke<ProjectAssetFile>('project_asset_read', { directory, assetId }),
   exportProjectAssetToWorktree: (assetDirectory: string, worktreeDirectory: string, assetId: string, relativePath: string | null) =>
     invoke<ProjectAssetExportResult>('project_asset_export_to_worktree', { assetDirectory, worktreeDirectory, assetId, relativePath }),
-  projectWorktreeImages: (worktreeDirectory: string) => invoke<ProjectWorktreeImage[]>('project_worktree_images', { worktreeDirectory }),
+  projectWorktreeImages: (worktreeDirectory: string) => invoke<ProjectWorktreeAssetInventory>('project_worktree_images', { worktreeDirectory }),
   projectWorktreeImageRead: (worktreeDirectory: string, relativePath: string, sha256: string) =>
     invoke<ProjectWorktreeImageFile>('project_worktree_image_read', { worktreeDirectory, relativePath, sha256 }),
   importProjectWorktreeImage: (assetDirectory: string, worktreeDirectory: string, relativePath: string, sha256: string) =>

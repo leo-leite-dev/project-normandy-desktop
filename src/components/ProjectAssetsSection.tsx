@@ -256,12 +256,17 @@ export function ProjectAssetsSection({ directory, personal, nativeAvailable, wor
     setWorktreeAssetError(null);
     const [library, worktree] = await Promise.allSettled([
       projectAssets.list(scope),
-      !personal && worktreeDirectory ? projectAssets.listWorktreeImages(worktreeDirectory) : Promise.resolve([]),
+      !personal && worktreeDirectory ? projectAssets.listWorktreeImages(worktreeDirectory) : Promise.resolve({ assets: [], errors: [] }),
     ]);
     if (currentScopeRef.current === requestScope) {
       if (library.status === 'fulfilled') setAssets(library.value);
       else setError(library.reason instanceof Error ? library.reason.message : String(library.reason));
-      if (worktree.status === 'fulfilled') setWorktreeAssets(worktree.value);
+      if (worktree.status === 'fulfilled') {
+        setWorktreeAssets(worktree.value.assets);
+        setWorktreeAssetError(worktree.value.errors.length
+          ? worktree.value.errors.slice(0, 5).join('\n') + (worktree.value.errors.length > 5 ? `\n… e mais ${worktree.value.errors.length - 5} problema(s).` : '')
+          : null);
+      }
       else setWorktreeAssetError(worktree.reason instanceof Error ? worktree.reason.message : String(worktree.reason));
       setLoading(false);
     }
@@ -495,7 +500,7 @@ async function openWorktreeAssetPreview(asset: ProjectWorktreeImage) {
         </details>;
       })}
       {!personal && worktreeDirectory && <small className="project-assets__inventory-note">Worktree ativa: <code>{worktreeDirectory}</code> · até 20.000 entradas e 256 MiB de leitura por inventário; symlinks, diretórios ocultos e gerados são ignorados.</small>}
-      {worktreeAssetError && <p className="project-assets__error" role="alert">Não foi possível atualizar os assets da worktree ativa: {worktreeAssetError}</p>}
+      {worktreeAssetError && <p className="project-assets__error" role="alert">Aviso no inventário da worktree ativa: {worktreeAssetError}</p>}
       {exportedAsset && <div className="project-assets__export-result" role="status"><span>Original copiado e verificado · SHA-256 <code>{exportedAsset.result.sha256.slice(0, 16)}…</code> · <code>{exportedAsset.result.relativePath}</code></span><button type="button" className="secondary-button" disabled={busy} onClick={useExportedPath}>Usar caminho no próximo pedido</button></div>}
       {completedDeletion && <div className="asset-deletion-result" role="status"><div><strong>Exclusão completa concluída</strong><small>{completedDeletion.sha256} · {completedDeletion.removedFiles.length} arquivo(s) removido(s) · {completedDeletion.editedFiles.length} arquivo(s) de CSS/código atualizado(s)</small></div><ul>{[...completedDeletion.editedFiles.map((path) => `CSS/código · ${path}`), ...completedDeletion.removedFiles.map((path) => `Removido · ${path}`)].map((path) => <li key={path}><code>{path}</code></li>)}</ul>{verifiedLocalhostUrl?.verifiedForWorktree && verifiedLocalhostUrl.url ? <><small>{localhostOpenError ? `A exclusão foi concluída, mas o localhost não pôde ser aberto: ${localhostOpenError}` : 'Localhost verificado aberto após a exclusão.'}</small><button type="button" className="secondary-button" disabled={busy} onClick={() => { const url = verifiedLocalhostUrl.url; if (url) void projectEnvironment.openLocalhost(url).catch((reason: unknown) => setLocalhostOpenError(reason instanceof Error ? reason.message : String(reason))); }}>Abrir localhost novamente</button></> : <small>Nenhum localhost verificado para esta worktree. Conecte-o em Ambiente do Projeto para conferir a página.</small>}{completedDeletion.recoveryCleanupPending && <small role="alert">A cópia de recuperação da transação ainda está pendente; reabra Assets para concluir a limpeza com segurança.</small>}</div>}
       {error && <p className="project-assets__error" role="alert">{error}</p>}

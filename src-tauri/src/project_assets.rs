@@ -19,6 +19,7 @@ const MAX_ASSET_BYTES: usize = 64 * 1024 * 1024;
 const MAX_IMAGE_ASSET_BYTES: u64 = 5 * 1024 * 1024;
 const MAX_WORKTREE_ASSET_SCAN_BYTES: u64 = 256 * 1024 * 1024;
 const MAX_WORKTREE_ASSET_SCAN_ENTRIES: usize = 20_000;
+const MAX_WORKTREE_ASSET_SCAN_ERRORS: usize = 100;
 const MAX_DELETION_SCAN_ENTRIES: usize = 250_000;
 const MAX_DELETION_SCAN_TEXT_BYTES: u64 = 512 * 1024 * 1024;
 const MAX_DELETION_PLAN_FILES: usize = 2_000;
@@ -247,6 +248,13 @@ pub(super) struct ProjectWorktreeImage {
     pub mime: String,
     pub size: usize,
     pub sha256: String,
+}
+
+#[derive(Clone, Debug, Serialize, PartialEq, Eq)]
+#[serde(rename_all = "camelCase")]
+pub(super) struct ProjectWorktreeAssetInventory {
+    pub assets: Vec<ProjectWorktreeImage>,
+    pub errors: Vec<String>,
 }
 
 #[derive(Clone, Debug, Serialize, PartialEq, Eq)]
@@ -1180,7 +1188,7 @@ fn is_asset_collection_directory(name: &str, is_root_child: bool) -> bool {
     ) || (is_root_child && matches!(name.to_ascii_lowercase().as_str(), "public" | "static"))
 }
 
-fn scan_worktree_images(project_root: &Path) -> Result<Vec<ProjectWorktreeImage>, String> {
+fn scan_worktree_images(project_root: &Path) -> Result<ProjectWorktreeAssetInventory, String> {
     let root = project_root.canonicalize().map_err(|_| {
         "A pasta da worktree ativa não pôde ser normalizada para listar arquivos de assets."
             .to_string()
@@ -1199,12 +1207,42 @@ fn scan_worktree_images(project_root: &Path) -> Result<Vec<ProjectWorktreeImage>
     let mut entries_seen = 0usize;
     let mut bytes_scanned = 0u64;
     let mut assets = Vec::new();
+    let mut errors = Vec::new();
+    let mut errors_omitted = 0usize;
     while let Some((directory, inside_asset_directory, depth)) = pending.pop() {
         if depth > 20 {
             continue;
         }
-        let read_dir = fs::read_dir(&directory).map_err(|_| "Não foi possível enumerar todos os assets da worktree; nenhum inventário parcial será exibido.".to_string())?;
-        let mut entries = read_dir.collect::<Result<Vec<_>, _>>().map_err(|_| "Não foi possível enumerar todas as imagens da worktree; nenhum inventário parcial será exibido.".to_string())?;
+        let read_dir = match fs::read_dir(&directory) {
+            Ok(read_dir) => read_dir,
+            Err(error) if directory == root => {
+                return Err(format!(
+                    "Não foi possível enumerar a raiz da worktree {}: {error}",
+                    super::project_environment::display_path(&directory)
+                ));
+            }
+            Err(error) => {
+                push_worktree_asset_error(
+                    &mut errors,
+                    &mut errors_omitted,
+                    &directory,
+                    &format!("não foi possível enumerar este diretório: {error}"),
+                );
+                continue;
+            }
+        };
+        let mut entries = Vec::new();
+        for result in read_dir {
+            match result {
+                Ok(entry) => entries.push(entry),
+                Err(error) => push_worktree_asset_error(
+                    &mut errors,
+                    &mut errors_omitted,
+                    &directory,
+                    &format!("não foi possível ler uma entrada deste diretório: {error}"),
+                ),
+            }
+        }
         entries.sort_by_key(|entry| entry.file_name().to_string_lossy().to_ascii_lowercase());
         for entry in entries {
             entries_seen += 1;
@@ -1219,8 +1257,31 @@ fn scan_worktree_images(project_root: &Path) -> Result<Vec<ProjectWorktreeImage>
             {
                 continue;
             }
-            let metadata = fs::symlink_metadata(entry.path()).map_err(|_| "Um arquivo mudou durante a leitura do inventário; atualize Assets antes de tentar novamente.".to_string())?;
+            let entry_path = entry.path();
+            let metadata = match fs::symlink_metadata(&entry_path) {
+                Ok(metadata) => metadata,
+                Err(error) => {
+                    push_worktree_asset_error(
+                        &mut errors,
+                        &mut errors_omitted,
+                        &entry_path,
+                        &format!("não foi possível ler os metadados: {error}"),
+                    );
+                    continue;
+                }
+            };
             if metadata.file_type().is_symlink() {
+                if inside_asset_directory
+                    || is_asset_collection_directory(&name, directory == root)
+                    || image_mime_for_path(&entry_path).is_some()
+                {
+                    push_worktree_asset_error(
+                        &mut errors,
+                        &mut errors_omitted,
+                        &entry_path,
+                        "link simbólico ignorado para manter o inventário dentro da worktree",
+                    );
+                }
                 continue;
             }
             if metadata.is_dir() {
@@ -1235,54 +1296,112 @@ fn scan_worktree_images(project_root: &Path) -> Result<Vec<ProjectWorktreeImage>
             if !inside_asset_directory {
                 continue;
             }
-            let Some(mime) = image_mime_for_path(&entry.path()) else {
+            let Some(mime) = image_mime_for_path(&entry_path) else {
                 continue;
             };
-            if !metadata.is_file()
-                || metadata.len() == 0
-                || metadata.len() > asset_max_bytes(mime).unwrap_or(0) as u64
-            {
+            if !metadata.is_file() {
+                continue;
+            }
+            if metadata.len() == 0 || metadata.len() > asset_max_bytes(mime).unwrap_or(0) as u64 {
+                push_worktree_asset_error(
+                    &mut errors,
+                    &mut errors_omitted,
+                    &entry_path,
+                    "arquivo vazio ou acima do limite de tamanho para seu formato",
+                );
                 continue;
             }
             if bytes_scanned.saturating_add(metadata.len()) > MAX_WORKTREE_ASSET_SCAN_BYTES {
-                return Err("O inventário de assets excede 256 MiB de leitura; nenhum inventário parcial será exibido.".into());
-            }
-            let canonical = entry
-                .path()
-                .canonicalize()
-                .map_err(|_| "Uma imagem da worktree não pôde ser normalizada.".to_string())?;
-            if !canonical.starts_with(&root) {
-                return Err(
-                    "Uma imagem apontou para fora da worktree; o inventário foi bloqueado.".into(),
+                push_worktree_asset_error(
+                    &mut errors,
+                    &mut errors_omitted,
+                    &entry_path,
+                    "arquivo ignorado porque o inventário atingiu o limite seguro de 256 MiB de leitura",
                 );
+                continue;
             }
-            let bytes = fs::read(&canonical)
-                .map_err(|_| "Não foi possível ler uma imagem da worktree.".to_string())?;
+            let canonical = match entry_path.canonicalize() {
+                Ok(canonical) => canonical,
+                Err(error) => {
+                    push_worktree_asset_error(
+                        &mut errors,
+                        &mut errors_omitted,
+                        &entry_path,
+                        &format!("não foi possível normalizar o caminho: {error}"),
+                    );
+                    continue;
+                }
+            };
+            if !canonical.starts_with(&root) {
+                push_worktree_asset_error(
+                    &mut errors,
+                    &mut errors_omitted,
+                    &entry_path,
+                    "caminho canônico fora da worktree ativa; arquivo bloqueado",
+                );
+                continue;
+            }
+            let bytes = match fs::read(&canonical) {
+                Ok(bytes) => bytes,
+                Err(error) => {
+                    push_worktree_asset_error(
+                        &mut errors,
+                        &mut errors_omitted,
+                        &entry_path,
+                        &format!("não foi possível ler o arquivo: {error}"),
+                    );
+                    continue;
+                }
+            };
             if bytes.len() != metadata.len() as usize {
-                return Err("Uma imagem mudou durante a leitura do inventário.".into());
+                push_worktree_asset_error(
+                    &mut errors,
+                    &mut errors_omitted,
+                    &entry_path,
+                    "arquivo mudou durante a leitura do inventário",
+                );
+                continue;
             }
-            if validate_asset_bytes(&canonical, mime, &bytes).is_err() {
+            if let Err(reason) = validate_asset_bytes(&canonical, mime, &bytes) {
+                push_worktree_asset_error(&mut errors, &mut errors_omitted, &entry_path, &reason);
                 continue;
             }
             bytes_scanned = bytes_scanned.saturating_add(metadata.len());
-            let relative_path = canonical
-                .strip_prefix(&root)
-                .map_err(|_| "Uma imagem saiu da worktree ativa.".to_string())?
-                .to_string_lossy()
-                .replace('\\', "/");
+            let relative_path = match canonical.strip_prefix(&root) {
+                Ok(relative) => relative.to_string_lossy().replace('\\', "/"),
+                Err(_) => {
+                    push_worktree_asset_error(
+                        &mut errors,
+                        &mut errors_omitted,
+                        &entry_path,
+                        "caminho relativo fora da worktree ativa; arquivo bloqueado",
+                    );
+                    continue;
+                }
+            };
             if !valid_relative_export_path(&relative_path) {
+                push_worktree_asset_error(
+                    &mut errors,
+                    &mut errors_omitted,
+                    &entry_path,
+                    "caminho relativo inválido para Assets",
+                );
                 continue;
             }
-            let filename = canonical
-                .file_name()
-                .and_then(|value| value.to_str())
-                .ok_or("Uma imagem tem um nome inválido.")?
-                .to_string();
+            let Some(filename) = canonical.file_name().and_then(|value| value.to_str()) else {
+                push_worktree_asset_error(
+                    &mut errors,
+                    &mut errors_omitted,
+                    &entry_path,
+                    "nome de arquivo inválido",
+                );
+                continue;
+            };
             assets.push(ProjectWorktreeImage {
                 category: asset_category_for_mime(mime).unwrap_or("other").into(),
-                path: canonical.to_string_lossy().into_owned(),
+                path: super::project_environment::display_path(&canonical),
                 relative_path,
-                filename,
+                filename: filename.to_string(),
                 mime: mime.into(),
                 size: bytes.len(),
                 sha256: digest(&bytes),
@@ -1297,7 +1416,31 @@ fn scan_worktree_images(project_root: &Path) -> Result<Vec<ProjectWorktreeImage>
             .to_ascii_lowercase()
             .cmp(&right.relative_path.to_ascii_lowercase())
     });
-    Ok(assets)
+    if errors_omitted > 0 {
+        if errors.len() >= MAX_WORKTREE_ASSET_SCAN_ERRORS {
+            errors.pop();
+        }
+        errors.push(format!(
+            "Mais {errors_omitted} arquivo(s) ignorado(s); limite de diagnósticos exibidos atingido."
+        ));
+    }
+    Ok(ProjectWorktreeAssetInventory { assets, errors })
+}
+
+fn push_worktree_asset_error(
+    errors: &mut Vec<String>,
+    errors_omitted: &mut usize,
+    path: &Path,
+    message: &str,
+) {
+    if errors.len() >= MAX_WORKTREE_ASSET_SCAN_ERRORS {
+        *errors_omitted += 1;
+        return;
+    }
+    errors.push(format!(
+        "{}: {message}",
+        super::project_environment::display_path(path)
+    ));
 }
 
 fn read_verified_worktree_image(
@@ -4475,7 +4618,7 @@ fn project_asset_export_to_worktree_sync(
 #[tauri::command]
 pub(super) async fn project_worktree_images(
     worktree_directory: String,
-) -> Result<Vec<ProjectWorktreeImage>, String> {
+) -> Result<ProjectWorktreeAssetInventory, String> {
     tokio::task::spawn_blocking(move || project_worktree_images_sync(worktree_directory))
         .await
         .map_err(|_| "A consulta de arquivos da worktree foi interrompida.".to_string())?
@@ -4483,7 +4626,7 @@ pub(super) async fn project_worktree_images(
 
 fn project_worktree_images_sync(
     worktree_directory: String,
-) -> Result<Vec<ProjectWorktreeImage>, String> {
+) -> Result<ProjectWorktreeAssetInventory, String> {
     let (_, project_directory) =
         super::project_environment::project_worktree_or_plain_directory(&worktree_directory)?;
     let project_root = PathBuf::from(project_directory)
@@ -4921,7 +5064,8 @@ mod tests {
         fs::write(second.join("banner.png"), second_bytes).unwrap();
         fs::write(excluded.join("ignored.png"), first_bytes).unwrap();
 
-        let images = scan_worktree_images(&worktree.0).unwrap();
+        let inventory = scan_worktree_images(&worktree.0).unwrap();
+        let images = inventory.assets;
 
         assert_eq!(images.len(), 2);
         let one = images
@@ -4941,6 +5085,8 @@ mod tests {
                 .ends_with("src\\assets\\banner.png")
                 || one.path.ends_with("src/assets/banner.png")
         );
+        #[cfg(windows)]
+        assert!(!one.path.starts_with(r"\\?\"));
         let (read_image, read_bytes) =
             read_verified_worktree_image(&worktree.0, &one.relative_path, &one.sha256).unwrap();
         assert_eq!(read_image.sha256, one.sha256);
@@ -4954,6 +5100,34 @@ mod tests {
             &two.sha256
         )
         .is_err());
+    }
+
+    #[test]
+    fn malformed_supported_asset_is_reported_without_hiding_valid_worktree_assets() {
+        let worktree = TempDir::new();
+        fs::create_dir_all(worktree.0.join("src/assets")).unwrap();
+        fs::create_dir_all(worktree.0.join("public/assets/audio")).unwrap();
+        fs::write(
+            worktree.0.join("src/assets/valid.png"),
+            b"\x89PNG\r\n\x1a\nvalid-image",
+        )
+        .unwrap();
+        fs::write(
+            worktree.0.join("public/assets/audio/broken.wav"),
+            b"not-a-wave-file",
+        )
+        .unwrap();
+
+        let inventory = scan_worktree_images(&worktree.0).unwrap();
+
+        assert_eq!(inventory.assets.len(), 1);
+        assert_eq!(inventory.assets[0].relative_path, "src/assets/valid.png");
+        assert_eq!(inventory.assets[0].category, "images");
+        assert_eq!(inventory.errors.len(), 1);
+        assert!(inventory.errors[0]
+            .replace('\\', "/")
+            .contains("public/assets/audio/broken.wav"));
+        assert!(inventory.errors[0].contains("conteúdo não corresponde"));
     }
 
     #[test]
@@ -4974,10 +5148,12 @@ mod tests {
 
         let inventory = scan_worktree_images(&feature).unwrap();
         let image = inventory
+            .assets
             .iter()
             .find(|item| item.sha256 == image_hash)
             .unwrap();
         let audio = inventory
+            .assets
             .iter()
             .find(|item| item.sha256 == audio_hash)
             .unwrap();

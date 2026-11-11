@@ -122,6 +122,9 @@ export function ProjectPanel({ view: requestedView, project, sessions, activeSes
         <button className="project-select" onClick={onPick} disabled={!nativeAvailable}><Folder size={17} /><span>{project || 'Selecionar um projeto'}</span><span className="project-select__action">Abrir / alterar</span></button>
         {project && <div className="project-panel__instructions"><button type="button" className="instructions-open-button" onClick={onOpenInstructions}><FileText size={14} /> {personal ? 'Personalidade da Normandy' : 'Instruções da IA'} <span>{personal ? 'PERSONALITY.md' : 'AGENTS.md'}</span></button><InstructionStatusIndicator status={instructionStatus} personal={personal} nativeAvailable={nativeAvailable} onRetry={onRefreshInstructionStatus} /></div>}
         {!personal && project && <ProjectEnvironmentSection activeDirectory={project} nativeAvailable={nativeAvailable} finishStageBlocked={finishStageBlocked || sessions.some((session) => isSessionRunning(session.id))} onRepositoryRootChanged={receiveRepositoryRoot} />}
+        {!personal && project && view === 'project' && (assetDirectoryFor === project
+          ? <ProjectAssetsSection key={view} directory={assetDirectory} personal={false} nativeAvailable={nativeAvailable} worktreeDirectory={project} defaultExpanded />
+          : <p className="project-assets__empty" role="status">Resolvendo a raiz estável dos Assets para a worktree ativa…</p>)}
         {!personal && project && <ProjectScreenshotsSection directory={project} nativeAvailable={nativeAvailable} />}
         {personal && view === 'all' && <button type="button" className="instructions-open-button mirror-open-button" onClick={onOpenMirror}><ScanEye size={14} /> Espelho <span>MEMÓRIA PESSOAL</span></button>}
       </>}
