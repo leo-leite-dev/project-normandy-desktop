@@ -1,4 +1,4 @@
-import { Box, FolderKanban, History, Layers3, MessageCircle, ScanEye, Settings2 } from 'lucide-react';
+import { Box, FolderKanban, History, MessageCircle, ScanEye, Settings2 } from 'lucide-react';
 import type { WorkspaceSection } from './WorkspaceSectionContext';
 export type { WorkspaceSection } from './WorkspaceSectionContext';
 
@@ -11,7 +11,6 @@ const entries = [
   { id: 'chat', label: 'Chat', icon: MessageCircle },
   { id: 'project', label: 'Projeto', icon: FolderKanban },
   { id: 'sessions', label: 'Sessões', icon: History },
-  { id: 'assets', label: 'Assets', icon: Layers3 },
   { id: 'models3d', label: 'Modelos 3D', icon: Box },
   { id: 'mirror', label: 'Espelho Vivo', icon: ScanEye },
   { id: 'settings', label: 'Configurações', icon: Settings2 },

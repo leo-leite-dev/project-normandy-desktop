@@ -1,5 +1,5 @@
 // @vitest-environment jsdom
-import { cleanup, render, screen, waitFor } from '@testing-library/react';
+import { cleanup, fireEvent, render, screen, waitFor } from '@testing-library/react';
 import { afterEach, beforeEach, describe, expect, it, vi } from 'vitest';
 
 const invokeMock = vi.hoisted(() => vi.fn());
@@ -10,6 +10,7 @@ import { ProjectPanel } from './ProjectPanel';
 import { WorkspaceSectionContext } from './WorkspaceSectionContext';
 import { rememberProjectAssetDirectory } from '../services/project-environment';
 import { openCodeSessionDisplayState } from '../services/session-status';
+import { createStudio3DItem, linkStudio3DModelFile, linkStudio3DReference, listStudio3DItems } from '../services/studio3d-library';
 
 const savedAsset = {
   assetId: 'a'.repeat(64), profileId: 'project' as const, projectId: 'f'.repeat(64), filename: 'saved.png',
@@ -22,21 +23,30 @@ const contextValue = {
   personalConnection: 'connected' as const, navigate: vi.fn(), refreshMirror: vi.fn(), openMirrorControls: vi.fn(),
 };
 
-describe('integração da aba Assets no workspace', () => {
+describe('integração das bibliotecas de Assets no workspace', () => {
   beforeEach(() => {
+    localStorage.clear();
     invokeMock.mockReset();
     invokeMock.mockImplementation(async (command: string) => {
       if (command === 'project_assets_list') return [savedAsset];
       if (command === 'project_worktree_images') return [];
+      if (command === 'project_worktrees') return {
+        repositoryRoot: 'C:/repo', selectedDirectory: 'C:/repo', projectRelativePath: '',
+        worktrees: [{ path: 'C:/repo', projectDirectory: 'C:/repo', branch: 'main', head: 'a'.repeat(40), current: true,
+          projectDirectoryAvailable: true, detached: false, dirty: false, changedFiles: 0, locked: false, prunable: false }],
+      };
+      if (command === 'project_dev_scripts') return { packageDirectory: 'C:/repo', packageManager: 'npm', scripts: [] };
+      if (command === 'project_localhost_candidates') return [];
+      if (command === 'project_dev_server_status') return { state: 'stopped', url: null, worktreePath: null, scriptName: null, verifiedForWorktree: false, httpStatus: null, error: null };
       throw new Error(`unexpected command ${command}`);
     });
     rememberProjectAssetDirectory('C:/repo', 'C:/repo');
   });
-  afterEach(() => { cleanup(); vi.restoreAllMocks(); });
+  afterEach(() => { cleanup(); localStorage.clear(); vi.restoreAllMocks(); });
 
-  it('abre a biblioteca privada do projeto e apresenta seus Assets na nova aba', async () => {
+  it('abre a biblioteca privada completa dentro da aba Projeto', async () => {
     const sessions: Array<{ id: string; title: string }> = [];
-    render(<WorkspaceSectionContext.Provider value={contextValue}>
+    render(<WorkspaceSectionContext.Provider value={{ ...contextValue, section: 'project' }}>
       <ProjectPanel project="C:/repo" sessions={sessions} activeSession={null} nativeAvailable onPick={vi.fn()}
         onSelectSession={vi.fn()} onRenameSession={vi.fn()} onDeleteSession={vi.fn()} isSessionRunning={() => false}
         getSessionDisplayStatus={(id) => openCodeSessionDisplayState({ id, title: id })} onOpenInstructions={vi.fn()}
@@ -80,5 +90,155 @@ describe('integração da aba Assets no workspace', () => {
     expect(environment.compareDocumentPosition(assets) & Node.DOCUMENT_POSITION_FOLLOWING).toBeTruthy();
     expect(assets.compareDocumentPosition(screenshots) & Node.DOCUMENT_POSITION_FOLLOWING).toBeTruthy();
     expect(invokeMock).toHaveBeenCalledWith('project_assets_list', { directory: 'C:/repo' });
+  });
+
+  it('importa o GLB selecionado para Assets do Projeto sem remover nem alterar versões pessoais', async () => {
+    const firstAssetId = 'dcf563773ad837042cbb81558d2c69438f6bde6c5ffdb162dbfe4751ed357d5f';
+    const secondAssetId = '579989aac2cbbd35eb84cb60fdc6542928faa002b8a19325dfc89c197575ccb2';
+    const item = createStudio3DItem({ name: 'Carro do Estúdio', type: 'vehicle', purpose: 'rigging' });
+    linkStudio3DReference(item.id, '1'.repeat(64));
+    linkStudio3DModelFile(item.id, firstAssetId, 'generated');
+    linkStudio3DModelFile(item.id, secondAssetId, 'generated');
+    const personalReference = { ...savedAsset, profileId: 'personal' as const, filename: 'reference.png', assetId: '1'.repeat(64), sha256: '1'.repeat(64) };
+    const firstModel = { ...savedAsset, profileId: 'personal' as const, filename: 'car-v1.glb', mime: 'model/gltf-binary', assetId: firstAssetId, sha256: firstAssetId, size: 8 };
+    const secondModel = { ...savedAsset, profileId: 'personal' as const, filename: 'car-v2.glb', mime: 'model/gltf-binary', assetId: secondAssetId, sha256: secondAssetId, size: 8 };
+    const firstDataUrl = 'data:model/gltf-binary;base64,Z2xURgIAAAA=';
+    let importedProjectAsset = false;
+    invokeMock.mockImplementation(async (command: string, args?: { assetId?: string; directory?: string; attachment?: { filename: string; mime: string; size: number; dataUrl: string } }) => {
+      if (command === 'personal_assets_list') return [personalReference, firstModel, secondModel];
+      if (command === 'personal_asset_read' && args?.assetId === firstAssetId) return { asset: firstModel, dataUrl: firstDataUrl };
+      if (command === 'project_assets_list') return [];
+      if (command === 'project_asset_import' && args?.attachment) {
+        importedProjectAsset = true;
+        return { ...firstModel, profileId: 'project', projectId: 'f'.repeat(64), ...args.attachment, assetId: firstAssetId, sha256: firstAssetId, addedAt: 200, available: true, fileAvailable: true, referenceCount: 0, exports: [] };
+      }
+      throw new Error(`unexpected command ${command}`);
+    });
+    const sessions: Array<{ id: string; title: string }> = [];
+    render(<WorkspaceSectionContext.Provider value={{ ...contextValue, section: 'models3d' }}>
+      <ProjectPanel project="C:/repo" sessions={sessions} activeSession={null} nativeAvailable onPick={vi.fn()}
+        onSelectSession={vi.fn()} onRenameSession={vi.fn()} onDeleteSession={vi.fn()} isSessionRunning={() => false}
+        getSessionDisplayStatus={(id) => openCodeSessionDisplayState({ id, title: id })} onOpenInstructions={vi.fn()}
+        onRefreshInstructionStatus={vi.fn().mockResolvedValue(undefined)} />
+    </WorkspaceSectionContext.Provider>);
+
+    expect(await screen.findByRole('region', { name: 'Biblioteca do Estúdio 3D' })).toBeTruthy();
+    expect(screen.getByText('Referências')).toBeTruthy();
+    expect(screen.getByText('Meus modelos')).toBeTruthy();
+    expect(screen.getByText('Carro do Estúdio')).toBeTruthy();
+    expect(screen.getByText('reference.png')).toBeTruthy();
+    fireEvent.change(screen.getByLabelText('GLB a usar no projeto de Carro do Estúdio'), { target: { value: firstAssetId } });
+    expect(screen.getByText((_, element) => element?.tagName === 'SMALL' && (element.textContent ?? '').includes('car-v1.glb'))).toBeTruthy();
+    expect(invokeMock).toHaveBeenCalledWith('personal_assets_list');
+    expect(invokeMock).not.toHaveBeenCalledWith('project_assets_list', expect.anything());
+
+    const useButton = screen.getByRole('button', { name: 'Usar no projeto' });
+    expect((useButton as HTMLButtonElement).disabled).toBe(false);
+    fireEvent.click(useButton);
+    expect(await screen.findByText(/car-v1\.glb está em Assets do Projeto/)).toBeTruthy();
+    expect(importedProjectAsset).toBe(true);
+    expect(invokeMock).toHaveBeenCalledWith('project_asset_import', {
+      directory: 'C:/repo', attachment: expect.objectContaining({ filename: 'car-v1.glb', mime: 'model/gltf-binary', size: 8, dataUrl: firstDataUrl }),
+    });
+    expect(listStudio3DItems()[0]).toMatchObject({
+      id: item.id, projectAssociation: 'C:/repo',
+      modelFiles: [{ assetId: firstAssetId }, { assetId: secondAssetId }],
+      referenceAssetIds: ['1'.repeat(64)],
+    });
+    expect([firstModel, secondModel].every((asset) => asset.profileId === 'personal' && asset.fileAvailable)).toBe(true);
+    expect(invokeMock).not.toHaveBeenCalledWith('personal_asset_remove', expect.anything());
+    expect(invokeMock).not.toHaveBeenCalledWith('project_asset_export_to_worktree', expect.anything());
+  });
+
+  it('ao clicar sem projeto ativo, informa como abrir um projeto sem tentar importar o modelo', async () => {
+    const modelId = '2'.repeat(64);
+    const item = createStudio3DItem({ name: 'Modelo sem projeto', type: 'vehicle', purpose: 'static' });
+    linkStudio3DModelFile(item.id, modelId, 'generated');
+    invokeMock.mockImplementation(async (command: string) => {
+      if (command === 'personal_assets_list') return [{ ...savedAsset, profileId: 'personal', filename: 'vehicle.glb', mime: 'model/gltf-binary', assetId: modelId, sha256: modelId }];
+      throw new Error(`unexpected command ${command}`);
+    });
+    const sessions: Array<{ id: string; title: string }> = [];
+    render(<WorkspaceSectionContext.Provider value={{ ...contextValue, section: 'models3d' }}>
+      <ProjectPanel project="Conversa livre" sessions={sessions} activeSession={null} nativeAvailable personal onPick={vi.fn()}
+        onSelectSession={vi.fn()} onRenameSession={vi.fn()} onDeleteSession={vi.fn()} isSessionRunning={() => false}
+        getSessionDisplayStatus={(id) => openCodeSessionDisplayState({ id, title: id })} onOpenInstructions={vi.fn()}
+        onRefreshInstructionStatus={vi.fn().mockResolvedValue(undefined)} />
+    </WorkspaceSectionContext.Provider>);
+
+    fireEvent.click(await screen.findByRole('button', { name: 'Usar no projeto' }));
+    expect((await screen.findByRole('alert')).textContent).toMatch(/Nenhum projeto ativo.*Abra ou selecione um projeto/);
+    expect(invokeMock).not.toHaveBeenCalledWith('personal_asset_read', expect.anything());
+    expect(invokeMock).not.toHaveBeenCalledWith('project_asset_import', expect.anything());
+    expect(listStudio3DItems()[0]?.projectAssociation).toBeNull();
+  });
+
+  it('mostra falha de importação sem associar o item nem alterar o Asset pessoal', async () => {
+    const modelId = 'dcf563773ad837042cbb81558d2c69438f6bde6c5ffdb162dbfe4751ed357d5f';
+    const item = createStudio3DItem({ name: 'Carro com falha de importação', type: 'vehicle', purpose: 'static' });
+    linkStudio3DModelFile(item.id, modelId, 'generated');
+    const personalModel = { ...savedAsset, profileId: 'personal' as const, filename: 'car.glb', mime: 'model/gltf-binary', size: 8, assetId: modelId, sha256: modelId };
+    invokeMock.mockImplementation(async (command: string, args?: { assetId?: string }) => {
+      if (command === 'personal_assets_list') return [personalModel];
+      if (command === 'personal_asset_read' && args?.assetId === modelId) return { asset: personalModel, dataUrl: 'data:model/gltf-binary;base64,Z2xURgIAAAA=' };
+      if (command === 'project_assets_list') return [];
+      if (command === 'project_asset_import') throw new Error('Falha de armazenamento do projeto.');
+      throw new Error(`unexpected command ${command}`);
+    });
+    const sessions: Array<{ id: string; title: string }> = [];
+    render(<WorkspaceSectionContext.Provider value={{ ...contextValue, section: 'models3d' }}>
+      <ProjectPanel project="C:/repo" sessions={sessions} activeSession={null} nativeAvailable onPick={vi.fn()}
+        onSelectSession={vi.fn()} onRenameSession={vi.fn()} onDeleteSession={vi.fn()} isSessionRunning={() => false}
+        getSessionDisplayStatus={(id) => openCodeSessionDisplayState({ id, title: id })} onOpenInstructions={vi.fn()}
+        onRefreshInstructionStatus={vi.fn().mockResolvedValue(undefined)} />
+    </WorkspaceSectionContext.Provider>);
+
+    fireEvent.click(await screen.findByRole('button', { name: 'Usar no projeto' }));
+    expect((await screen.findByRole('alert')).textContent).toContain('Falha de armazenamento do projeto.');
+    expect(listStudio3DItems()[0]?.projectAssociation).toBeNull();
+    expect(invokeMock).not.toHaveBeenCalledWith('personal_asset_remove', expect.anything());
+  });
+
+  it('mantém o índice do Estúdio sem projeto associado até que o fluxo de uso seja solicitado', async () => {
+    createStudio3DItem({ name: 'Objeto livre', type: 'object', purpose: 'static' });
+    invokeMock.mockImplementation(async (command: string) => {
+      if (command === 'personal_assets_list') return [];
+      throw new Error(`unexpected command ${command}`);
+    });
+    const sessions: Array<{ id: string; title: string }> = [];
+    render(<WorkspaceSectionContext.Provider value={{ ...contextValue, section: 'models3d' }}>
+      <ProjectPanel project="Conversa livre" sessions={sessions} activeSession={null} nativeAvailable personal onPick={vi.fn()}
+        onSelectSession={vi.fn()} onRenameSession={vi.fn()} onDeleteSession={vi.fn()} isSessionRunning={() => false}
+        getSessionDisplayStatus={(id) => openCodeSessionDisplayState({ id, title: id })} onOpenInstructions={vi.fn()}
+        onRefreshInstructionStatus={vi.fn().mockResolvedValue(undefined)} />
+    </WorkspaceSectionContext.Provider>);
+
+    expect(await screen.findByText('Objeto livre')).toBeTruthy();
+    expect(listStudio3DItems()[0]?.projectAssociation).toBeNull();
+    expect(invokeMock).toHaveBeenCalledWith('personal_assets_list');
+    expect(invokeMock).not.toHaveBeenCalledWith('project_assets_list', expect.anything());
+  });
+
+  it('mantém o Estúdio 3D disponível em Conversa livre sem projeto e bloqueia o vínculo até haver arquivo 3D', async () => {
+    createStudio3DItem({ name: 'Criatura de conceito', type: 'creature', purpose: 'concept' });
+    invokeMock.mockImplementation(async (command: string) => {
+      if (command === 'personal_assets_list') return [];
+      throw new Error(`unexpected command ${command}`);
+    });
+    const sessions: Array<{ id: string; title: string }> = [];
+    render(<WorkspaceSectionContext.Provider value={{ ...contextValue, section: 'models3d' }}>
+      <ProjectPanel project="Conversa livre" sessions={sessions} activeSession={null} nativeAvailable personal onPick={vi.fn()}
+        onSelectSession={vi.fn()} onRenameSession={vi.fn()} onDeleteSession={vi.fn()} isSessionRunning={() => false}
+        getSessionDisplayStatus={(id) => openCodeSessionDisplayState({ id, title: id })} onOpenInstructions={vi.fn()}
+        onRefreshInstructionStatus={vi.fn().mockResolvedValue(undefined)} />
+    </WorkspaceSectionContext.Provider>);
+
+    expect(await screen.findByRole('region', { name: 'Biblioteca do Estúdio 3D' })).toBeTruthy();
+    expect(screen.getByText('Sem projeto ativo. Abra ou selecione um projeto no topo antes de importar um GLB da biblioteca.')).toBeTruthy();
+    expect(screen.getByText('Criatura de conceito')).toBeTruthy();
+    expect(screen.getByText('Aguardando referência')).toBeTruthy();
+    expect((screen.getByRole('button', { name: 'Usar no projeto' }) as HTMLButtonElement).disabled).toBe(true);
+    expect(invokeMock).toHaveBeenCalledWith('personal_assets_list');
+    expect(invokeMock).not.toHaveBeenCalledWith('project_assets_list', expect.anything());
   });
 });

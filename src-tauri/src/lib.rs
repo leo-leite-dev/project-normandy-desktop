@@ -27,6 +27,9 @@ mod project_assets;
 mod project_environment;
 mod project_finish_stage;
 mod project_visual_analysis;
+mod studio3d_generation;
+mod studio3d_trellis;
+mod studio3d_trellis_generation;
 mod task_changes;
 mod task_manual;
 mod visual_preview;
@@ -9675,6 +9678,8 @@ pub fn run() {
         .manage(PersonalOpenCodeService::default())
         .manage(project_environment::ProjectEnvironmentService::default())
         .manage(project_finish_stage::ProjectFinishStageService::default())
+        .manage(studio3d_generation::GenerationState::default())
+        .manage(studio3d_trellis_generation::TrellisGenerationState::default())
         .plugin(tauri_plugin_dialog::init())
         .plugin(tauri_plugin_opener::init())
         .plugin(tauri_plugin_clipboard_manager::init())
@@ -9730,6 +9735,14 @@ pub fn run() {
             project_assets::personal_asset_import,
             project_assets::personal_asset_read,
             project_assets::personal_asset_remove,
+            studio3d_generation::studio3d_generation_start,
+            studio3d_generation::studio3d_generation_cancel,
+            studio3d_generation::studio3d_generation_status,
+            studio3d_trellis::studio3d_trellis_status,
+            studio3d_trellis::studio3d_trellis_configure,
+            studio3d_trellis_generation::studio3d_trellis_generation_start,
+            studio3d_trellis_generation::studio3d_trellis_generation_cancel,
+            studio3d_trellis_generation::studio3d_trellis_generation_status,
             opencode_auto_activity_dismissals,
             opencode_auto_activity_dismiss,
             opencode_auto_manual_task_completions,

@@ -1,4 +1,4 @@
-import type { ChatAttachment } from '../types';
+import type { ChatAttachment, ProjectAssetFile } from '../types';
 
 export type ProjectAssetCategoryId = 'images' | 'audio' | 'video' | 'models' | 'documents' | 'data' | 'other';
 
@@ -100,8 +100,40 @@ export function projectAssetAttachmentLimit(filename: string): number {
   return Math.min(type.maxBytes, chatMaximum);
 }
 
-export function projectAssetFileAccept(): string {
-  return PROJECT_ASSET_FILE_TYPES.map((type) => type.extension).join(',');
+export function projectAssetFileAccept(categories?: readonly ProjectAssetCategoryId[]): string {
+  return PROJECT_ASSET_FILE_TYPES
+    .filter((type) => !categories || categories.includes(type.category))
+    .map((type) => type.extension)
+    .join(',');
+}
+
+export async function chatAttachmentFromVerifiedProjectAsset(file: ProjectAssetFile): Promise<ChatAttachment> {
+  const { asset, dataUrl } = file;
+  const type = projectAssetFileType(asset.filename);
+  const prefix = `data:${asset.mime};base64,`;
+  const encoded = dataUrl.startsWith(prefix) ? dataUrl.slice(prefix.length) : '';
+  if (!/^[a-f0-9]{64}$/i.test(asset.assetId) || asset.sha256 !== asset.assetId
+    || !asset.fileAvailable || typeof asset.filename !== 'string' || asset.filename.length < 1 || asset.filename.length > 180
+    || /[\\/\u0000-\u001f\u007f]/.test(asset.filename)
+    || !type || type.mime !== asset.mime || type.category !== 'models'
+    || !Number.isSafeInteger(asset.size) || asset.size <= 0 || asset.size > type.maxBytes
+    || !encoded || encoded.length > Math.ceil(type.maxBytes / 3) * 4
+    || !/^(?:[A-Za-z0-9+/]{4})*(?:[A-Za-z0-9+/]{2}==|[A-Za-z0-9+/]{3}=)?$/.test(encoded)) {
+    throw new Error('O Asset pessoal selecionado não passou na validação de GLB/GLTF e SHA-256.');
+  }
+
+  let binary: string;
+  try { binary = atob(encoded); }
+  catch { throw new Error('Os bytes Base64 do modelo pessoal estão malformados.'); }
+  if (binary.length !== asset.size) throw new Error('O tamanho dos bytes do modelo pessoal não corresponde ao Asset registrado.');
+  const bytes = Uint8Array.from(binary, (character) => character.charCodeAt(0));
+  const digest = Array.from(new Uint8Array(await crypto.subtle.digest('SHA-256', bytes)))
+    .map((byte) => byte.toString(16).padStart(2, '0')).join('');
+  if (digest !== asset.assetId) throw new Error('O SHA-256 do modelo pessoal não corresponde ao Asset ID registrado.');
+  return {
+    id: crypto.randomUUID(), filename: asset.filename, mime: asset.mime, size: asset.size,
+    dataUrl, role: null, usage: 'exact_asset',
+  };
 }
 
 function arrayBufferToBase64(buffer: ArrayBuffer): string {

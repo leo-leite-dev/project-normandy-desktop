@@ -117,6 +117,73 @@ export interface ProjectAsset {
   exports: ProjectAssetExport[];
 }
 
+/** View metadata keyed to an existing Asset ID; this is not persisted separately. */
+export type Studio3DItemType = 'character' | 'creature' | 'vehicle' | 'object' | 'environment' | 'other';
+export type Studio3DPurpose = 'static' | 'rigging' | 'animation' | 'concept';
+export type Studio3DPipelineStatus = 'awaiting_reference' | 'ready_to_generate' | 'generating' | 'generated' | 'failed' | 'needs_review';
+export type Studio3DReferenceView = 'front' | 'rear' | 'side' | 'three_quarter' | 'other';
+export type Studio3DReferenceConcern = 'complex_background' | 'contains_text' | 'promotional_art' | 'highly_stylized' | 'partial_or_complex_object';
+export type Studio3DModelQualityStatus =
+  | 'failed' | 'draft' | 'improved' | 'promising' | 'approved_for_retopology' | 'rejected_for_animation'
+  | 'low_fidelity' | 'needs_better_references' | 'visually_validated' | 'ready_for_future_rig';
+export type Studio3DVisualReview = 'not_reviewed' | 'geometry_acceptable' | 'geometry_deformed' | 'insufficient_detail' | 'not_ready_for_rig';
+
+export interface Studio3DModelReview {
+  qualityStatus: Studio3DModelQualityStatus;
+  visualReview: Studio3DVisualReview;
+  reviewedAt: number;
+  observations?: string;
+}
+
+export interface Studio3DModelFileLink {
+  assetId: string;
+  source: 'imported' | 'generated';
+  /** The one image actually sent to the single-image Modelado inference, when known. */
+  primaryReferenceAssetId?: string;
+  primaryReferenceSource?: 'original' | 'prepared';
+  primaryReferenceOriginalAssetId?: string;
+}
+
+export interface Studio3DPreparedReferenceLink {
+  assetId: string;
+  originalAssetId: string;
+  preparedAt: number;
+  sourceWidth: number;
+  sourceHeight: number;
+  backgroundRemoved: boolean;
+  croppedAndCentered: boolean;
+}
+
+/** Studio index metadata; binary files stay in the existing private personal Assets store. */
+export interface Studio3DLibraryItem {
+  id: string;
+  name: string;
+  type: Studio3DItemType;
+  purpose: Studio3DPurpose;
+  status: Studio3DPipelineStatus;
+  referenceAssetIds: string[];
+  /** Optional for compatibility with existing library entries; when set it must be linked to this item. */
+  primaryReferenceAssetId?: string;
+  /** Optional so records from the earlier 3D library version remain valid. */
+  referenceViews?: Record<string, Studio3DReferenceView>;
+  referenceConcerns?: Record<string, Studio3DReferenceConcern[]>;
+  preparedReferences?: Studio3DPreparedReferenceLink[];
+  modelFiles: Studio3DModelFileLink[];
+  /** Reviews belong to the exact GLB Asset ID rather than to an item or source image. */
+  modelReviews?: Record<string, Studio3DModelReview>;
+  projectAssociation: string | null;
+  createdAt: number;
+  updatedAt: number;
+  lastError?: string;
+}
+
+/** Reserved view state for future geometry inspection; the current library does not persist it. */
+export interface Studio3DModelPreparationMetadata {
+  meshCount: number | null;
+  topologyStatus: 'not-inspected' | 'valid' | 'issues';
+  animationPreparationStatus: 'not-prepared' | 'ready' | 'issues';
+}
+
 export interface ProjectAssetExport {
   worktreePath: string;
   baseDirectory: string;

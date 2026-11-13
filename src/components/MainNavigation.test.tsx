@@ -5,7 +5,7 @@ import { MainNavigation } from './MainNavigation';
 
 afterEach(cleanup);
 
-it('navega pelas sete áreas principais e indica somente a seção ativa', () => {
+it('navega pelas seis áreas principais e indica somente a seção ativa', () => {
   const onNavigate = vi.fn();
   render(<MainNavigation activeSection="chat" onNavigate={onNavigate} />);
 
@@ -16,7 +16,9 @@ it('navega pelas sete áreas principais e indica somente a seção ativa', () =>
   fireEvent.click(threeD);
   expect(onNavigate).toHaveBeenCalledWith('models3d');
   expect(screen.getAllByRole('button').filter((button) => button.getAttribute('aria-current') === 'page')).toHaveLength(1);
-  for (const label of ['Projeto', 'Sessões', 'Assets', 'Espelho Vivo', 'Configurações']) {
+  expect(screen.getAllByRole('button')).toHaveLength(6);
+  for (const label of ['Projeto', 'Sessões', 'Espelho Vivo', 'Configurações']) {
     expect(screen.getByRole('button', { name: label })).toBeTruthy();
   }
+  expect(screen.queryByRole('button', { name: 'Assets' })).toBeNull();
 });

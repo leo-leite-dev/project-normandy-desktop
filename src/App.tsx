@@ -1562,12 +1562,16 @@ function App() {
   }
 
   function navigateWorkspace(section: WorkspaceSection) {
-    if ((section === 'project' || section === 'models3d') && personalMode) {
+    if (section === 'project' && personalMode) {
       if (sending || visualPreviewBusy || projectFinishStageIsRunning()) {
         setError('Aguarde a operação atual terminar antes de abrir um workspace de projeto.');
         return;
       }
       enterProjectMode();
+    }
+    if (section === 'models3d' && personalMode && (sending || visualPreviewBusy || projectFinishStageIsRunning())) {
+      setError('Aguarde a operação atual terminar antes de abrir o Estúdio 3D.');
+      return;
     }
     if (section === 'mirror') {
       if (settingsOpen) setSettingsOpen(false);

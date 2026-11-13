@@ -885,6 +885,34 @@ fn read_asset_bytes<R: tauri::Runtime>(
     Ok((summary(&directory, record), bytes))
 }
 
+pub(super) fn read_personal_image_for_studio3d<R: tauri::Runtime>(
+    app: &AppHandle<R>,
+    asset_id: &str,
+) -> Result<(ProjectAssetSummary, Vec<u8>), String> {
+    let project_id = asset_scope_for_personal(app)?;
+    let (asset, bytes) = read_asset_bytes(app, "personal", &project_id, asset_id)?;
+    if !asset.mime.starts_with("image/") {
+        return Err("A referência selecionada não é uma imagem PNG, JPEG ou WebP.".into());
+    }
+    Ok((asset, bytes))
+}
+
+pub(super) fn import_generated_studio3d_model<R: tauri::Runtime>(
+    app: &AppHandle<R>,
+    filename: String,
+    bytes: Vec<u8>,
+) -> Result<ProjectAssetSummary, String> {
+    let project_id = asset_scope_for_personal(app)?;
+    import_asset_bytes(
+        app,
+        "personal",
+        &project_id,
+        filename,
+        "model/gltf-binary".into(),
+        bytes,
+    )
+}
+
 fn copy_image_asset_to_worktree(
     worktree_root: &Path,
     relative_path: &str,

@@ -166,7 +166,8 @@ describe('Espelho da Normandy', () => {
     dialogOpen.mockResolvedValue('C:\\Fotos\\novo-retrato.jpg');
     const onSavePortrait = vi.fn().mockResolvedValue(undefined);
     vi.stubGlobal('createImageBitmap', vi.fn().mockResolvedValue({ width: 24, height: 30, close: vi.fn() }));
-    vi.spyOn(HTMLCanvasElement.prototype, 'getContext').mockReturnValue({
+    const canvasContextSpy = vi.spyOn(HTMLCanvasElement.prototype, 'getContext') as unknown as { mockReturnValue: (value: CanvasRenderingContext2D) => void };
+    canvasContextSpy.mockReturnValue({
       translate: vi.fn(), scale: vi.fn(), drawImage: vi.fn(),
     } as unknown as CanvasRenderingContext2D);
     vi.spyOn(HTMLCanvasElement.prototype, 'toDataURL').mockReturnValue('data:image/png;base64,bWlycm9yZWQ=');
@@ -229,7 +230,8 @@ describe('Espelho da Normandy', () => {
   it('runs FLUX only after explicit local selection and presents an unselected preview', async () => {
     const onGenerateLocal = vi.fn().mockResolvedValue({ operationId: 'local-op-1', elapsedMs: 2345, generated: { filename: 'edit.png', mime: 'image/png', dataUrl: portraitUrl }, mirror: { memory, currentPortraitDataUrl: portraitUrl } });
     vi.stubGlobal('createImageBitmap', vi.fn().mockResolvedValue({ width: 24, height: 30, close: vi.fn() }));
-    vi.spyOn(HTMLCanvasElement.prototype, 'getContext').mockReturnValue({ translate: vi.fn(), scale: vi.fn(), drawImage: vi.fn() } as unknown as CanvasRenderingContext2D);
+    const canvasContextSpy = vi.spyOn(HTMLCanvasElement.prototype, 'getContext') as unknown as { mockReturnValue: (value: CanvasRenderingContext2D) => void };
+    canvasContextSpy.mockReturnValue({ translate: vi.fn(), scale: vi.fn(), drawImage: vi.fn() } as unknown as CanvasRenderingContext2D);
     vi.spyOn(HTMLCanvasElement.prototype, 'toDataURL').mockReturnValue(portraitUrl);
     render(<MirrorDialog {...baseProps} localGeneratorStatus={{ configured: true, executablePath: 'C:\\fixtures\\flux\\bin\\sd-cli.exe', message: 'FLUX.2 Klein 4B local pronto.' }} onGenerateLocal={onGenerateLocal} />);
     expect(onGenerateLocal).not.toHaveBeenCalled();

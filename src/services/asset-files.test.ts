@@ -1,6 +1,6 @@
 // @vitest-environment jsdom
 import { expect, it } from 'vitest';
-import { prepareProjectAssetFiles, projectAssetCategoryForMime, projectAssetFileType } from './asset-files';
+import { prepareProjectAssetFiles, projectAssetCategoryForMime, projectAssetFileAccept, projectAssetFileType } from './asset-files';
 
 function testFile(name: string, mime: string, bytes: Uint8Array): File {
   const file = new File([bytes], name, { type: mime });
@@ -40,4 +40,13 @@ it('aplica os limites específicos sem instalar, extrair ou executar arquivos', 
   const oversizePng = new Uint8Array(5 * 1024 * 1024 + 1);
   await expect(prepareProjectAssetFiles([testFile('large.png', 'image/png', oversizePng)]))
     .rejects.toThrow(/limite/);
+});
+
+it('limita a seleção do Estúdio 3D a imagens e modelos 3D', () => {
+  const accept = projectAssetFileAccept(['images', 'models']);
+  expect(accept).toContain('.png');
+  expect(accept).toContain('.glb');
+  expect(accept).toContain('.gltf');
+  expect(accept).not.toContain('.wav');
+  expect(accept).not.toContain('.pdf');
 });

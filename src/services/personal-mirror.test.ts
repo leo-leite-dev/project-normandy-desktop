@@ -78,7 +78,8 @@ describe('Espelho da Normandy', () => {
     const translate = vi.fn();
     const scale = vi.fn();
     vi.stubGlobal('createImageBitmap', vi.fn().mockResolvedValue({ width: 32, height: 48, close: vi.fn() }));
-    vi.spyOn(HTMLCanvasElement.prototype, 'getContext').mockReturnValue({ drawImage, translate, scale } as unknown as CanvasRenderingContext2D);
+    const canvasContextSpy = vi.spyOn(HTMLCanvasElement.prototype, 'getContext') as unknown as { mockReturnValue: (value: CanvasRenderingContext2D) => void };
+    canvasContextSpy.mockReturnValue({ drawImage, translate, scale } as unknown as CanvasRenderingContext2D);
     vi.spyOn(HTMLCanvasElement.prototype, 'toDataURL').mockReturnValue('data:image/png;base64,bWlycm9yZWQ=');
     const input = `data:image/png;base64,${btoa('synthetic-image-bytes')}`;
     const mirrored = await mirrorImageDataUrl(input);

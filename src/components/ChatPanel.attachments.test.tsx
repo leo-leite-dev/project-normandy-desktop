@@ -81,6 +81,27 @@ describe('anexos e comparação visual', () => {
     expect(draft.value).not.toContain('wrong.wav');
   });
 
+  it('mantém a biblioteca pessoal acessível no Chat sem recolocar Assets na sidebar', async () => {
+    const personalAsset = {
+      assetId: 'f'.repeat(64), profileId: 'personal', projectId: 'e'.repeat(64), filename: 'personal-reference.png',
+      mime: 'image/png', size: 10, sha256: 'f'.repeat(64), addedAt: 1, available: true, fileAvailable: true,
+      referenceCount: 0, exports: [],
+    };
+    invokeMock.mockImplementation(async (command: string) => {
+      if (command === 'personal_assets_list') return [personalAsset];
+      throw new Error(`unexpected command ${command}`);
+    });
+    render(<ChatPanel {...baseProps} freeMode />);
+
+    fireEvent.click(screen.getByRole('button', { name: 'Abrir Assets pessoais' }));
+
+    expect(await screen.findByRole('region', { name: 'Assets pessoais' })).toBeTruthy();
+    expect(await screen.findByText('personal-reference.png')).toBeTruthy();
+    expect(invokeMock).toHaveBeenCalledWith('personal_assets_list');
+    fireEvent.click(screen.getByRole('button', { name: 'Fechar Assets pessoais' }));
+    expect(screen.queryByRole('region', { name: 'Assets pessoais' })).toBeNull();
+  });
+
   it('diferencia visualmente mensagens Mudar visual pendentes, aceitas, concluídas e falhas', () => {
     render(<ChatPanel {...baseProps} messages={[
       { id: 'pending', role: 'user', text: 'Pedido pendente', time: '10:00', workMode: 'visual', deliveryState: 'pending' },

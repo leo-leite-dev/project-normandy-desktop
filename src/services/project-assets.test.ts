@@ -158,4 +158,5 @@ describe('biblioteca de assets por escopo', () => {
     expect(inventory.errors[0]).toContain('\\\\?\\C:\\repo-foreign\\src\\assets\\outside.png');
     expect(inventory.errors[0]).toContain('fora da worktree selecionada');
   });
+
 });

@@ -19,6 +19,7 @@ import { ModelPicker } from './ModelPicker';
 import { parseOpenCodeQuestions } from '../services/opencode-question';
 import { WorkspaceSectionContext } from './WorkspaceSectionContext';
 import { Model3DWorkspace } from './Model3DWorkspace';
+import { ProjectAssetsSection } from './ProjectAssetsSection';
 
 const MIN_DRAFT_HEIGHT = 52;
 
@@ -84,6 +85,7 @@ export function ChatPanel({ messages, connection, sending, canCancel, error, onS
   const [previewAttachment, setPreviewAttachment] = useState<ChatAttachment | null>(null);
   const [attachmentError, setAttachmentError] = useState<string | null>(null);
   const [attachmentBusy, setAttachmentBusy] = useState(false);
+  const [personalAssetsOpen, setPersonalAssetsOpen] = useState(false);
   const [dragTarget, setDragTarget] = useState<ChatAttachmentRole>(null);
   const [reportOpen, setReportOpen] = useState(openReportOnMount);
   const [copiedMessageId, setCopiedMessageId] = useState<string | null>(null);
@@ -652,7 +654,7 @@ export function ChatPanel({ messages, connection, sending, canCancel, error, onS
   }
 
   const workspaceContext = useContext(WorkspaceSectionContext);
-  if (workspaceContext?.section === 'models3d') return <Model3DWorkspace project={assetDirectory} />;
+  if (workspaceContext?.section === 'models3d') return <Model3DWorkspace projectDirectory={freeMode ? '' : assetDirectory} nativeAvailable={isTauri()} />;
   if (workspaceContext && workspaceContext.section !== 'chat') return null;
 
   return (
@@ -698,6 +700,7 @@ export function ChatPanel({ messages, connection, sending, canCancel, error, onS
         {workMode !== 'visual' && <div className="attachment-composer__modes" role="group" aria-label="Modo de anexos">
           <button type="button" className={attachmentMode === 'simple' ? 'attachment-mode attachment-mode--active' : 'attachment-mode'} aria-pressed={attachmentMode === 'simple'} disabled={sending || attachmentBusy} onClick={() => { setLocalVisualAnalysis(null); setAttachmentAnalysisOutcome(null); setAttachmentMode('simple'); setAttachmentError(null); simpleFileInputRef.current?.click(); }}><Paperclip size={13} /> Anexo simples</button>
           <button type="button" className={attachmentMode === 'compare' ? 'attachment-mode attachment-mode--active' : 'attachment-mode'} aria-pressed={attachmentMode === 'compare'} onClick={() => { setLocalVisualAnalysis(null); setAttachmentAnalysisOutcome(null); setAttachmentMode('compare'); setAttachmentError(null); }}><ImagePlus size={13} /> Comparar visual</button>
+          {freeMode && <button type="button" className="attachment-mode" aria-label="Abrir Assets pessoais" aria-haspopup="dialog" onClick={() => setPersonalAssetsOpen(true)}>Assets pessoais</button>}
         </div>}
          {workMode !== 'visual' && <input ref={simpleFileInputRef} className="attachment-file-input" type="file" accept={attachmentAccept()} multiple aria-label="Selecionar anexos" onChange={(event) => { void addFiles(Array.from(event.target.files ?? [])); event.currentTarget.value = ''; }} />}
          {workMode === 'visual' && <label className="visual-route-field">
@@ -786,6 +789,12 @@ export function ChatPanel({ messages, connection, sending, canCancel, error, onS
         <textarea id="chat-message-draft" value={draft} onChange={(event) => setDraft(event.target.value)} onPaste={onPaste} placeholder={connected ? 'Escreva para Normandy…' : freeMode ? 'Conecte um provedor pessoal para enviar mensagens' : 'Conecte ao OpenCode para enviar mensagens'} disabled={!connected || sending} rows={4} style={{ height: `${Math.min(draftHeight, draftHeightMax)}px` }} onKeyDown={(event) => { if (event.key === 'Enter' && (event.ctrlKey || event.metaKey)) { event.preventDefault(); event.currentTarget.form?.requestSubmit(); } }} aria-label="Mensagem" />
         <div className="composer__footer"><span>{sending ? 'Acompanhe o estado em Atividades' : freeMode && !selectedModel ? 'Selecione um modelo pessoal' : freeMode && !selectedCatalogModel ? 'Modelo não configurado no perfil pessoal' : connected ? 'Ctrl + Enter para enviar' : freeMode ? 'Aguardando conexão pessoal' : 'Aguardando conexão local'}</span>{canPrepareContinuation && workMode !== 'visual' && <button className="secondary-button" type="button" disabled={continuationBusy || sending} onClick={() => void prepareContinuation()}><RotateCcw size={13} />{continuationBusy ? 'Verificando…' : 'Preparar continuação'}</button>}{canCancel ? <button className="cancel-button" type="button" onClick={() => void onCancel()} aria-label="Cancelar execução" title="Cancelar execução"><Square size={14} /></button> : <button className="send-button" type="submit" disabled={!connected || (freeMode && (!selectedModel || !selectedCatalogModel)) || (!draft.trim() && outgoingSourceAttachments.length === 0 && !activeVisualAnalysis) || sending || attachmentBusy || (workMode !== 'visual' && attachmentMode === 'compare' && (!currentImage || !targetImage)) || (outgoingSourceAttachments.length > 0 && !modelAttachmentCompatible)} aria-label="Enviar mensagem"><ArrowUp size={19} /></button>}</div>
       </form>
+      {freeMode && personalAssetsOpen && <div className="asset-preview-backdrop" role="presentation" onMouseDown={(event) => { if (event.target === event.currentTarget) setPersonalAssetsOpen(false); }}>
+        <section className="personal-assets-dialog" role="dialog" aria-modal="true" aria-label="Biblioteca de Assets pessoais">
+          <header><strong>Biblioteca de Assets pessoais</strong><button type="button" className="icon-button" aria-label="Fechar Assets pessoais" onClick={() => setPersonalAssetsOpen(false)}><X size={16} /></button></header>
+          <ProjectAssetsSection directory="personal" personal nativeAvailable={isTauri()} defaultExpanded />
+        </section>
+      </div>}
       {previewAttachment && <div className="attachment-lightbox" role="dialog" aria-modal="true" aria-label={`Visualização de ${previewAttachment.filename}`} onClick={() => setPreviewAttachment(null)}><button type="button" className="icon-button" onClick={() => setPreviewAttachment(null)} aria-label="Fechar visualização"><X size={17} /></button><img src={previewAttachment.dataUrl} alt={previewAttachment.filename} /><span>{previewAttachment.referenceLabel ? `${attachmentRoleLabel(previewAttachment.role) ?? 'REFERÊNCIA VISUAL'} · ${previewAttachment.referenceLabel}` : attachmentRoleLabel(previewAttachment.role) ?? previewAttachment.filename}</span></div>}
       {reportOpen && <ReportDialog onClose={() => setReportOpen(false)} visualTestMode={demoLabel !== null} />}
     </section>

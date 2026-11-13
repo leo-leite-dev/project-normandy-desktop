@@ -7,6 +7,7 @@ import { ProjectAssetsSection } from './ProjectAssetsSection';
 import { ProjectEnvironmentSection } from './ProjectEnvironmentSection';
 import { ProjectScreenshotsSection } from './ProjectScreenshotsSection';
 import { MirrorWorkspace } from './MirrorWorkspace';
+import { Studio3DLibraryPanel } from './Studio3DLibraryPanel';
 import { WorkspaceSectionContext } from './WorkspaceSectionContext';
 import { projectEnvironment, projectAssetDirectoryFor, rememberProjectAssetDirectory } from '../services/project-environment';
 
@@ -81,7 +82,7 @@ export function ProjectPanel({ view: requestedView, project, sessions, activeSes
   const matching = sessions.filter((session) => session.title.toLocaleLowerCase().includes(query.trim().toLocaleLowerCase()));
   const visibleSessions = matching.filter((session) => hidden.has(session.id) === showHidden);
   const showProject = view === 'all' || view === 'project';
-  const showAssets = view === 'all' || view === 'assets' || view === 'models3d';
+  const showAssets = view === 'all' || view === 'assets';
   const showSessions = view === 'all' || view === 'sessions';
 
   function toggleHidden(sessionId: string) {
@@ -118,6 +119,7 @@ export function ProjectPanel({ view: requestedView, project, sessions, activeSes
       {view === 'context' && <div className="project-panel__context"><span className="eyebrow">{personal ? 'PERFIL PESSOAL' : 'PROJETO ATIVO'}</span><strong title={project}>{personal ? 'Conversa livre' : project || 'Nenhum projeto selecionado'}</strong>{!personal && <button type="button" className="secondary-button" disabled={!nativeAvailable} onClick={onPick}>Abrir ou trocar projeto</button>}</div>}
       {view === 'mirror' && workspaceContext && <MirrorWorkspace mirror={workspaceContext.mirror} portraitUrl={workspaceContext.portraitUrl} loading={workspaceContext.mirrorLoading} error={workspaceContext.mirrorError} personalConnection={workspaceContext.personalConnection} onRefresh={workspaceContext.refreshMirror} onOpenControls={workspaceContext.openMirrorControls} />}
       {view === 'settings' && <div className="project-panel__context"><span className="eyebrow">CONFIGURAÇÕES LOCAIS</span><strong>OpenCode e preferências do Normandy</strong><p>Provedores, modelos, contas e planejamento são configurados pelo OpenCode e pelos controles existentes.</p></div>}
+      {view === 'models3d' && <Studio3DLibraryPanel activeProjectDirectory={personal ? '' : project} nativeAvailable={nativeAvailable} />}
       {showProject && <>
         <button className="project-select" onClick={onPick} disabled={!nativeAvailable}><Folder size={17} /><span>{project || 'Selecionar um projeto'}</span><span className="project-select__action">Abrir / alterar</span></button>
         {project && <div className="project-panel__instructions"><button type="button" className="instructions-open-button" onClick={onOpenInstructions}><FileText size={14} /> {personal ? 'Personalidade da Normandy' : 'Instruções da IA'} <span>{personal ? 'PERSONALITY.md' : 'AGENTS.md'}</span></button><InstructionStatusIndicator status={instructionStatus} personal={personal} nativeAvailable={nativeAvailable} onRetry={onRefreshInstructionStatus} /></div>}
@@ -131,7 +133,7 @@ export function ProjectPanel({ view: requestedView, project, sessions, activeSes
       {showAssets && (personal
         ? <ProjectAssetsSection directory={project} personal nativeAvailable={nativeAvailable} />
         : assetDirectoryFor === project
-          ? <ProjectAssetsSection key={view} directory={assetDirectory} personal={false} nativeAvailable={nativeAvailable} worktreeDirectory={project} defaultExpanded={view === 'assets' || view === 'models3d'} />
+          ? <ProjectAssetsSection key={view} directory={assetDirectory} personal={false} nativeAvailable={nativeAvailable} worktreeDirectory={project} defaultExpanded={view === 'assets'} />
           : project ? <p className="project-assets__empty" role="status">Resolvendo a raiz estável dos Assets para a worktree ativa…</p> : <p className="project-assets__empty">Selecione um projeto para consultar Assets.</p>)}
       {showSessions && <>
         <div className="section-label"><span>{personal ? 'Sessões pessoais' : 'Sessões recentes'}</span><Search size={14} /></div>
