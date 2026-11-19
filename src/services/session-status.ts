@@ -2,7 +2,7 @@ import type { OpenCodeRuntimeEvent, OpenCodeSession, OpenCodeSessionDisplayState
 
 const activeStates = new Set<SessionExecutionStatus>([
   'preparing', 'checking_session', 'waiting_model', 'running', 'running_tool', 'testing',
-  'awaiting_authorization', 'processing', 'cancelling', 'reconnecting',
+  'awaiting_authorization', 'awaiting_input', 'processing', 'cancelling', 'reconnecting',
 ]);
 
 function terminalOutcome(status: SessionExecutionStatus): OpenCodeSession['outcome'] | undefined {

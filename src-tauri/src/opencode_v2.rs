@@ -45,9 +45,11 @@ pub(super) async fn health(
 ) -> Result<Health, String> {
     let url = local_url(base_url, "/api/location")?;
     let _: Value = get_json(url, Duration::from_secs(8), credentials).await?;
+    let forms_supported = question_forms_supported(base_url, version, credentials).await?;
     Ok(Health {
         healthy: true,
         version: version.to_string(),
+        forms_supported,
         endpoint: Some(base_url.to_string()),
         other_instance_detected,
     })
@@ -72,13 +74,32 @@ pub(super) async fn create_session(
     directory: &str,
     credentials: &BasicCredentials,
 ) -> Result<Session, String> {
+    create_session_with_title(
+        base_url,
+        directory,
+        "Conversa Normandy Desktop",
+        credentials,
+    )
+    .await
+}
+
+pub(super) async fn create_session_with_title(
+    base_url: &str,
+    directory: &str,
+    title: &str,
+    credentials: &BasicCredentials,
+) -> Result<Session, String> {
+    let title = title.trim();
+    if title.is_empty() || title.len() > 160 || title.chars().any(char::is_control) {
+        return Err("O título da sessão OpenCode é inválido.".into());
+    }
     let url = local_url(base_url, "/api/session")?;
     let response = request_json(
         Method::POST,
         url,
         Some(&json!({
             "location": { "directory": directory },
-            "title": "Conversa Normandy Desktop"
+            "title": title
         })),
         credentials,
         Duration::from_secs(15),
@@ -164,7 +185,36 @@ pub(super) async fn set_session_model(
     .await
 }
 
-fn select_development_agent(response: &Value) -> Result<String, String> {
+async fn set_session_agent(
+    base_url: &str,
+    session_id: &str,
+    version: &str,
+    agent: &str,
+    credentials: &BasicCredentials,
+) -> Result<(), String> {
+    if version != "2.2.7" {
+        return Ok(());
+    }
+    validate_identifier(session_id)?;
+    if agent.is_empty()
+        || agent.len() > 120
+        || !agent
+            .chars()
+            .all(|character| character.is_ascii_alphanumeric() || matches!(character, '_' | '-'))
+    {
+        return Err("Identificador de agente OpenCode inválido.".into());
+    }
+    request_no_content(
+        local_url(base_url, &format!("/api/session/{session_id}/agent"))?,
+        Method::POST,
+        Some(&json!({ "agent": agent })),
+        credentials,
+        Duration::from_secs(15),
+    )
+    .await
+}
+
+fn select_development_agent(response: &Value, version: &str) -> Result<String, String> {
     let agents = response
         .as_array()
         .or_else(|| response.get("data").and_then(Value::as_array))
@@ -175,7 +225,9 @@ fn select_development_agent(response: &Value) -> Result<String, String> {
         .collect();
     let usable = |agent: &&Value| {
         let name = agent
-            .get("name")
+            .get(if version == "2.2.7" { "id" } else { "name" })
+            .or_else(|| agent.get("name"))
+            .or_else(|| agent.get("id"))
             .and_then(Value::as_str)
             .unwrap_or_default();
         if name.is_empty() {
@@ -189,29 +241,68 @@ fn select_development_agent(response: &Value) -> Result<String, String> {
                 == Some(false)
         })
     };
-    if let Some(build) = primary
-        .iter()
-        .find(|agent| usable(agent) && agent.get("name").and_then(Value::as_str) == Some("build"))
-    {
-        return Ok(build["name"].as_str().unwrap_or_default().to_string());
+    if let Some(build) = primary.iter().find(|agent| {
+        usable(agent)
+            && agent
+                .get(if version == "2.2.7" { "id" } else { "name" })
+                .or_else(|| agent.get("id"))
+                .and_then(Value::as_str)
+                == Some("build")
+    }) {
+        return Ok(build
+            .get(if version == "2.2.7" { "id" } else { "name" })
+            .or_else(|| build.get("id"))
+            .and_then(Value::as_str)
+            .unwrap_or_default()
+            .to_string());
     }
     primary.iter().find(|agent| usable(agent))
-        .and_then(|agent| agent.get("name").and_then(Value::as_str))
+        .and_then(|agent| {
+            agent
+                .get(if version == "2.2.7" { "id" } else { "name" })
+                .or_else(|| agent.get("id"))
+                .and_then(Value::as_str)
+        })
         .map(str::to_string)
         .ok_or_else(|| "Não há agente principal com ferramentas de desenvolvimento habilitadas nesta localização OpenCode.".into())
 }
 
 async fn development_agent(
     base_url: &str,
+    version: &str,
     directory: &str,
     credentials: &BasicCredentials,
 ) -> Result<String, String> {
     let mut url = local_url(base_url, "/api/agent")?;
-    url.query_pairs_mut().append_pair("directory", directory);
+    append_location_query(&mut url, directory);
     let response: Value = get_json(url, Duration::from_secs(12), credentials).await?;
     // OpenCode's built-in build agent is canonical; custom setups are resolved
     // against the effective agent list for the selected project directory.
-    select_development_agent(&response)
+    select_development_agent(&response, version)
+}
+
+#[cfg(test)]
+pub(super) async fn set_development_agent_for_test(
+    base_url: &str,
+    version: &str,
+    directory: &str,
+    session_id: &str,
+    credentials: &BasicCredentials,
+) -> Result<String, String> {
+    let agent = development_agent(base_url, version, directory, credentials).await?;
+    set_session_agent(base_url, session_id, version, &agent, credentials).await?;
+    Ok(agent)
+}
+
+#[cfg(test)]
+pub(super) async fn set_session_agent_for_test(
+    base_url: &str,
+    version: &str,
+    session_id: &str,
+    agent: &str,
+    credentials: &BasicCredentials,
+) -> Result<(), String> {
+    set_session_agent(base_url, session_id, version, agent, credentials).await
 }
 
 pub(super) async fn reply_permission(
@@ -945,23 +1036,241 @@ fn validate_identifier(input: &str) -> Result<(), String> {
     Ok(())
 }
 
-pub(super) async fn messages(
+fn validate_form_identifier(session_id: &str, form_id: &str) -> Result<(), String> {
+    validate_identifier(session_id)?;
+    if !form_id.starts_with("frm_")
+        || !form_id.chars().all(|character| {
+            character.is_ascii_alphanumeric() || character == '_' || character == '-'
+        })
+    {
+        return Err("Identificador de formulário OpenCode inválido.".into());
+    }
+    Ok(())
+}
+
+pub(super) async fn question_forms_supported(
     base_url: &str,
+    version: &str,
+    credentials: &BasicCredentials,
+) -> Result<bool, String> {
+    if version != "2.2.7" {
+        return Ok(false);
+    }
+    let document: Value = get_json(
+        local_url(base_url, "/openapi.json")?,
+        Duration::from_secs(8),
+        credentials,
+    )
+    .await?;
+    let paths = document["paths"].as_object();
+    let has_path =
+        |suffix: &str| paths.is_some_and(|paths| paths.keys().any(|path| path.ends_with(suffix)));
+    let event_contract = document.to_string();
+    Ok(has_path("/form")
+        && has_path("/form/{formID}")
+        && has_path("/form/{formID}/reply")
+        && event_contract.contains("form.created")
+        && event_contract.contains("form.replied")
+        && event_contract.contains("form.cancelled"))
+}
+
+pub(super) async fn list_session_forms(
+    base_url: &str,
+    session_id: &str,
+    credentials: &BasicCredentials,
+) -> Result<Vec<Value>, String> {
+    validate_identifier(session_id)?;
+    let response: Value = get_json(
+        local_url(base_url, &format!("/api/session/{session_id}/form"))?,
+        Duration::from_secs(8),
+        credentials,
+    )
+    .await?;
+    let forms = response["data"]
+        .as_array()
+        .ok_or("O OpenCode retornou uma lista de formulários inválida.")?;
+    if forms.len() > 32 {
+        return Err(
+            "A sessão possui mais formulários pendentes que o limite seguro da Normandy.".into(),
+        );
+    }
+    forms
+        .iter()
+        .map(|form| validate_form_info(form, session_id).map(|()| form.clone()))
+        .collect()
+}
+
+pub(super) async fn get_session_form(
+    base_url: &str,
+    session_id: &str,
+    form_id: &str,
+    credentials: &BasicCredentials,
+) -> Result<Value, String> {
+    validate_form_identifier(session_id, form_id)?;
+    let response: Value = get_json(
+        local_url(
+            base_url,
+            &format!("/api/session/{session_id}/form/{form_id}"),
+        )?,
+        Duration::from_secs(8),
+        credentials,
+    )
+    .await?;
+    let form = response
+        .get("data")
+        .ok_or("O OpenCode retornou os detalhes do formulário sem conteúdo.")?;
+    validate_form_info(form, session_id)?;
+    if form["id"].as_str() != Some(form_id) {
+        return Err("O OpenCode retornou um formulário diferente do solicitado.".into());
+    }
+    Ok(form.clone())
+}
+
+fn validate_form_info(form: &Value, session_id: &str) -> Result<(), String> {
+    let form_id = form["id"]
+        .as_str()
+        .ok_or("O OpenCode retornou um formulário sem identificador.")?;
+    validate_form_identifier(session_id, form_id)?;
+    if form["sessionID"].as_str() != Some(session_id)
+        || form["title"].as_str().is_none()
+        || form["fields"]
+            .as_array()
+            .is_none_or(|fields| fields.is_empty() || fields.len() > 16)
+    {
+        return Err(
+            "O OpenCode retornou um formulário fora da sessão ou com campos inválidos.".into(),
+        );
+    }
+    Ok(())
+}
+
+pub(super) async fn reply_session_form(
+    base_url: &str,
+    session_id: &str,
+    form_id: &str,
+    answer: &Value,
+    credentials: &BasicCredentials,
+) -> Result<(), String> {
+    validate_form_identifier(session_id, form_id)?;
+    let Some(fields) = answer
+        .as_object()
+        .filter(|fields| !fields.is_empty() && fields.len() <= 16)
+    else {
+        return Err("A resposta ao formulário está vazia ou excede os limites aceitos.".into());
+    };
+    let valid_value = |value: &Value| {
+        value.as_bool().is_some()
+            || value.as_f64().is_some_and(f64::is_finite)
+            || value.as_str().is_some_and(|text| {
+                text.chars().count() <= 10_000 && !text.chars().any(char::is_control)
+            })
+            || value.as_array().is_some_and(|items| {
+                items.len() <= 32
+                    && items.iter().all(|item| {
+                        item.as_str().is_some_and(|text| {
+                            text.chars().count() <= 500 && !text.chars().any(char::is_control)
+                        })
+                    })
+            })
+    };
+    if fields.iter().any(|(key, value)| {
+        key.is_empty()
+            || key.chars().count() > 120
+            || key.chars().any(char::is_control)
+            || !valid_value(value)
+    }) || serde_json::to_vec(answer).map_or(true, |bytes| bytes.len() > 16 * 1024)
+    {
+        return Err(
+            "A resposta ao formulário contém valores inválidos ou excede o limite seguro.".into(),
+        );
+    }
+    request_no_content(
+        local_url(
+            base_url,
+            &format!("/api/session/{session_id}/form/{form_id}/reply"),
+        )?,
+        Method::POST,
+        Some(&json!({ "answer": answer })),
+        credentials,
+        Duration::from_secs(12),
+    )
+    .await
+}
+
+pub(super) async fn cancel_session_form(
+    base_url: &str,
+    session_id: &str,
+    form_id: &str,
+    message: &str,
+    credentials: &BasicCredentials,
+) -> Result<(), String> {
+    validate_form_identifier(session_id, form_id)?;
+    if message.chars().count() > 240 || message.chars().any(char::is_control) {
+        return Err("A justificativa do cancelamento do formulário é inválida.".into());
+    }
+    let mut url = local_url(
+        base_url,
+        &format!("/api/session/{session_id}/form/{form_id}"),
+    )?;
+    if !message.is_empty() {
+        url.query_pairs_mut().append_pair("message", message);
+    }
+    request_no_content(
+        url,
+        Method::DELETE,
+        None,
+        credentials,
+        Duration::from_secs(12),
+    )
+    .await
+}
+
+pub(super) async fn messages_for_directory(
+    base_url: &str,
+    version: &str,
+    directory: &str,
+    session_id: &str,
+    credentials: &BasicCredentials,
+) -> Result<Vec<Value>, String> {
+    messages_with_directory(
+        base_url,
+        (version != "2.2.7").then_some(directory),
+        session_id,
+        credentials,
+    )
+    .await
+}
+
+async fn messages_with_directory(
+    base_url: &str,
+    directory: Option<&str>,
     session_id: &str,
     credentials: &BasicCredentials,
 ) -> Result<Vec<Value>, String> {
     let mut all = Vec::new();
     let mut cursor: Option<String> = None;
-    for _ in 0..MAX_MESSAGE_PAGES {
+    for page_index in 0..MAX_MESSAGE_PAGES {
         let mut url = local_url(base_url, &format!("/api/session/{session_id}/message"))?;
-        url.query_pairs_mut()
-            .append_pair("limit", MESSAGE_PAGE_SIZE);
-        if let Some(cursor) = cursor.as_deref() {
-            url.query_pairs_mut().append_pair("cursor", cursor);
-        } else {
-            url.query_pairs_mut().append_pair("order", "asc");
+        {
+            let mut query = url.query_pairs_mut();
+            if let Some(directory) = directory {
+                query.append_pair("directory", directory);
+            }
+            query.append_pair("limit", MESSAGE_PAGE_SIZE);
+            if let Some(cursor) = cursor.as_deref() {
+                query.append_pair("cursor", cursor);
+            } else {
+                query.append_pair("order", "asc");
+            }
         }
-        let response: Value = get_json(url, Duration::from_secs(20), credentials).await?;
+        let response: Value = get_json(url, Duration::from_secs(20), credentials)
+            .await
+            .map_err(|error| {
+                format!(
+                    "Não foi possível ler a página {} do histórico OpenCode v2: {error}",
+                    page_index + 1
+                )
+            })?;
         let page = data(&response)?
             .as_array()
             .ok_or_else(|| "A página de mensagens OpenCode v2 está malformada.".to_string())?;
@@ -979,6 +1288,10 @@ pub(super) async fn messages(
 
 pub(super) async fn send(
     base_url: &str,
+    version: &str,
+    allow_question_forms: bool,
+    protocol_forms_supported: bool,
+    agent_override: Option<&str>,
     directory: &str,
     session_id: Option<&str>,
     text: &str,
@@ -994,6 +1307,10 @@ pub(super) async fn send(
     prompt_accepted_hook: Option<&(dyn Fn(&str, &str) -> Result<(), String> + Send + Sync)>,
     after_prompt_accepted_hook: Option<&(dyn Fn(&str, &str) -> Result<(), String> + Send + Sync)>,
 ) -> Result<Value, String> {
+    let forms_supported = allow_question_forms && protocol_forms_supported;
+    if version == "2.2.7" && allow_question_forms && !protocol_forms_supported {
+        return Err("O OpenCode v2.2.7 não confirmou o contrato Forms; a solicitação foi bloqueada para não deixar question sem resposta.".into());
+    }
     if text.trim().is_empty() && attachments.is_empty() {
         return Err("Digite uma mensagem ou adicione um anexo antes de enviar.".into());
     }
@@ -1049,7 +1366,11 @@ pub(super) async fn send(
     }
     let session_id = match session_id.filter(|id| !id.is_empty()) {
         Some(id) => id.to_string(),
-        None => create_session(base_url, directory, credentials).await?.id,
+        None => {
+            let session = create_session(base_url, directory, credentials).await?;
+            super::validate_project_session_location(directory, session.directory.as_deref())?;
+            session.id
+        }
     };
     if session_is_active(base_url, &session_id, credentials).await? {
         return Err("Esta sessão ainda está executando no OpenCode. O envio não foi repetido; aguarde ou interrompa a execução atual.".into());
@@ -1067,8 +1388,18 @@ pub(super) async fn send(
     } else if provider_id.is_some() || model_id.is_some() || variant.is_some() {
         return Err("A seleção de provedor/modelo está incompleta.".into());
     }
-    let agent = development_agent(base_url, directory, credentials).await?;
-    let mut prompt_text = text.to_string();
+    let agent = match agent_override {
+        Some(agent) => agent.to_string(),
+        None => development_agent(base_url, version, directory, credentials).await?,
+    };
+    set_session_agent(base_url, &session_id, version, &agent, credentials).await?;
+    let mut prompt_text = if forms_supported || version == "2.2.7" {
+        text.to_string()
+    } else {
+        format!(
+            "{text}\n\n[Normandy Desktop] Se precisar de esclarecimento, faça a pergunta diretamente em texto normal no chat. Não use a ferramenta `question`."
+        )
+    };
     let mut files = Vec::with_capacity(attachments.len());
     let mut total_bytes = 0usize;
     for attachment in attachments {
@@ -1162,7 +1493,13 @@ pub(super) async fn send(
     let response = request_json(
         Method::POST,
         url,
-        Some(&json!({ "agent": agent, "text": prompt_text, "files": files })),
+        Some(&managed_prompt_payload(
+            version,
+            forms_supported,
+            &agent,
+            &prompt_text,
+            files,
+        )),
         credentials,
         Duration::from_secs(20),
     )
@@ -1244,9 +1581,10 @@ pub(super) async fn send(
             return Err(prompt_accepted_error(error));
         }
     }
-    let raw_messages = messages(base_url, &session_id, credentials)
-        .await
-        .map_err(prompt_accepted_error)?;
+    let raw_messages =
+        messages_for_directory(base_url, version, directory, &session_id, credentials)
+            .await
+            .map_err(prompt_accepted_error)?;
     let projected =
         history(&json!({ "data": raw_messages }), &session_id).map_err(prompt_accepted_error)?;
     assistant_response_for_user(&projected, &user_message_id).map_err(|history_error| {
@@ -1257,6 +1595,25 @@ pub(super) async fn send(
     })
 }
 
+fn managed_prompt_payload(
+    version: &str,
+    forms_supported: bool,
+    agent: &str,
+    text: &str,
+    files: Vec<Value>,
+) -> Value {
+    if version == "2.2.7" && forms_supported {
+        json!({ "text": text, "files": files })
+    } else {
+        json!({
+            "agent": agent,
+            "text": text,
+            "files": files,
+            "tools": { "question": false }
+        })
+    }
+}
+
 fn assistant_response_for_user(
     projected: &[Value],
     user_message_id: &str,
@@ -1265,6 +1622,29 @@ fn assistant_response_for_user(
         .iter()
         .position(|message| message["info"]["id"].as_str() == Some(user_message_id))
         .ok_or("A mensagem enviada não apareceu no histórico OpenCode v2.")?;
+    let terminal = projected
+        .iter()
+        .skip(user_position + 1)
+        .take_while(|message| message["info"]["role"].as_str() != Some("user"))
+        .find(|message| {
+            message["info"]["role"].as_str() == Some("idle")
+                && message["info"]["requestIDs"]
+                    .as_array()
+                    .is_some_and(|ids| ids.iter().any(|id| id.as_str() == Some(user_message_id)))
+        });
+    if terminal.is_some_and(|message| message["info"]["outcome"].as_str() == Some("failed")) {
+        let error = terminal
+            .and_then(|message| message["info"]["error"]["message"].as_str())
+            .map(|message| bounded_text(&redact_command_secrets(message), 2_000))
+            .filter(|message| !message.trim().is_empty())
+            .unwrap_or_else(|| {
+                "O OpenCode encerrou a execução com falha sem informar detalhes.".into()
+            });
+        return Err(format!("A execução OpenCode falhou: {error}"));
+    }
+    if terminal.is_some_and(|message| message["info"]["outcome"].as_str() == Some("interrupted")) {
+        return Err("A execução OpenCode foi interrompida antes de produzir uma resposta.".into());
+    }
     let response = projected
         .iter()
         .skip(user_position + 1)
@@ -1782,6 +2162,21 @@ pub(super) fn normalized_runtime_event(value: &Value) -> Option<Value> {
             "permission.asked"
         }
         "permission.replied" => "permission.replied",
+        "form.created" => {
+            let form = data.get("form")?;
+            properties.insert("sessionID".into(), form.get("sessionID")?.clone());
+            properties.insert("formID".into(), form.get("id")?.clone());
+            properties.insert("form".into(), form.clone());
+            "session.form.created"
+        }
+        "form.replied" => {
+            properties.insert("formID".into(), data.get("id")?.clone());
+            "session.form.replied"
+        }
+        "form.cancelled" => {
+            properties.insert("formID".into(), data.get("id")?.clone());
+            "session.form.cancelled"
+        }
         "session.shell.started" => {
             if let Some(shell) = data.get("shell") {
                 if let Some(call_id) = shell.get("id") {
@@ -2103,9 +2498,11 @@ fn tool_part(content: &Value) -> Value {
 mod tests {
     use super::{
         accepted_prompt_event_payload, active_session_ids_from_response,
-        assistant_response_for_user, cancel_oauth, get_session_with_timeout, history,
-        image_generator, normalized_runtime_event, qwen_diagnostic, select_development_agent, send,
-        sessions, sort_image_generators,
+        assistant_response_for_user, cancel_oauth, create_session_with_title,
+        get_session_with_timeout, history, image_generator, managed_prompt_payload,
+        messages_for_directory, normalized_runtime_event, question_forms_supported,
+        qwen_diagnostic, select_development_agent, send, sessions, sort_image_generators,
+        start_oauth,
     };
     use base64::Engine;
     use serde_json::json;
@@ -2115,6 +2512,38 @@ mod tests {
     use std::time::Duration;
 
     #[test]
+    fn managed_prompt_disables_question_on_225_and_uses_the_forms_contract_on_227() {
+        let legacy = managed_prompt_payload(
+            "2.2.5",
+            false,
+            "build",
+            "task; não use question",
+            Vec::new(),
+        );
+        assert_eq!(legacy["agent"], "build");
+        assert_eq!(legacy["tools"]["question"], false);
+        assert!(legacy["text"].as_str().unwrap().contains("question"));
+
+        let forms = managed_prompt_payload("2.2.7", true, "build", "task", Vec::new());
+        assert!(forms.get("agent").is_none());
+        assert!(forms.get("tools").is_none());
+        assert_eq!(forms["text"], "task");
+    }
+
+    #[tokio::test]
+    async fn unsupported_open_code_version_never_enables_question_forms() {
+        let credentials = super::super::BasicCredentials {
+            username: "fixture".into(),
+            password: "fixture-only".into(),
+        };
+        assert!(
+            !question_forms_supported("not-a-url", "2.2.5", &credentials)
+                .await
+                .expect("2.2.5 is rejected without probing or network access")
+        );
+    }
+
+    #[test]
     fn development_agent_prefers_primary_build_and_never_selects_read_only_subagents() {
         let agents = json!({"data":[
             {"name":"plan","mode":"primary","tools":{"edit":false,"write":false,"bash":false}},
@@ -2122,7 +2551,7 @@ mod tests {
             {"name":"build","mode":"primary","tools":{"edit":true,"write":true,"bash":true}}
         ]});
         assert_eq!(
-            select_development_agent(&agents).expect("build primary"),
+            select_development_agent(&agents, "2.2.5").expect("build primary"),
             "build"
         );
     }
@@ -2131,11 +2560,11 @@ mod tests {
     fn development_agent_uses_custom_primary_or_fails_closed_when_only_read_only_agents_exist() {
         let custom = json!([{"name":"developer","mode":"primary","tools":{"edit":true,"write":true,"bash":true}}]);
         assert_eq!(
-            select_development_agent(&custom).expect("custom development primary"),
+            select_development_agent(&custom, "2.2.5").expect("custom development primary"),
             "developer"
         );
         let read_only = json!([{"name":"plan","mode":"primary","tools":{"edit":false,"write":false,"bash":false}},{"name":"review","mode":"subagent"}]);
-        assert!(select_development_agent(&read_only).is_err());
+        assert!(select_development_agent(&read_only, "2.2.5").is_err());
     }
 
     fn read_request(stream: &mut TcpStream) -> String {
@@ -2228,6 +2657,118 @@ mod tests {
         .await
         .expect("OpenCode cancellation confirmed");
         server.join().expect("cancellation fixture finished");
+    }
+
+    #[tokio::test]
+    async fn creates_a_separate_named_session_for_visual_analysis() {
+        let listener = TcpListener::bind("127.0.0.1:0").expect("bind local session fixture");
+        let address = listener.local_addr().expect("session fixture address");
+        let server = thread::spawn(move || {
+            let (mut stream, _) = listener.accept().expect("accept session creation");
+            let request = read_request(&mut stream);
+            assert!(request.starts_with("POST /api/session "));
+            assert!(request.contains(r#""directory":"C:/work/project""#));
+            assert!(request.contains("Visual analysis"));
+            respond(
+                &mut stream,
+                "200 OK",
+                r#"{"data":{"id":"ses_visual_analysis","title":"Visual analysis","location":{"directory":"C:/work/project"}}}"#,
+            );
+        });
+        let credentials = super::super::BasicCredentials {
+            username: "fixture".into(),
+            password: "test-only".into(),
+        };
+        let session = create_session_with_title(
+            &format!("http://{address}"),
+            "C:/work/project",
+            "Visual analysis · visual-fixture",
+            &credentials,
+        )
+        .await
+        .expect("dedicated visual-analysis session created");
+        assert_eq!(session.id, "ses_visual_analysis");
+        assert_eq!(session.directory.as_deref(), Some("C:/work/project"));
+        server.join().expect("session fixture finished");
+    }
+
+    #[tokio::test]
+    async fn oauth_start_uses_the_official_integration_route_and_project_location() {
+        let listener = TcpListener::bind("127.0.0.1:0").expect("bind local OAuth fixture");
+        let address = listener.local_addr().expect("OAuth fixture address");
+        let server = thread::spawn(move || {
+            let (mut stream, _) = listener.accept().expect("accept OAuth start");
+            let request = read_request(&mut stream);
+            assert!(request.starts_with(
+                "POST /api/integration/opencode/connect/oauth?location%5Bdirectory%5D=C%3A%2Fwork%2Fproject "
+            ));
+            assert!(request.contains(r#"{"methodID":"device"}"#));
+            respond(
+                &mut stream,
+                "200 OK",
+                r#"{"data":{"attemptID":"attempt_fixture","url":"https://opencode.ai/activate","mode":"auto","instructions":"Conclua no navegador oficial"}}"#,
+            );
+        });
+        let credentials = super::super::BasicCredentials {
+            username: "fixture".into(),
+            password: "test-only".into(),
+        };
+        let started = start_oauth(
+            &format!("http://{address}"),
+            "opencode",
+            "device",
+            "C:/work/project",
+            &credentials,
+        )
+        .await
+        .expect("OpenCode Console device OAuth starts through the official route");
+        assert_eq!(started["data"]["attemptID"], "attempt_fixture");
+        server.join().expect("OAuth start fixture finished");
+    }
+
+    #[tokio::test]
+    async fn message_history_cursor_omits_order_after_the_first_page() {
+        let listener = TcpListener::bind("127.0.0.1:0").expect("bind local message fixture");
+        let address = listener.local_addr().expect("message fixture address");
+        let server = thread::spawn(move || {
+            let (mut first_stream, _) = listener.accept().expect("accept first history page");
+            let first_request = read_request(&mut first_stream);
+            assert!(first_request
+                .starts_with("GET /api/session/ses_cursor_fixture/message?limit=100&order=asc "));
+            let first_page = json!({
+                "data": vec![json!({"id":"msg_fixture"}); 100],
+                "cursor": {"next":"cursor_fixture"}
+            })
+            .to_string();
+            respond(&mut first_stream, "200 OK", &first_page);
+
+            let (mut next_stream, _) = listener.accept().expect("accept next history page");
+            let next_request = read_request(&mut next_stream);
+            assert!(next_request.starts_with(
+                "GET /api/session/ses_cursor_fixture/message?limit=100&cursor=cursor_fixture "
+            ));
+            assert!(!next_request.contains("order="));
+            respond(
+                &mut next_stream,
+                "200 OK",
+                r#"{"data":[],"cursor":{"next":null}}"#,
+            );
+        });
+        let credentials = super::super::BasicCredentials {
+            username: "fixture".into(),
+            password: "test-only".into(),
+        };
+        let messages = messages_for_directory(
+            &format!("http://{address}"),
+            "2.2.7",
+            "C:/work/project",
+            "ses_cursor_fixture",
+            &credentials,
+        )
+        .await
+        .expect("paginate message history using the returned opaque cursor");
+        assert_eq!(messages.len(), 100);
+        server.join().expect("message history fixture finished");
     }
 
     #[test]
@@ -2367,6 +2908,18 @@ mod tests {
             json!({"info":{"id":"msg_assistant_second","parentID":"msg_user_second","role":"assistant"},"parts":[{"type":"text","text":"Não pertence à primeira requisição"}]}),
         ];
         assert!(assistant_response_for_user(&no_associated_response, "msg_user_first").is_err());
+    }
+
+    #[test]
+    fn send_response_surfaces_the_matching_terminal_provider_error() {
+        let projected = vec![
+            json!({"info":{"id":"msg_user","role":"user"},"parts":[]}),
+            json!({"info":{"id":"msg_assistant","parentID":"msg_user","role":"assistant","model":{"providerID":"openai","modelID":"gpt-5.5"}},"parts":[]}),
+            json!({"info":{"id":"msg_idle","parentID":"msg_user","requestIDs":["msg_user"],"role":"idle","outcome":"failed","error":{"message":"The selected model is incompatible with this account."}},"parts":[]}),
+        ];
+        let error = assistant_response_for_user(&projected, "msg_user").unwrap_err();
+        assert!(error.contains("model is incompatible"));
+        assert!(error.starts_with("A execução OpenCode falhou:"));
     }
 
     #[test]
@@ -2526,7 +3079,7 @@ mod tests {
                     assert!(request.starts_with("GET /api/session/active "));
                     respond(&mut stream, "200 OK", r#"{"data":{}}"#);
                 } else if index == 1 {
-                    assert!(request.starts_with("GET /api/agent?directory="));
+                    assert!(request.starts_with("GET /api/agent?location%5Bdirectory%5D="));
                     respond(
                         &mut stream,
                         "200 OK",
@@ -2574,6 +3127,10 @@ mod tests {
             super::super::task_changes::project_id(&project_directory).expect("project identity");
         let result = send(
             &format!("http://{address}"),
+            "2.2.5",
+            true,
+            false,
+            None,
             project_directory.to_str().expect("temporary project path"),
             Some("ses_fixture"),
             "continue",
@@ -2677,7 +3234,7 @@ mod tests {
                 super::super::project_visual_analysis::VisualAnalysisSource { filename: attachments[1].filename.clone(), mime: attachments[1].mime.clone(), size: second_image_bytes.len(), sha256: second_asset_id, role: Some("reference".into()) },
             ],
             response: "Observações comprováveis: um cartão azul no canto superior esquerdo. Estimativas: nenhuma. Incertezas: texto pequeno.".into(),
-            model_id: "Qwen3-VL-2B-Instruct-Q4_K_M".into(), elapsed_ms: 50, vulkan_device: "Vulkan0".into(), gpu_layers: Some("29/29".into()), model_memory: None,
+            model_id: "Qwen3-VL-2B-Instruct-Q4_K_M".into(), provider_id: None, model_variant: None, analysis_session_id: None, elapsed_ms: 50, vulkan_device: "Vulkan0".into(), gpu_layers: Some("29/29".into()), model_memory: None,
             warnings: vec![], vision_evidence: Some("mtmd batch encoding done in 42 ms".into()), created_at: 1, prompt_sha256: String::new(), delivery_message_ids: vec![], delivery_evidence: vec![],
         };
         analysis.prompt_sha256 = super::super::project_visual_analysis::sha256(
@@ -2699,6 +3256,7 @@ mod tests {
 
         let listener = TcpListener::bind("127.0.0.1:0").expect("bind local OpenCode fixture");
         let address = listener.local_addr().expect("fixture address");
+        let project_directory = project.to_string_lossy().into_owned();
         let server = thread::spawn(move || {
             let mut captured_prompt = None;
             let model_catalog = r#"{"data":[{"id":"vision-test-model","providerID":"test-provider","name":"Vision Test","type":"chat","enabled":true,"capabilities":{"input":{"text":true,"image":true},"output":{"text":true}},"variants":[],"cost":{"input":0,"output":0}}]}"#;
@@ -2738,11 +3296,12 @@ mod tests {
                         .as_str()
                         .unwrap_or_default()
                         .ends_with("project"));
-                    respond(
-                        &mut stream,
-                        "200 OK",
-                        r#"{"data":{"id":"ses_wire_fixture","title":"Conversa Normandy Desktop"}}"#,
-                    );
+                    let session_response = json!({"data": {
+                        "id": "ses_wire_fixture",
+                        "title": "Conversa Normandy Desktop",
+                        "location": { "directory": project_directory },
+                    }});
+                    respond(&mut stream, "200 OK", &session_response.to_string());
                 } else if index == 5 {
                     assert!(request.starts_with("GET /api/session/active "));
                     respond(&mut stream, "200 OK", r#"{"data":{}}"#);
@@ -2750,7 +3309,7 @@ mod tests {
                     assert!(request.starts_with("POST /api/session/ses_wire_fixture/model "));
                     respond(&mut stream, "204 No Content", "");
                 } else if index == 7 {
-                    assert!(request.starts_with("GET /api/agent?directory="));
+                    assert!(request.starts_with("GET /api/agent?location%5Bdirectory%5D="));
                     respond(
                         &mut stream,
                         "200 OK",
@@ -2792,6 +3351,10 @@ mod tests {
         };
         let response = send(
             &format!("http://{address}"),
+            "2.2.5",
+            true,
+            false,
+            None,
             project.to_str().expect("project path"),
             None,
             &outgoing_text,
@@ -2825,6 +3388,7 @@ mod tests {
         let payload: serde_json::Value =
             serde_json::from_str(body).expect("valid OpenCode prompt JSON");
         assert_eq!(payload["agent"], "build");
+        assert_eq!(payload["tools"]["question"], false);
         assert!(payload["text"]
             .as_str()
             .unwrap_or_default()
@@ -2833,6 +3397,10 @@ mod tests {
             .as_str()
             .unwrap_or_default()
             .contains("cartão azul"));
+        assert!(payload["text"]
+            .as_str()
+            .unwrap_or_default()
+            .contains("pergunta diretamente em texto normal"));
         assert_eq!(payload["files"].as_array().map(Vec::len), Some(2));
         assert_eq!(payload["files"][0]["uri"], attachments[0].data_url);
         assert_eq!(payload["files"][0]["name"], "layout.png");
@@ -2896,6 +3464,10 @@ mod tests {
         };
         let error = send(
             &format!("http://{address}"),
+            "2.2.5",
+            true,
+            false,
+            None,
             "C:/fixture",
             Some("ses_fixture"),
             "do not duplicate",
@@ -3019,6 +3591,10 @@ mod tests {
             super::super::task_changes::project_id(&project).expect("project identity");
         let result = send(
             &format!("http://{address}"),
+            "2.2.5",
+            true,
+            false,
+            None,
             project.to_str().expect("project path"),
             Some("ses_fixture"),
             "interrupted prompt",
@@ -3121,6 +3697,10 @@ mod tests {
             super::super::task_changes::project_id(&project).expect("project identity");
         let result = send(
             &format!("http://{address}"),
+            "2.2.5",
+            true,
+            false,
+            None,
             project.to_str().expect("project path"),
             Some("ses_fixture"),
             "still running",

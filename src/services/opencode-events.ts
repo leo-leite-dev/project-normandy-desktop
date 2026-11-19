@@ -28,6 +28,8 @@ export function mergeSessionActivity(
   const detail = event.detailDelta !== undefined
     ? appendActivityDetail(previous?.detail ?? '', event.detailDelta)
     : event.detail ?? previous?.detail;
+  const resolvedFormEvent = event.eventType === 'session.form.replied' || event.eventType === 'session.form.cancelled';
+  const form = preservePrevious ? previous?.form : resolvedFormEvent ? undefined : event.form ?? previous?.form;
   const next: SessionActivity = {
     id: event.activityId,
     sessionId: event.sessionId,
@@ -45,6 +47,8 @@ export function mergeSessionActivity(
     ...(event.permissionId ?? previous?.permissionId ? { permissionId: preservePrevious ? previous?.permissionId ?? event.permissionId : event.permissionId ?? previous?.permissionId } : {}),
     ...(event.permission ?? previous?.permission ? { permission: preservePrevious ? previous?.permission ?? event.permission : event.permission ?? previous?.permission } : {}),
     ...(event.patterns ?? previous?.patterns ? { patterns: preservePrevious ? previous?.patterns ?? event.patterns : event.patterns ?? previous?.patterns } : {}),
+    ...(event.formId ?? previous?.formId ? { formId: preservePrevious ? previous?.formId ?? event.formId : event.formId ?? previous?.formId } : {}),
+    ...(form ? { form } : {}),
   };
   if (index >= 0) {
     const updated = [...current];
@@ -116,6 +120,9 @@ export function executionStatusFromRuntimeEvent(event: OpenCodeRuntimeEvent): Se
     case 'session.next.shell.ended': return 'processing';
     case 'permission.asked': return 'awaiting_authorization';
     case 'permission.replied': return 'processing';
+    case 'session.form.created': return 'awaiting_input';
+    case 'session.form.replied':
+    case 'session.form.cancelled': return 'processing';
     case 'transport.reconnecting': return null;
     case 'transport.connected': return null;
     default: return null;
@@ -131,6 +138,7 @@ export function executionStatusLabel(status: SessionExecutionStatus): string {
     case 'running_tool': return 'Executando ferramenta';
     case 'testing': return 'Executando comando ou teste';
     case 'awaiting_authorization': return 'Aguardando autorização';
+    case 'awaiting_input': return 'Aguardando resposta no Chat';
     case 'processing': return 'Processando resultados';
     case 'cancelling': return 'Solicitando interrupção';
     case 'completed': return 'Tarefa concluída';

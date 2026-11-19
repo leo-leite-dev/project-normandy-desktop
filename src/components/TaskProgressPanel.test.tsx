@@ -1,18 +1,23 @@
 // @vitest-environment jsdom
-import { cleanup, render } from '@testing-library/react';
+import { cleanup, render, screen } from '@testing-library/react';
 import { afterEach, expect, it } from 'vitest';
 import { TaskProgressPanel } from './TaskProgressPanel';
 
 afterEach(() => cleanup());
 
-it('mantém inerte o ponto de integração do painel de progresso removido', () => {
-  const { container } = render(<TaskProgressPanel
-    progress={{ steps: [{ content: 'Checklist real preservada no domínio', status: 'executing' }], since: 1_000, updatedAt: 2_000 }}
+it('apresenta progresso estruturado real da sessão sem inventar tarefas', () => {
+  render(<TaskProgressPanel
+    progress={{ steps: [
+      { content: 'Dependências instaladas', status: 'completed' },
+      { content: 'Implementar a página de login', status: 'executing' },
+    ], since: 1_000, updatedAt: 2_000, source: 'todowrite' }}
     executionStatus="running_tool"
     sessionId="ses_live"
     connection="connected"
   />);
-  expect(container.firstChild).toBeNull();
-  expect(container.querySelector('[role="progressbar"]')).toBeNull();
-  expect(container.textContent).toBe('');
+  expect(screen.getByRole('heading', { name: 'Tasks' })).toBeTruthy();
+  expect(screen.getByText('Dependências instaladas')).toBeTruthy();
+  expect(screen.getByText('Implementar a página de login')).toBeTruthy();
+  expect(screen.getByRole('progressbar', { name: 'Progresso das tarefas' }).getAttribute('aria-valuenow')).toBe('50');
+  expect(screen.queryByText(/tarefa fictícia/i)).toBeNull();
 });

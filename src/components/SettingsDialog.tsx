@@ -57,6 +57,7 @@ export function SettingsDialog({
   accounts = {}, onActivateAccount, onRemoveAccount, embedded = false,
 }: Props) {
   const workspaceContext = useContext(WorkspaceSectionContext);
+  const projectProviderOAuth = workspaceContext?.projectProviderOAuth ?? null;
   const isEmbedded = embedded || workspaceContext?.section === 'settings';
   const closeDialog = () => {
     onClose();
@@ -73,6 +74,7 @@ export function SettingsDialog({
   const [oauthCode, setOauthCode] = useState('');
   const [confirmAccountSwitch, setConfirmAccountSwitch] = useState(false);
   const [oauthMethodOverride, setOauthMethodOverride] = useState<string | null>(null);
+  const [openCodeOAuthMethodOverride, setOpenCodeOAuthMethodOverride] = useState<string | null>(null);
   const oauthAttemptRef = useRef<string | null>(null);
   const provider = providers.find((item) => item.id === selectedProvider);
   const modelEntries = Object.values(provider?.models ?? {});
@@ -81,6 +83,7 @@ export function SettingsDialog({
   const openaiConnected = connectedProviders.includes('openai');
   const nvidiaConnected = connectedProviders.includes('nvidia');
   const oauthMethods = (authMethods.openai ?? []).filter((method) => method.type === 'oauth' && Boolean(method.methodId));
+  const openCodeOAuthMethods = (authMethods.opencode ?? []).filter((method) => method.type === 'oauth' && Boolean(method.methodId));
   const chatgptOAuthMethod = oauthMethods.find((method) =>
     method.methodId === 'chatgpt-token-sharing' || /sign in with chatgpt/i.test(method.label),
   ) ?? oauthMethods.find((method) => /chatgpt/i.test(method.label)) ?? oauthMethods[0];
@@ -88,14 +91,19 @@ export function SettingsDialog({
     && (/codex.*browser|browser.*legacy|chatgpt-browser/i.test(`${method.methodId} ${method.label}`)));
   const preferredOAuthMethod = openaiConnected ? fallbackOAuthMethod ?? chatgptOAuthMethod : chatgptOAuthMethod ?? oauthMethods[0];
   const selectedOAuthMethod = oauthMethods.find((method) => method.methodId === oauthMethodOverride) ?? preferredOAuthMethod;
+  const selectedOpenCodeOAuthMethod = openCodeOAuthMethods.find((method) => method.methodId === openCodeOAuthMethodOverride) ?? openCodeOAuthMethods[0];
   const addingSecondWithKnownClientBug = openaiConnected
     && selectedOAuthMethod?.methodId === 'chatgpt-token-sharing';
+  const opencodeConnected = connectedProviders.includes('opencode');
 
   useEffect(() => {
     if (!oauthFlow || (oauthState !== 'waiting' && oauthState !== 'completing')) return;
     const attemptId = oauthFlow.attemptId;
     const timer = window.setTimeout(() => {
-      if (oauthAttemptRef.current === attemptId) void cancelOpenAIOAuth(true);
+      if (oauthAttemptRef.current === attemptId) {
+        if (oauthFlow.integrationId === 'opencode') void cancelOpenCodeOAuth(true);
+        else void cancelOpenAIOAuth(true);
+      }
     }, 5 * 60 * 1_000);
     return () => window.clearTimeout(timer);
   }, [oauthFlow, oauthState]);
@@ -241,6 +249,73 @@ export function SettingsDialog({
     }
   }
 
+  async function completeOpenCodeOAuth(flow: OAuthStart, code?: string) {
+    if (flow.callbackMethod === 'code' && !code?.trim()) {
+      setError('Informe o código apresentado pelo OpenCode.');
+      return;
+    }
+    if (!projectProviderOAuth) {
+      setError('O fluxo OpenCode Console não está disponível para esta instância.');
+      return;
+    }
+    setOauthState('completing'); setError(null); setNotice('Aguardando confirmação do OpenCode Console…');
+    try {
+      await projectProviderOAuth.complete(flow, code?.trim());
+      if (oauthAttemptRef.current !== flow.attemptId) return;
+      oauthAttemptRef.current = null;
+      setOauthState('completed'); setOauthFlow(null); setOauthCode('');
+      const connected = await onRefreshProviders();
+      if (!connected.includes('opencode')) {
+        setOauthState('failed'); setNotice(null);
+        setError('O OpenCode concluiu o fluxo OAuth, mas ainda não lista OpenCode Console como conectado. Atualize o catálogo antes de usar o modelo.');
+        return;
+      }
+      setNotice('OpenCode Console conectado e confirmado pelo servidor. Catálogo e modelos atualizados.');
+    } catch (reason) {
+      if (oauthAttemptRef.current !== flow.attemptId) return;
+      oauthAttemptRef.current = null;
+      setOauthState('failed'); setOauthFlow(null); setOauthCode('');
+      setError(reason instanceof Error ? reason.message : 'A autorização OpenCode Console não foi concluída.');
+      setNotice(null);
+    }
+  }
+
+  async function beginOpenCodeOAuth() {
+    const methodId = selectedOpenCodeOAuthMethod?.methodId;
+    if (!methodId || !projectProviderOAuth) {
+      setError('O fluxo OAuth OpenCode Console não está disponível neste perfil.');
+      return;
+    }
+    setOauthState('starting'); setError(null); setNotice('Solicitando autorização oficial ao OpenCode…');
+    try {
+      const flow = await projectProviderOAuth.start('opencode', methodId);
+      if (flow.integrationId !== 'opencode') throw new Error('O OpenCode retornou uma tentativa OAuth de outro provedor.');
+      oauthAttemptRef.current = flow.attemptId;
+      setOauthFlow(flow); setOauthState('waiting'); setNotice(flow.instructions);
+      if (flow.callbackMethod === 'auto') void completeOpenCodeOAuth(flow);
+    } catch (reason) {
+      setOauthState('failed'); setNotice(null);
+      setError(reason instanceof Error ? reason.message : 'Não foi possível iniciar OAuth OpenCode Console.');
+    }
+  }
+
+  async function cancelOpenCodeOAuth(timedOut = false) {
+    const flow = oauthFlow;
+    if (!flow || !projectProviderOAuth) return;
+    oauthAttemptRef.current = null;
+    setOauthState('cancelling'); setError(null);
+    setNotice(timedOut ? 'A tentativa expirou; cancelando-a no OpenCode…' : 'Cancelando tentativa OAuth no OpenCode…');
+    try {
+      await projectProviderOAuth.cancel(flow);
+      setNotice(timedOut ? 'A tentativa OAuth expirou e foi cancelada.' : 'Tentativa OAuth cancelada no OpenCode.');
+    } catch (reason) {
+      setError(reason instanceof Error ? reason.message : 'Não foi possível confirmar o cancelamento OAuth no OpenCode.');
+      setNotice(null);
+    } finally {
+      setOauthFlow(null); setOauthCode(''); setOauthState(timedOut ? 'failed' : 'idle');
+    }
+  }
+
   async function cancelOpenAIOAuth(timedOut = false) {
     const flow = oauthFlow;
     if (!flow) return;
@@ -341,8 +416,18 @@ export function SettingsDialog({
              {oauthFlow && <div className="openai-account__flow" role="status"><LoaderCircle className="spin" size={15} /><span>{oauthFlow.callbackMethod === 'auto' ? 'Aguardando confirmação oficial do OpenCode; esta tentativa expira em 5 minutos.' : oauthFlow.instructions}</span><button type="button" className="secondary-button" disabled={oauthState === 'cancelling'} onClick={() => void cancelOpenAIOAuth()}>{oauthState === 'cancelling' ? 'Cancelando…' : 'Cancelar tentativa'}</button></div>}
             {oauthFlow?.callbackMethod === 'code' && <form className="provider-settings__keyform" onSubmit={(event) => { event.preventDefault(); void completeOpenAIOAuth(oauthFlow, oauthCode); }}><label htmlFor="openai-oauth-code">Código de autorização</label><input id="openai-oauth-code" value={oauthCode} onChange={(event) => setOauthCode(event.target.value)} autoComplete="off" disabled={oauthState === 'completing'} /><button type="submit" className="primary-button" disabled={oauthState === 'completing' || !oauthCode.trim()}>Concluir autorização</button></form>}
              {oauthState === 'completing' && <p className="provider-settings__empty">Validando com o OpenCode. Você pode cancelar a tentativa; após 5 minutos, a Normandy solicitará cancelamento automaticamente.</p>}
+           </section>}
+          {selectedProvider === 'opencode' && <section className="provider-settings" aria-label="Conta OpenCode Console">
+            <div className="provider-settings__heading"><div><span className="eyebrow">OPENCODE CONSOLE</span><h3>Autenticação OpenCode</h3></div><strong className={`provider-state${opencodeConnected ? ' provider-state--connected' : ''}`}>{opencodeConnected ? 'Conectado' : 'Desconectado'}</strong></div>
+            {openCodeOAuthMethods.length > 1 && <label className="openai-account__method-label" htmlFor="opencode-oauth-method">Método de autorização</label>}
+            {openCodeOAuthMethods.length > 1 && <select id="opencode-oauth-method" aria-label="Método de autorização OpenCode" value={selectedOpenCodeOAuthMethod?.methodId ?? ''} disabled={Boolean(oauthFlow) || oauthState === 'starting'} onChange={(event) => setOpenCodeOAuthMethodOverride(event.target.value)}>{openCodeOAuthMethods.map((method) => <option key={method.methodId} value={method.methodId}>{method.label}</option>)}</select>}
+            {openCodeOAuthMethods.length > 0 && <button type="button" className="primary-button" onClick={() => void beginOpenCodeOAuth()} disabled={visualPreview || personalProfile || !projectProviderOAuth || oauthState === 'starting' || oauthState === 'waiting' || oauthState === 'completing' || oauthState === 'cancelling' || !selectedOpenCodeOAuthMethod?.methodId}>{oauthState === 'starting' ? 'Abrindo autorização…' : opencodeConnected ? 'Adicionar conta OpenCode Console' : 'Entrar com OpenCode Console'}</button>}
+            {openCodeOAuthMethods.length === 0 && <p className="provider-settings__notice" role="status">Esta localização OpenCode não publicou um método OAuth para OpenCode Console.</p>}
+            {personalProfile && <p className="provider-settings__notice" role="note">O fluxo OAuth OpenCode Console está disponível somente no perfil de projetos OpenCode 2.2.7.</p>}
+            {oauthFlow?.integrationId === 'opencode' && <div className="provider-settings__notice" role="status"><p>{oauthFlow.instructions}</p><button type="button" className="secondary-button" disabled={oauthState === 'cancelling'} onClick={() => void cancelOpenCodeOAuth()}>{oauthState === 'cancelling' ? 'Cancelando…' : 'Cancelar tentativa OAuth'}</button></div>}
+            {oauthFlow?.integrationId === 'opencode' && oauthFlow.callbackMethod === 'code' && <form className="provider-settings__keyform" onSubmit={(event) => { event.preventDefault(); void completeOpenCodeOAuth(oauthFlow, oauthCode); }}><label htmlFor="opencode-oauth-code">Código de autorização</label><input id="opencode-oauth-code" value={oauthCode} onChange={(event) => setOauthCode(event.target.value)} autoComplete="off" disabled={oauthState === 'completing'} /><button type="submit" className="primary-button" disabled={oauthState === 'completing' || !oauthCode.trim()}>Concluir autorização</button></form>}
           </section>}
-          {selectedProvider === 'openai' && (authMethods.openai ?? []).some((method) => method.type === 'api') && <button type="button" className="secondary-button" onClick={() => setShowApiKeyForm((shown) => !shown)} disabled={busy || visualPreview}>{showApiKeyForm ? 'Cancelar' : openaiConnected ? 'Adicionar conta OpenAI por API key' : 'Usar chave de API'}</button>}
+           {selectedProvider === 'openai' && (authMethods.openai ?? []).some((method) => method.type === 'api') && <button type="button" className="secondary-button" onClick={() => setShowApiKeyForm((shown) => !shown)} disabled={busy || visualPreview}>{showApiKeyForm ? 'Cancelar' : openaiConnected ? 'Adicionar conta OpenAI por API key' : 'Usar chave de API'}</button>}
            {connectedProviders.includes(selectedProvider) && selectedProvider !== 'openai' && selectedProvider !== 'nvidia' && (authMethods[selectedProvider] ?? []).some((method) => method.type === 'api') && <button type="button" className="secondary-button" onClick={() => { setShowApiKeyForm((shown) => !shown); setError(null); }}>{showApiKeyForm ? 'Cancelar nova conta' : 'Adicionar outra conta'}</button>}
             {(!connectedProviders.includes(selectedProvider) || selectedProvider === 'openai' && showApiKeyForm) && selectedProvider !== 'nvidia' && (authMethods[selectedProvider] ?? []).filter((method) => method.type === 'api' && (selectedProvider !== 'openai' || showApiKeyForm)).map((method) => <form className="provider-settings__keyform" key={method.label} onSubmit={(event) => void connectApiKey(event)}><label htmlFor="provider-api-key">{method.label}</label><input id="provider-api-key" type="password" autoComplete="new-password" value={apiKey} onChange={(event) => setApiKey(event.target.value)} placeholder="Cole sua chave de API" disabled={busy} /><button type="submit" className="primary-button" disabled={busy || !apiKey.trim()}>{busy ? 'Conectando…' : openaiConnected && selectedProvider === 'openai' ? 'Adicionar conta' : 'Conectar com API key'}</button><p>A chave é enviada somente à instância OpenCode deste perfil. O campo é limpo após o envio; ela não é registrada pela Normandy.{selectedProvider === 'openai' ? ' O uso da API tem cobrança separada da assinatura ChatGPT.' : ''}</p></form>)}
            {connectedProviders.includes(selectedProvider) && showApiKeyForm && selectedProvider !== 'openai' && selectedProvider !== 'nvidia' && (authMethods[selectedProvider] ?? []).filter((method) => method.type === 'api').map((method) => <form className="provider-settings__keyform" key={method.label} onSubmit={(event) => void connectApiKey(event)}><label htmlFor="provider-api-key">{method.label}</label><input id="provider-api-key" type="password" autoComplete="new-password" value={apiKey} onChange={(event) => setApiKey(event.target.value)} placeholder="Cole a chave da nova conta" disabled={busy} /><button type="submit" className="primary-button" disabled={busy || !apiKey.trim()}>{busy ? 'Conectando…' : 'Adicionar conta'}</button><p>A chave é enviada somente à instância OpenCode deste perfil. O campo é limpo após o envio.</p></form>)}

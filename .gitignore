@@ -9,6 +9,8 @@ test-results/
 src-tauri/target/
 src-tauri/gen/
 artifacts/
+# Isolated local OpenCode/Tauri validation runtime, logs, and build artifacts
+.opencode-v2.2.7-validation-20261117/
 # Official OpenCode v2 runtime provisioned locally for development and Tauri bundles
 .opencode-v2.2.5/
 
@@ -64,6 +66,6 @@ logs/
 .DS_Store
 Thumbs.db
 Desktop.ini
-screenshots/*.png
+screenshots/
 .normandy/screenshots/*
 !.normandy/screenshots/.gitignore

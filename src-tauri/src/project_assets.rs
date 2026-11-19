@@ -1321,10 +1321,7 @@ fn scan_worktree_images(project_root: &Path) -> Result<ProjectWorktreeAssetInven
                 ));
                 continue;
             }
-            if !inside_asset_directory {
-                continue;
-            }
-            let Some(mime) = image_mime_for_path(&entry_path) else {
+            let Some(mime) = expected_mime_for_path(&entry_path) else {
                 continue;
             };
             if !metadata.is_file() {
@@ -2375,12 +2372,232 @@ fn line_reference(
     }
 }
 
+fn external_url_ranges(text: &str) -> Vec<(usize, usize)> {
+    let lower = text.to_ascii_lowercase();
+    let mut ranges = Vec::new();
+    let mut cursor = 0usize;
+    while cursor < lower.len() {
+        let next = ["https://", "http://", "//"]
+            .iter()
+            .filter_map(|scheme| {
+                lower[cursor..]
+                    .find(scheme)
+                    .map(|offset| (cursor + offset, *scheme))
+            })
+            .min_by_key(|(offset, _)| *offset);
+        let Some((start, scheme)) = next else { break };
+        let before = lower[..start].chars().next_back();
+        let valid_boundary = before.is_none_or(|character| {
+            !(character.is_ascii_alphanumeric() || matches!(character, '_' | '-' | '.'))
+        });
+        if !valid_boundary {
+            cursor = start + scheme.len();
+            continue;
+        }
+        let mut end = start + scheme.len();
+        while end < lower.len() {
+            let character = lower[end..].chars().next().unwrap_or_default();
+            if character.is_whitespace()
+                || matches!(
+                    character,
+                    '\'' | '"' | '`' | ')' | '}' | ']' | '>' | ',' | ';'
+                )
+            {
+                break;
+            }
+            end += character.len_utf8();
+        }
+        if end > start {
+            ranges.push((start, end));
+        }
+        cursor = end.max(start + scheme.len());
+    }
+    ranges
+}
+
+fn mask_external_urls(text: &str) -> String {
+    let mut bytes = text.as_bytes().to_vec();
+    for (start, end) in external_url_ranges(text) {
+        for byte in &mut bytes[start..end] {
+            if !matches!(*byte, b'\n' | b'\r') {
+                *byte = b' ';
+            }
+        }
+    }
+    String::from_utf8(bytes).unwrap_or_else(|_| text.to_string())
+}
+
+fn is_test_fixture_path(path: &str) -> bool {
+    let normalized = path.replace('\\', "/").to_ascii_lowercase();
+    let components = normalized.split('/').collect::<Vec<_>>();
+    components.iter().any(|component| {
+        matches!(
+            *component,
+            "test" | "tests" | "__tests__" | "fixture" | "fixtures" | "__fixtures__"
+        )
+    }) || normalized.rsplit('/').next().is_some_and(|name| {
+        [".test.", ".spec.", ".fixture.", ".fixtures."]
+            .iter()
+            .any(|marker| name.contains(marker))
+    })
+}
+
+fn is_explicit_asset_reference_context(text: &str, offset: usize) -> bool {
+    let line_start = text[..offset.min(text.len())]
+        .rfind('\n')
+        .map_or(0, |index| index + 1);
+    let line_end = text[offset.min(text.len())..]
+        .find('\n')
+        .map_or(text.len(), |index| offset.min(text.len()) + index);
+    let line = text
+        .get(line_start..line_end)
+        .unwrap_or_default()
+        .to_ascii_lowercase();
+    let local_offset = offset.saturating_sub(line_start).min(line.len());
+    let prefix = &line[..local_offset];
+    let markers = [
+        "import ",
+        "import(",
+        "require(",
+        "require.context",
+        "new url(",
+        "url(",
+        "src=",
+        "fetch(",
+        "readfile(",
+        "glob(",
+        "glob.sync",
+        "include_bytes!(",
+    ];
+    markers.iter().any(|marker| {
+        prefix.rfind(marker).is_some_and(|marker_start| {
+            let tail = &prefix[marker_start + marker.len()..];
+            !tail.contains([')', '}', ';'])
+        })
+    })
+}
+
+fn assigned_filename_variables(text: &str, filename: &str) -> BTreeSet<String> {
+    let lower = strip_code_comments(text).to_lowercase();
+    let external_urls = external_url_ranges(&lower);
+    let needle = filename.to_lowercase();
+    let mut variables = BTreeSet::new();
+    if needle.is_empty() {
+        return variables;
+    }
+    for (offset, _) in lower.match_indices(&needle) {
+        if external_urls
+            .iter()
+            .any(|(start, end)| offset < *end && offset + needle.len() > *start)
+        {
+            continue;
+        }
+        let line_start = lower[..offset].rfind('\n').map_or(0, |index| index + 1);
+        let prefix = lower[line_start..offset].trim_start();
+        let Some(declaration) = ["const ", "let ", "var "]
+            .iter()
+            .find_map(|keyword| prefix.strip_prefix(keyword))
+        else {
+            continue;
+        };
+        let identifier = declaration
+            .split(|character: char| {
+                !(character == '_' || character == '$' || character.is_ascii_alphanumeric())
+            })
+            .next()
+            .unwrap_or_default();
+        if is_identifier(identifier) {
+            variables.insert(identifier.to_string());
+        }
+    }
+    variables
+}
+
+fn is_test_assertion_use(text: &str, offset: usize) -> bool {
+    let line_start = text[..offset.min(text.len())]
+        .rfind('\n')
+        .map_or(0, |index| index + 1);
+    let prefix = &text[line_start..offset.min(text.len())];
+    let Some(open) = prefix.rfind('(') else {
+        return false;
+    };
+    if prefix.rfind(')').is_some_and(|close| close > open) {
+        return false;
+    }
+    let callee = prefix[..open]
+        .trim_end()
+        .chars()
+        .rev()
+        .take_while(|character| {
+            character.is_ascii_alphanumeric() || matches!(character, '_' | '$' | '.' | '!')
+        })
+        .collect::<String>()
+        .chars()
+        .rev()
+        .collect::<String>();
+    let name = callee
+        .rsplit('.')
+        .next()
+        .unwrap_or_default()
+        .trim_end_matches('!');
+    matches!(
+        name,
+        "expect"
+            | "assert"
+            | "assert_eq"
+            | "assert_ne"
+            | "assert_matches"
+            | "equal"
+            | "strictEqual"
+            | "deepEqual"
+            | "toBe"
+            | "toEqual"
+            | "toContain"
+            | "toMatch"
+            | "toThrow"
+            | "toBeDefined"
+            | "toBeTruthy"
+            | "toBeFalsy"
+            | "toHaveLength"
+    )
+}
+
+fn has_non_assertion_test_variable_use(text: &str, variable: &str) -> bool {
+    let lower = strip_code_comments(text).to_lowercase();
+    let variable = variable.to_lowercase();
+    for (offset, _) in lower.match_indices(&variable) {
+        let before = lower[..offset].chars().next_back();
+        let after = lower[offset + variable.len()..].chars().next();
+        if before.is_some_and(|character| {
+            character == '_' || character == '$' || character.is_ascii_alphanumeric()
+        }) || after.is_some_and(|character| {
+            character == '_' || character == '$' || character.is_ascii_alphanumeric()
+        }) {
+            continue;
+        }
+        let line_start = lower[..offset].rfind('\n').map_or(0, |index| index + 1);
+        let prefix = lower[line_start..offset].trim_end();
+        if ["const", "let", "var"]
+            .iter()
+            .any(|keyword| prefix == *keyword)
+        {
+            continue;
+        }
+        if !is_test_assertion_use(&lower, offset) {
+            return true;
+        }
+    }
+    false
+}
+
 fn collect_literal_references(
     path: &str,
     text: &str,
     literals: &BTreeSet<String>,
 ) -> Result<Vec<AssetDeletionReference>, String> {
-    let lower = text.to_lowercase();
+    let lower = strip_code_comments(text).to_lowercase();
+    let external_urls = external_url_ranges(&lower);
+    let test_fixture = is_test_fixture_path(path);
     let mut output = Vec::new();
     for literal in literals {
         let needle = literal.to_lowercase();
@@ -2388,6 +2605,16 @@ fn collect_literal_references(
             continue;
         }
         for (offset, _) in lower.match_indices(&needle) {
+            if external_urls
+                .iter()
+                .any(|(start, end)| offset < *end && offset + needle.len() > *start)
+            {
+                continue;
+            }
+            // Filename mentions in test fixtures are data unless used by an asset-loading expression.
+            if test_fixture && !is_explicit_asset_reference_context(&lower, offset) {
+                continue;
+            }
             if output.len() >= MAX_DELETION_PLAN_REFERENCES {
                 return Err(format!("`{path}` excede o limite de referências para a prévia; a exclusão completa foi bloqueada."));
             }
@@ -2688,6 +2915,13 @@ fn has_possible_dynamic_asset_reference(
     filename: &str,
 ) -> bool {
     let lower_filename = filename.to_lowercase();
+    if is_test_fixture_path(source_path)
+        && assigned_filename_variables(text, filename)
+            .iter()
+            .any(|variable| has_non_assertion_test_variable_use(text, variable))
+    {
+        return true;
+    }
     let markers = [
         "import.meta.glob",
         "import(",
@@ -2701,7 +2935,9 @@ fn has_possible_dynamic_asset_reference(
     for marker in markers {
         for arguments in dynamic_call_arguments(text, marker) {
             let arguments = strip_code_comments(arguments);
-            let lower_arguments = arguments.to_lowercase().replace('\\', "/");
+            let lower_arguments = mask_external_urls(&arguments)
+                .to_lowercase()
+                .replace('\\', "/");
             if !lower_filename.is_empty() && lower_arguments.contains(&lower_filename) {
                 return true;
             }
@@ -3837,73 +4073,134 @@ fn safe_worktree_file(
 
 pub(super) fn validate_visual_asset_selection(
     worktree_directory: &str,
-    selection: Option<&ProjectVisualAssetSelectionInput>,
+    selections: &[ProjectVisualAssetSelectionInput],
     attachments: &[ChatAttachmentInput],
 ) -> Result<(), String> {
-    let Some(selection) = selection else {
-        return Ok(());
-    };
-    if !valid_reference_id(&selection.attachment_id)
-        || !valid_hash(&selection.asset_id)
-        || selection.sha256 != selection.asset_id
-        || !valid_relative_export_path(&selection.relative_path)
-        || selection.path.is_empty()
-        || selection.path.len() > 32_768
-        || selection.path.chars().any(char::is_control)
-    {
-        return Err("Os metadados da imagem escolhida para o projeto são inválidos.".into());
-    }
-    let matches = attachments
-        .iter()
-        .filter(|attachment| {
-            attachment.id == selection.attachment_id
-                && attachment.asset_id.as_deref() == Some(selection.asset_id.as_str())
-                && attachment.role.as_deref() == Some("reference")
-                && attachment.usage.as_deref() == Some("visual_reference")
-        })
-        .collect::<Vec<_>>();
-    if matches.len() != 1 {
-        return Err(
-            "A imagem escolhida não corresponde a um anexo visual único enviado ao agente.".into(),
-        );
-    }
-    let (_, _, role, asset_id, usage, _, attachment_bytes) =
-        super::validated_attachment_file((*matches[0]).clone())?;
-    if role.as_deref() != Some("reference")
-        || usage.as_deref() != Some("visual_reference")
-        || asset_id.as_deref() != Some(selection.asset_id.as_str())
-        || digest(&attachment_bytes) != selection.sha256
-    {
-        return Err("Os bytes do anexo enviado não correspondem ao asset escolhido.".into());
-    }
-    let (worktree_path, project_directory) =
-        super::project_environment::project_worktree_or_plain_directory(worktree_directory)?;
-    let worktree_root = PathBuf::from(worktree_path).canonicalize().map_err(|_| {
-        "A raiz da worktree não pôde ser normalizada para validar a imagem escolhida.".to_string()
-    })?;
-    let project_root = PathBuf::from(project_directory)
-        .canonicalize()
-        .map_err(|_| {
-            "A pasta do projeto não pôde ser normalizada para validar a imagem escolhida."
+    let mut selected_ids = std::collections::HashSet::new();
+    for selection in selections {
+        if !valid_reference_id(&selection.attachment_id)
+            || !valid_hash(&selection.asset_id)
+            || selection.sha256 != selection.asset_id
+            || !valid_relative_export_path(&selection.relative_path)
+            || selection.path.is_empty()
+            || selection.path.len() > 32_768
+            || selection.path.chars().any(char::is_control)
+            || !selected_ids.insert(selection.attachment_id.as_str())
+        {
+            return Err(
+                "Os metadados das imagens escolhidas para o projeto são inválidos ou duplicados."
+                    .into(),
+            );
+        }
+        let matches = attachments
+            .iter()
+            .filter(|attachment| {
+                attachment.id == selection.attachment_id
+                    && attachment.asset_id.as_deref() == Some(selection.asset_id.as_str())
+                    && attachment.role.as_deref() == Some("reference")
+                    && attachment.usage.as_deref() == Some("visual_reference")
+            })
+            .collect::<Vec<_>>();
+        if matches.len() != 1 {
+            return Err(
+                "A imagem escolhida não corresponde a um anexo visual único enviado ao agente."
+                    .into(),
+            );
+        }
+        let (_, _, role, asset_id, usage, _, attachment_bytes) =
+            super::validated_attachment_file((*matches[0]).clone())?;
+        if role.as_deref() != Some("reference")
+            || usage.as_deref() != Some("visual_reference")
+            || asset_id.as_deref() != Some(selection.asset_id.as_str())
+            || digest(&attachment_bytes) != selection.sha256
+        {
+            return Err("Os bytes do anexo enviado não correspondem ao asset escolhido.".into());
+        }
+        let (worktree_path, project_directory) =
+            super::project_environment::project_worktree_or_plain_directory(worktree_directory)?;
+        let worktree_root = PathBuf::from(worktree_path).canonicalize().map_err(|_| {
+            "A raiz da worktree não pôde ser normalizada para validar a imagem escolhida."
                 .to_string()
         })?;
-    if !project_root.starts_with(&worktree_root) {
-        return Err("A pasta do projeto está fora da worktree ativa.".into());
+        let project_root = PathBuf::from(project_directory)
+            .canonicalize()
+            .map_err(|_| {
+                "A pasta do projeto não pôde ser normalizada para validar a imagem escolhida."
+                    .to_string()
+            })?;
+        if !project_root.starts_with(&worktree_root) {
+            return Err("A pasta do projeto está fora da worktree ativa.".into());
+        }
+        let expected_path = safe_worktree_file(&project_root, &selection.relative_path, false)?;
+        let declared_path = PathBuf::from(&selection.path).canonicalize().map_err(|_| {
+            "O caminho absoluto do asset não está disponível na worktree ativa.".to_string()
+        })?;
+        if declared_path != expected_path || !declared_path.starts_with(&worktree_root) {
+            return Err(
+                "O caminho absoluto recebido não corresponde ao caminho relativo e à worktree ativa."
+                    .into(),
+            );
+        }
+        let file_bytes = fs::read(&declared_path).map_err(|_| {
+            "Não foi possível reler a cópia escolhida na worktree ativa.".to_string()
+        })?;
+        if digest(&file_bytes) != selection.sha256 || file_bytes != attachment_bytes {
+            return Err(
+                "A cópia da worktree mudou ou difere dos bytes enviados ao agente; o envio visual foi bloqueado."
+                    .into(),
+            );
+        }
     }
-    let expected_path = safe_worktree_file(&project_root, &selection.relative_path, false)?;
-    let declared_path = PathBuf::from(&selection.path).canonicalize().map_err(|_| {
-        "O caminho absoluto do asset não está disponível na worktree ativa.".to_string()
+    Ok(())
+}
+
+pub(super) fn validate_visual_asset_staging(
+    staging_directory: &Path,
+    selections: &[ProjectVisualAssetSelectionInput],
+    attachments: &[ChatAttachmentInput],
+) -> Result<(), String> {
+    let root = staging_directory.canonicalize().map_err(|_| {
+        "O staging visual não pôde ser normalizado para validar os assets selecionados.".to_string()
     })?;
-    if declared_path != expected_path || !declared_path.starts_with(&worktree_root) {
-        return Err(
-            "O caminho absoluto recebido não corresponde ao caminho relativo e à worktree ativa."
-                .into(),
-        );
-    }
-    let file_bytes = fs::read(&declared_path)
-        .map_err(|_| "Não foi possível reler a cópia escolhida na worktree ativa.".to_string())?;
-    if digest(&file_bytes) != selection.sha256 || file_bytes != attachment_bytes {
-        return Err("A cópia da worktree mudou ou difere dos bytes enviados ao agente; o envio visual foi bloqueado.".into());
+    let mut selected_ids = std::collections::HashSet::new();
+    for selection in selections {
+        if !valid_reference_id(&selection.attachment_id)
+            || !valid_hash(&selection.asset_id)
+            || selection.sha256 != selection.asset_id
+            || !selected_ids.insert(selection.attachment_id.as_str())
+        {
+            return Err("A seleção de assets no staging é inválida ou duplicada.".into());
+        }
+        let matching = attachments
+            .iter()
+            .filter(|attachment| {
+                attachment.id == selection.attachment_id
+                    && attachment.asset_id.as_deref() == Some(selection.asset_id.as_str())
+                    && attachment.role.as_deref() == Some("reference")
+                    && attachment.usage.as_deref() == Some("visual_reference")
+            })
+            .collect::<Vec<_>>();
+        if matching.len() != 1 {
+            return Err("O asset selecionado não corresponde a um anexo único no staging.".into());
+        }
+        let (_, _, _, asset_id, _, _, original_bytes) =
+            super::validated_attachment_file((*matching[0]).clone())?;
+        let path = safe_worktree_file(&root, &selection.relative_path, false)?;
+        let staged_bytes = fs::read(&path).map_err(|_| {
+            format!(
+                "O original selecionado `{}` não pôde ser lido no staging.",
+                selection.relative_path
+            )
+        })?;
+        if asset_id.as_deref() != Some(selection.asset_id.as_str())
+            || digest(&staged_bytes) != selection.sha256
+            || staged_bytes != original_bytes
+        {
+            return Err(format!(
+                "O original `{}` não preservou seu SHA-256 no staging; a execução foi bloqueada.",
+                selection.relative_path
+            ));
+        }
     }
     Ok(())
 }
@@ -5507,6 +5804,133 @@ await QRCode.toFile(path.join(tmpDir, 'youdj-dev-room-qr.png'), url, { width: 36
     }
 
     #[test]
+    fn external_example_image_url_in_test_fixture_does_not_count_as_worktree_asset_reference() {
+        let worktree = TempDir::new();
+        let image_directory = worktree.0.join("src/assets");
+        let tests_directory = worktree.0.join("tests");
+        fs::create_dir_all(&image_directory).unwrap();
+        fs::create_dir_all(&tests_directory).unwrap();
+        let image = b"\x89PNG\r\n\x1a\nselected-image";
+        let asset_id = digest(image);
+        let image_path = image_directory.join("image.png");
+        fs::write(&image_path, image).unwrap();
+        let fixture_path = tests_directory.join("asset-reference.test.ts");
+        let fixture = "const fixtureUrl = 'https://example.com/image.png';\nconst fixturePath = '../src/assets/image.png';\nconst fixtureName = 'image.png';\nfetch('https://example.com/image.png');\nexpect(fixturePath).toBe('../src/assets/image.png');\nexpect(fixtureName).toBe('image.png');\n";
+        fs::write(&fixture_path, fixture).unwrap();
+
+        let (entries, mut blockers) = scan_worktree_files(&worktree.0).unwrap();
+        let (copies, candidate_paths) =
+            find_exact_asset_copies(&entries, &asset_id, image.len(), &mut blockers);
+        let literals = BTreeSet::from([
+            asset_id,
+            "image.png".to_string(),
+            "src/assets/image.png".to_string(),
+        ]);
+        let (operations, references) = worktree_scan_text_files(
+            &worktree.0,
+            &entries,
+            "image.png",
+            &candidate_paths,
+            &BTreeSet::new(),
+            &literals,
+            &mut blockers,
+        );
+
+        assert_eq!(copies.len(), 1);
+        assert!(operations.is_empty());
+        assert!(references.is_empty());
+        assert!(blockers.is_empty(), "{blockers:?}");
+        assert_eq!(fs::read(image_path).unwrap(), image);
+        assert_eq!(fs::read_to_string(fixture_path).unwrap(), fixture);
+    }
+
+    #[test]
+    fn local_dynamic_image_fetch_remains_a_deletion_blocker() {
+        let worktree = TempDir::new();
+        let public_assets = worktree.0.join("public/assets");
+        let source_directory = worktree.0.join("src");
+        fs::create_dir_all(&public_assets).unwrap();
+        fs::create_dir_all(&source_directory).unwrap();
+        let image = b"\x89PNG\r\n\x1a\nselected-image";
+        let asset_id = digest(image);
+        let image_path = public_assets.join("image.png");
+        fs::write(&image_path, image).unwrap();
+        fs::write(
+            source_directory.join("image-loader.ts"),
+            "export const loadImage = () => fetch('/assets/image.png');\n",
+        )
+        .unwrap();
+
+        let (entries, mut blockers) = scan_worktree_files(&worktree.0).unwrap();
+        let (copies, candidate_paths) =
+            find_exact_asset_copies(&entries, &asset_id, image.len(), &mut blockers);
+        let literals = BTreeSet::from([
+            asset_id,
+            "image.png".to_string(),
+            "public/assets/image.png".to_string(),
+        ]);
+        let (operations, _) = worktree_scan_text_files(
+            &worktree.0,
+            &entries,
+            "image.png",
+            &candidate_paths,
+            &BTreeSet::new(),
+            &literals,
+            &mut blockers,
+        );
+
+        assert_eq!(copies.len(), 1);
+        assert!(operations.is_empty());
+        assert!(blockers
+            .iter()
+            .any(|blocker| blocker.contains("carregamento dinâmico")));
+        assert_eq!(fs::read(image_path).unwrap(), image);
+    }
+
+    #[test]
+    fn test_fixture_filename_used_by_unparsed_loader_remains_a_deletion_blocker() {
+        let worktree = TempDir::new();
+        let image_directory = worktree.0.join("src/assets");
+        let tests_directory = worktree.0.join("tests");
+        fs::create_dir_all(&image_directory).unwrap();
+        fs::create_dir_all(&tests_directory).unwrap();
+        let image = b"\x89PNG\r\n\x1a\nselected-image";
+        let asset_id = digest(image);
+        let image_path = image_directory.join("image.png");
+        fs::write(&image_path, image).unwrap();
+        fs::write(
+            tests_directory.join("image-loader.test.ts"),
+            "const fixturePath = '../src/assets/image.png';\nloadImage(fixturePath);\n",
+        )
+        .unwrap();
+
+        let (entries, mut blockers) = scan_worktree_files(&worktree.0).unwrap();
+        let (copies, candidate_paths) =
+            find_exact_asset_copies(&entries, &asset_id, image.len(), &mut blockers);
+        let literals = BTreeSet::from([
+            asset_id,
+            "image.png".to_string(),
+            "src/assets/image.png".to_string(),
+        ]);
+        let (operations, _) = worktree_scan_text_files(
+            &worktree.0,
+            &entries,
+            "image.png",
+            &candidate_paths,
+            &BTreeSet::new(),
+            &literals,
+            &mut blockers,
+        );
+
+        assert_eq!(copies.len(), 1);
+        assert!(operations.is_empty());
+        assert!(blockers
+            .iter()
+            .any(|blocker| blocker.contains("carregamento dinâmico")));
+        assert_eq!(fs::read(image_path).unwrap(), image);
+    }
+
+    #[test]
     fn visual_send_metadata_is_bound_to_the_exact_attachment_and_current_worktree_file() {
         let worktree = TempDir::new();
         let assets = worktree.0.join("src/assets");
@@ -5546,36 +5970,101 @@ await QRCode.toFile(path.join(tmpDir, 'youdj-dev-room-qr.png'), url, { width: 36
 
         validate_visual_asset_selection(
             worktree.0.to_str().unwrap(),
-            Some(&selection),
+            &[selection.clone()],
             &[attachment.clone()],
         )
         .unwrap();
         assert!(validate_visual_asset_selection(
             worktree.0.to_str().unwrap(),
-            Some(&selection),
+            &[selection.clone()],
             &[]
         )
         .is_err());
         assert!(validate_visual_asset_selection(
             worktree.0.to_str().unwrap(),
-            Some(&ProjectVisualAssetSelectionInput {
+            &[ProjectVisualAssetSelectionInput {
                 path: worktree
                     .0
                     .join("src/assets/other.png")
                     .to_string_lossy()
                     .into_owned(),
                 ..selection.clone()
-            }),
+            }],
             &[attachment.clone()]
         )
         .is_err());
         fs::write(&path, b"\x89PNG\r\n\x1a\nchanged-image").unwrap();
         assert!(validate_visual_asset_selection(
             worktree.0.to_str().unwrap(),
-            Some(&selection),
+            &[selection],
             &[attachment]
         )
         .is_err());
+    }
+
+    #[test]
+    fn copied_visual_staging_preserves_every_selected_original_sha256() {
+        let staging = TempDir::new();
+        fs::create_dir_all(staging.0.join("assets")).unwrap();
+        let assets = [
+            (
+                "header",
+                "header.png",
+                "assets/header.png",
+                b"\x89PNG\r\n\x1a\nheader original".as_slice(),
+            ),
+            (
+                "player",
+                "player.png",
+                "assets/player.png",
+                b"\x89PNG\r\n\x1a\nplayer original".as_slice(),
+            ),
+        ];
+        let attachments = assets
+            .iter()
+            .map(|(id, filename, relative, bytes)| {
+                fs::write(staging.0.join(relative), bytes).unwrap();
+                ChatAttachmentInput {
+                    id: format!("attachment-{id}"),
+                    filename: (*filename).into(),
+                    mime: "image/png".into(),
+                    size: bytes.len(),
+                    data_url: format!(
+                        "data:image/png;base64,{}",
+                        base64::engine::general_purpose::STANDARD.encode(bytes)
+                    ),
+                    role: Some("reference".into()),
+                    asset_id: Some(digest(bytes)),
+                    usage: Some("visual_reference".into()),
+                    reference_label: None,
+                }
+            })
+            .collect::<Vec<_>>();
+        let selections = assets
+            .iter()
+            .zip(&attachments)
+            .map(
+                |((_, _, relative, bytes), attachment)| ProjectVisualAssetSelectionInput {
+                    attachment_id: attachment.id.clone(),
+                    asset_id: digest(bytes),
+                    sha256: digest(bytes),
+                    path: format!("C:/repo/{relative}"),
+                    relative_path: (*relative).into(),
+                },
+            )
+            .collect::<Vec<_>>();
+
+        validate_visual_asset_staging(&staging.0, &selections, &attachments).unwrap();
+        fs::write(
+            staging.0.join("assets/player.png"),
+            b"\x89PNG\r\n\x1a\nregenerated",
+        )
+        .unwrap();
+        assert!(
+            validate_visual_asset_staging(&staging.0, &selections, &attachments)
+                .unwrap_err()
+                .contains("player.png")
+        );
     }
 
     #[test]

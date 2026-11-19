@@ -2,7 +2,8 @@
 import { cleanup, fireEvent, render, screen, waitFor } from '@testing-library/react';
 import { afterEach, describe, expect, it, vi } from 'vitest';
 import { ActivityPanel, ActivityTaskLabelContext } from './ActivityPanel';
-import type { SessionActivity } from '../types';
+import { WorkspaceSectionContext } from './WorkspaceSectionContext';
+import type { SessionActivity, SessionExecutionStatus } from '../types';
 import { taskConclusionsFromHistory } from '../services/task-conclusions';
 
 const pendingPermission: SessionActivity = {
@@ -20,6 +21,131 @@ const pendingPermission: SessionActivity = {
 describe('painel de atividades reais', () => {
   afterEach(() => cleanup());
 
+  const chatWorkspaceContext = {
+    section: 'chat' as const,
+    mirror: null,
+    portraitUrl: null,
+    mirrorLoading: false,
+    mirrorError: null,
+    personalConnection: 'connected' as const,
+    navigate: vi.fn(),
+    refreshMirror: vi.fn(),
+    openMirrorControls: vi.fn(),
+  };
+
+  function dashboardPanel(sessionId: string, activities: SessionActivity[], status: SessionExecutionStatus) {
+    return <WorkspaceSectionContext.Provider value={chatWorkspaceContext}>
+      <div className="workspace workspace--dashboard">
+        <ActivityPanel activities={activities} conclusions={[]} status={status} activeSessionId={sessionId}
+          permissionBusyId={null} onPermissionResponse={vi.fn()} connection="connected"
+          streamConnection="connected" lastEvent={null} technicalError={null} />
+      </div>
+    </WorkspaceSectionContext.Provider>;
+  }
+
+  it('recolhe só a apresentação, mantém o estado atual e recebe atualizações ao trocar de sessão', () => {
+    const nextActivity: SessionActivity = {
+      ...pendingPermission, id: 'tool:session_b', sessionId: 'ses_session_b', title: 'Operação da sessão B',
+      status: 'running', permissionId: undefined, permission: undefined, patterns: [],
+    };
+    const view = render(dashboardPanel('ses_fixture', [pendingPermission], 'awaiting_authorization'));
+    const workspace = view.container.querySelector('.workspace--dashboard') as HTMLElement;
+    fireEvent.click(screen.getByRole('button', { name: 'Recolher Logs / Terminal' }));
+
+    expect(screen.getByRole('button', { name: 'Expandir Logs / Terminal' }).getAttribute('aria-expanded')).toBe('false');
+    expect(view.container.querySelector('.activity-panel__dashboard-heading .activity-live')?.textContent).toContain('Aguardando autorização');
+    expect((view.container.querySelector('.activity-panel__expanded-content') as HTMLElement).hidden).toBe(true);
+    expect(view.container.querySelector('.activity-item__summary strong')?.textContent).toBe('Aguardando autorização');
+    expect(workspace.style.getPropertyValue('--chat-dashboard-logs-row-height')).toBe('auto');
+    expect(workspace.classList.contains('workspace--dashboard-logs-collapsed')).toBe(true);
+
+    view.rerender(dashboardPanel('ses_session_b', [nextActivity], 'running_tool'));
+    expect(screen.getByRole('button', { name: 'Expandir Logs / Terminal' }).getAttribute('aria-expanded')).toBe('false');
+    expect(screen.getByText('Executando ferramenta')).toBeTruthy();
+    expect(view.container.querySelector('.activity-item__summary strong')?.textContent).toBe('Operação da sessão B');
+    view.rerender(dashboardPanel('ses_fixture', [pendingPermission], 'awaiting_authorization'));
+    expect(screen.getByRole('button', { name: 'Expandir Logs / Terminal' })).toBeTruthy();
+  });
+
+  it('prioriza a pergunta Forms no mobile sem impedir a expansão manual dos logs', () => {
+    const originalWidth = window.innerWidth;
+    Object.defineProperty(window, 'innerWidth', { configurable: true, value: 430 });
+    try {
+      const question: SessionActivity = {
+        id: 'form:frm_mobile', sessionId: 'ses_fixture', kind: 'tool', title: 'Pergunta pendente',
+        status: 'waiting', timestamp: 1_700_000_000_000, tool: 'question', formId: 'frm_mobile',
+      };
+      const view = render(dashboardPanel('ses_fixture', [question], 'awaiting_input'));
+      const workspace = view.container.querySelector('.workspace--dashboard') as HTMLElement;
+
+      expect(screen.getByRole('button', { name: 'Expandir Logs / Terminal' }).getAttribute('aria-expanded')).toBe('false');
+      expect(workspace.classList.contains('workspace--dashboard-logs-collapsed')).toBe(true);
+
+      fireEvent.click(screen.getByRole('button', { name: 'Expandir Logs / Terminal' }));
+      expect(screen.getByRole('button', { name: 'Recolher Logs / Terminal' }).getAttribute('aria-expanded')).toBe('true');
+      view.unmount();
+    } finally {
+      Object.defineProperty(window, 'innerWidth', { configurable: true, value: originalWidth });
+    }
+  });
+
+  it('redimensiona pela alça acessível e mantém a altura ao alternar sessões e recolher', () => {
+    const view = render(dashboardPanel('ses_fixture', [], 'idle'));
+    const workspace = view.container.querySelector('.workspace--dashboard') as HTMLElement;
+    const handle = screen.getByRole('separator', { name: 'Redimensionar altura de Logs / Terminal' });
+    const initialHeight = Number(handle.getAttribute('aria-valuenow'));
+    fireEvent.keyDown(handle, { key: 'ArrowDown' });
+    const resizedHeight = Number(screen.getByRole('separator', { name: 'Redimensionar altura de Logs / Terminal' }).getAttribute('aria-valuenow'));
+    expect(resizedHeight).toBeLessThan(initialHeight);
+    expect(workspace.style.getPropertyValue('--chat-dashboard-logs-row-height')).toBe(`${resizedHeight}px`);
+    const resizeHandle = screen.getByRole('separator', { name: 'Redimensionar altura de Logs / Terminal' });
+    const pointerEvent = (type: string, clientY: number) => {
+      const event = new Event(type, { bubbles: true, cancelable: true });
+      Object.defineProperties(event, { pointerId: { value: 7 }, clientY: { value: clientY } });
+      return event;
+    };
+    fireEvent(resizeHandle, pointerEvent('pointerdown', 200));
+    fireEvent(window, pointerEvent('pointermove', 180));
+    fireEvent(window, pointerEvent('pointerup', 180));
+    const draggedHeight = Number(screen.getByRole('separator', { name: 'Redimensionar altura de Logs / Terminal' }).getAttribute('aria-valuenow'));
+    expect(draggedHeight).toBeGreaterThan(resizedHeight);
+
+    view.rerender(dashboardPanel('ses_session_b', [], 'idle'));
+    expect(screen.getByRole('separator', { name: 'Redimensionar altura de Logs / Terminal' }).getAttribute('aria-valuenow')).toBe(String(draggedHeight));
+    fireEvent.click(screen.getByRole('button', { name: 'Recolher Logs / Terminal' }));
+    expect(workspace.style.getPropertyValue('--chat-dashboard-logs-row-height')).toBe('auto');
+    fireEvent.click(screen.getByRole('button', { name: 'Expandir Logs / Terminal' }));
+    expect(workspace.style.getPropertyValue('--chat-dashboard-logs-row-height')).toBe(`${draggedHeight}px`);
+    expect(workspace.classList.contains('workspace--dashboard-logs-collapsed')).toBe(false);
+  });
+
+  it('limita o resize à altura disponível em janelas baixas', () => {
+    const originalWidth = window.innerWidth;
+    const originalHeight = window.innerHeight;
+    try {
+      for (const [width, expectedMax] of [[1480, 177], [900, 152]] as const) {
+        Object.defineProperty(window, 'innerWidth', { configurable: true, value: width });
+        Object.defineProperty(window, 'innerHeight', { configurable: true, value: 600 });
+        const view = render(dashboardPanel('ses_fixture', [], 'idle'));
+        const workspace = view.container.querySelector('.workspace--dashboard') as HTMLElement;
+        Object.defineProperty(workspace, 'clientHeight', { configurable: true, value: 532 });
+        workspace.style.padding = '10px';
+        workspace.style.rowGap = '10px';
+        const handle = screen.getByRole('separator', { name: 'Redimensionar altura de Logs / Terminal' });
+        fireEvent.keyDown(handle, { key: 'ArrowUp' });
+        const resizedHandle = screen.getByRole('separator', { name: 'Redimensionar altura de Logs / Terminal' });
+        const maxHeight = Number(resizedHandle.getAttribute('aria-valuemax'));
+        expect(maxHeight).toBe(expectedMax);
+        expect(Number(resizedHandle.getAttribute('aria-valuenow'))).toBe(maxHeight);
+        expect(workspace.style.getPropertyValue('--chat-dashboard-logs-row-height')).toBe(`${maxHeight}px`);
+        view.unmount();
+      }
+    } finally {
+      Object.defineProperty(window, 'innerWidth', { configurable: true, value: originalWidth });
+      Object.defineProperty(window, 'innerHeight', { configurable: true, value: originalHeight });
+    }
+  });
+
   it('expande detalhes de autorização e envia escolha explícita uma vez', async () => {
     const onPermissionResponse = vi.fn().mockResolvedValue(undefined);
     render(<ActivityPanel activities={[pendingPermission]} conclusions={[]} status="awaiting_authorization" activeSessionId="ses_fixture" permissionBusyId={null} onPermissionResponse={onPermissionResponse} connection="connected" streamConnection="connected" lastEvent={{ eventType: 'session.tool.called', timestamp: 1_700_000_001_000 }} technicalError={null} />);
@@ -36,7 +162,7 @@ describe('painel de atividades reais', () => {
       tool: 'question', detail: '{\n  "questions": [{ "question": "Qual tela prefere?", "options": [{ "label": "Compacta" }, { "label": "Ampla" }] }]\n}',
     };
     render(<ActivityPanel activities={[question]} conclusions={[]} status="running_tool" activeSessionId="ses_question" permissionBusyId={null} onPermissionResponse={vi.fn()} connection="connected" streamConnection="connected" lastEvent={null} technicalError={null} />);
-    expect(screen.getByText(/não publica API oficial para responder diretamente/)).toBeTruthy();
+    expect(screen.getByText(/não possui um formulário Forms associado/)).toBeTruthy();
     expect(screen.getByText(/Qual tela prefere\?/)).toBeTruthy();
     expect(screen.getByText(/Compacta/)).toBeTruthy();
     expect(screen.getByText(/Ampla/)).toBeTruthy();
@@ -52,7 +178,7 @@ describe('painel de atividades reais', () => {
     };
     render(<ActivityPanel activities={[question]} conclusions={[]} status="running_tool" activeSessionId="ses_question" permissionBusyId={null} onPermissionResponse={vi.fn()} connection="connected" streamConnection="connected" lastEvent={null} technicalError={null} />);
 
-    expect(screen.getByText(/não publica API oficial para responder diretamente/)).toBeTruthy();
+    expect(screen.getByText(/não possui um formulário Forms associado/)).toBeTruthy();
     expect(screen.getByText(/Qual tela prefere\?/)).toBeTruthy();
     expect(screen.getByText(/Compacta/)).toBeTruthy();
     expect(screen.getByText(/Ampla/)).toBeTruthy();

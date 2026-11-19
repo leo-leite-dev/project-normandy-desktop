@@ -44,6 +44,15 @@ describe('painel de prévia visual', () => {
     expect(onClose).toHaveBeenCalledOnce();
   });
 
+  it('explica quando a aplicação de uma imagem selecionada não foi comprovada e bloqueia aplicar', () => {
+    const partial = { ...preview, changesError: 'A imagem player.png não aparece nos arquivos de código alterados.' };
+    render(<VisualPreviewPanel preview={partial} history={[partial]} busy={false} canApply={false} onApply={vi.fn()} onAdjust={vi.fn()} onClose={vi.fn()} />);
+
+    expect(screen.getByRole('alert').textContent).toContain('Aplicação das imagens não comprovada');
+    expect(screen.getByText(/player\.png não aparece/)).toBeTruthy();
+    expect(screen.getByRole('button', { name: 'Aplicar mudanças' })).toHaveProperty('disabled', true);
+  });
+
   it('não exibe fallback e informa falha de renderização com diagnóstico sem habilitar aprovação', () => {
     const failedPreview = { ...preview, screenshotDataUrl: '', screenshotKind: 'unavailable' as const, screenshotError: 'Overlay de erro vite-error-overlay presente na página. import missing component.' };
     render(<VisualPreviewPanel preview={failedPreview} history={[failedPreview]} busy={false} canApply={false} onApply={vi.fn()} onAdjust={vi.fn()} onClose={vi.fn()} />);

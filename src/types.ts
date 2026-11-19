@@ -1,3 +1,5 @@
+import type { OpenCodePendingForm } from './services/opencode-forms';
+
 export type ConnectionState = 'checking' | 'connected' | 'disconnected' | 'error' | 'web_preview';
 
 export interface OpenCodeHealth {
@@ -5,6 +7,7 @@ export interface OpenCodeHealth {
   version: string;
   endpoint: string;
   otherInstanceDetected: boolean;
+  formsSupported: boolean;
 }
 
 export interface StructuredPlanningSettings {
@@ -26,7 +29,7 @@ export interface OpenCodeSession {
   contextKey?: string;
 }
 
-export type OpenCodeSessionDisplayState = 'preparing' | 'checking_session' | 'running' | 'waiting_model' | 'running_tool' | 'testing' | 'awaiting_authorization' | 'processing' | 'cancelling' | 'reconnecting' | 'completed' | 'failed' | 'interrupted' | 'cancelled' | 'idle' | 'unknown';
+export type OpenCodeSessionDisplayState = 'preparing' | 'checking_session' | 'running' | 'waiting_model' | 'running_tool' | 'testing' | 'awaiting_authorization' | 'awaiting_input' | 'processing' | 'cancelling' | 'reconnecting' | 'completed' | 'failed' | 'interrupted' | 'cancelled' | 'idle' | 'unknown';
 
 export type InstructionContextState = 'confirmed' | 'unconfirmed' | 'error' | 'none';
 
@@ -276,6 +279,33 @@ export type ProjectAssetCategoryId = 'images' | 'audio' | 'video' | 'models' | '
 export interface ProjectWorktreeImageFile {
   image: ProjectWorktreeImage;
   dataUrl: string;
+}
+
+export type ProjectFileEntryKind = 'directory' | 'file' | 'symlink';
+export interface ProjectFileEntry {
+  name: string;
+  relativePath: string;
+  kind: ProjectFileEntryKind;
+  size: number;
+}
+export interface ProjectFileListing {
+  relativeDirectory: string;
+  entries: ProjectFileEntry[];
+}
+
+export interface ProjectPreviewImage {
+  filename: string;
+  relativePath: string;
+  mime: 'image/png' | 'image/jpeg' | 'image/webp';
+  size: number;
+  modifiedAt: number;
+}
+
+export interface ProjectPreviewImagesListing {
+  directory: string;
+  exists: boolean;
+  images: ProjectPreviewImage[];
+  warnings: string[];
 }
 
 export interface ProjectWorktree {
@@ -556,6 +586,9 @@ export interface ProjectVisualAnalysis {
   sources: ProjectVisualAnalysisSource[];
   response: string;
   modelId: string;
+  providerId?: string | null;
+  modelVariant?: string | null;
+  analysisSessionId?: string | null;
   elapsedMs: number;
   vulkanDevice: string;
   gpuLayers: string | null;
@@ -678,6 +711,8 @@ export interface SessionActivity {
   permissionId?: string;
   permission?: string;
   patterns?: string[];
+  formId?: string;
+  form?: OpenCodePendingForm;
 }
 
 export type ActivityDismissalKind = 'activity' | 'conclusion';
@@ -858,10 +893,12 @@ export interface OpenCodeRuntimeEvent {
   permissionId?: string;
   permission?: string;
   patterns?: string[];
+  formId?: string;
+  form?: OpenCodePendingForm;
   taskProgress?: TaskProgressStep[];
   taskProgressMode?: TaskProgressMode;
   taskProgressRequestId?: string;
   taskProgressTimingSource?: 'opencode_user_message' | 'desktop_request_start';
 }
 
-export type SessionExecutionStatus = 'idle' | 'preparing' | 'checking_session' | 'waiting_model' | 'running' | 'running_tool' | 'testing' | 'awaiting_authorization' | 'processing' | 'cancelling' | 'completed' | 'failed' | 'cancelled' | 'interrupted' | 'reconnecting';
+export type SessionExecutionStatus = 'idle' | 'preparing' | 'checking_session' | 'waiting_model' | 'running' | 'running_tool' | 'testing' | 'awaiting_authorization' | 'awaiting_input' | 'processing' | 'cancelling' | 'completed' | 'failed' | 'cancelled' | 'interrupted' | 'reconnecting';

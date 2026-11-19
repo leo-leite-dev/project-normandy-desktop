@@ -136,15 +136,15 @@ describe('disponibilização explícita de assets visuais na worktree', () => {
   it('seleciona por identidade explícita, não pelo nome, quando duas imagens diferentes estão anexadas', () => {
     const referenceOnly = reference('banner.png', 'a'.repeat(64), 'Logo alvo');
     const projectAsset = reference('banner.png', 'b'.repeat(64), 'Moodboard', 'use_in_project');
-    expect(selectVisualAssetsForExport([referenceOnly, projectAsset])).toEqual({ kind: 'selected', attachment: projectAsset });
+    expect(selectVisualAssetsForExport([referenceOnly, projectAsset])).toEqual({ kind: 'selected', attachments: [projectAsset] });
     const selection = selectVisualAssetsForExport([referenceOnly, projectAsset]);
-    expect(selection.kind === 'selected' && selection.attachment.assetId).toBe('b'.repeat(64));
+    expect(selection.kind === 'selected' && selection.attachments[0]?.assetId).toBe('b'.repeat(64));
   });
 
-  it('bloqueia múltiplas escolhas e identidades sem SHA-256 em vez de recorrer a outras imagens', () => {
+  it('permite várias escolhas explícitas e bloqueia identidades sem SHA-256', () => {
     const first = reference('same.png', 'c'.repeat(64), undefined, 'use_in_project');
     const second = reference('same.png', 'd'.repeat(64), undefined, 'use_in_project');
-    expect(selectVisualAssetsForExport([first, second])).toEqual({ kind: 'ambiguous', count: 2 });
+    expect(selectVisualAssetsForExport([first, second])).toEqual({ kind: 'selected', attachments: [first, second] });
     expect(selectVisualAssetsForExport([{ ...first, assetId: undefined }])).toEqual({ kind: 'missing' });
   });
 
@@ -156,7 +156,8 @@ describe('disponibilização explícita de assets visuais na worktree', () => {
     });
     expect(block).toContain('"assetId":"' + 'e'.repeat(64) + '"');
     expect(block).toContain('"sha256":"' + 'e'.repeat(64) + '"');
-    expect(block).toContain('"path":"C:\\\\worktrees\\\\feature\\\\src\\\\assets\\\\duplicate-name-e.png"');
+    expect(block).toContain('"relativePath":"src/assets/duplicate-name-e.png"');
+    expect(block).not.toContain('C:\\\\worktrees');
     expect(block).not.toContain('d'.repeat(64));
   });
 });

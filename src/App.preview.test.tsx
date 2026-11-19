@@ -44,7 +44,7 @@ describe('preview web sem runtime Tauri', () => {
     expect(shell?.querySelector('.conversation-column')).toBeTruthy();
     expect(shell?.querySelector('.context-column')).toBeTruthy();
     expect(screen.getByRole('button', { name: /Prévia web/ })).toBeTruthy();
-    expect(screen.getByText(/Prévia web: integração OpenCode/)).toBeTruthy();
+    expect(await screen.findByText(/Prévia web: integração OpenCode/)).toBeTruthy();
     await user.click(screen.getByRole('button', { name: 'Projeto' }));
     expect(shell?.classList.contains('desktop-shell--project')).toBe(true);
     expect(shell?.classList.contains('desktop-shell--personal')).toBe(false);
