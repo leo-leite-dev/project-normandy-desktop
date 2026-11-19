@@ -210,7 +210,7 @@ describe('gestão visual de provedores', () => {
       onRefreshProviders={vi.fn().mockResolvedValue(['openai', 'opencode-go'])}
     />);
     const selector = screen.getByRole('combobox', { name: 'Conta ativa de OpenAI / ChatGPT' }) as HTMLSelectElement;
-    expect(selector.options[1]?.textContent).toBe('ChatGPT secundária · Requer autenticação');
+    expect(selector.options[1]?.textContent).toBe('ChatGPT secundária · OAuth · Requer autenticação');
     expect(selector.textContent).not.toContain('[object Object]');
     fireEvent.change(selector, { target: { value: 'cred_openai_needs_auth' } });
     await waitFor(() => expect(onActivateAccount).toHaveBeenCalledWith('openai', 'cred_openai_needs_auth'));
@@ -303,7 +303,7 @@ describe('gestão visual de provedores', () => {
       onStartOpenAIOAuth={onStartOpenAIOAuth}
       onCancelOpenAIOAuth={onCancelOpenAIOAuth}
     />);
-    expect(screen.getByText('Conta ativa: Conta Trabalho')).toBeTruthy();
+    expect(screen.getByText('Conta ativa: Conta Trabalho · OAuth')).toBeTruthy();
     fireEvent.click(screen.getByRole('button', { name: 'Adicionar outra conta ChatGPT' }));
     fireEvent.click(screen.getByRole('button', { name: 'Continuar' }));
     await waitFor(() => expect(screen.getByRole('button', { name: 'Cancelar tentativa' })).toBeTruthy());
@@ -311,7 +311,7 @@ describe('gestão visual de provedores', () => {
     await waitFor(() => expect(onCancelOpenAIOAuth).toHaveBeenCalledWith(flow));
     expect(screen.queryByText(/Aguardando confirmação oficial/)).toBeNull();
     expect(screen.getByText(/Tentativa OAuth cancelada/)).toBeTruthy();
-    expect(screen.getByText('Conta ativa: Conta Trabalho')).toBeTruthy();
+    expect(screen.getByText('Conta ativa: Conta Trabalho · OAuth')).toBeTruthy();
   });
 
   it('cancela automaticamente uma tentativa que ultrapassa cinco minutos', async () => {

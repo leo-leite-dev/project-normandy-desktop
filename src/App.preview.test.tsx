@@ -46,12 +46,11 @@ describe('preview web sem runtime Tauri', () => {
     expect(screen.getByRole('button', { name: /Prévia web/ })).toBeTruthy();
     expect(screen.getByText(/Prévia web: integração OpenCode/)).toBeTruthy();
     await user.click(screen.getByRole('button', { name: 'Projeto' }));
-    expect(shell?.classList.contains('desktop-shell--project')).toBe(true);
-    expect(shell?.classList.contains('desktop-shell--personal')).toBe(false);
+    expect(shell?.classList.contains('desktop-shell--chat')).toBe(true);
+    expect(shell?.classList.contains('desktop-shell--personal')).toBe(true);
     expect(shell?.querySelector('.visual-column')).toBeTruthy();
     expect(shell?.querySelector('.context-column')).toBeTruthy();
-    await user.click(screen.getByRole('button', { name: 'Projeto' }));
-    expect(screen.getByRole('button', { name: 'Selecionar projeto' })).toHaveProperty('disabled', true);
+    expect(screen.getByRole('button', { name: /Conversa livre Selecionar projeto/ })).toBeTruthy();
     expect(invokeMock).not.toHaveBeenCalled();
     expect(openMock).not.toHaveBeenCalled();
   });

@@ -24,7 +24,7 @@ import { instructionAgentEvidenceFromHistory } from './services/instruction-cont
 import { isSessionExecutionMutationLocked, openCodeSessionDisplayState, reconcileSessionsFromServer, updateSessionActiveFromQuery, updateSessionExecutionFromEvent } from './services/session-status';
 import { appendAssistantDelta, associateLatestUserMessageWithRequest, chatMessagesFromHistory, createSingleFlightGate, dedupeRuntimeEvents, finalizeAssistantMessage, preservePartialAssistantMessages, reconcileConversationHistory } from './services/conversation';
 import { MAX_ATTACHMENT_COUNT, MAX_ATTACHMENT_TOTAL_BYTES, modelSupportsAttachments, modelSupportsTextOutput, restoreHistoricalAttachments } from './services/attachments';
-import { extractMirrorAutonomyDecision, extractMirrorObservation, mirrorComparisonPrompt, mirrorDecisionReason, mirrorGenerationPrompt, mirrorImageAttachment, mirrorImageDataUrl, mirrorObservationPrompt, personalMirrorReflectionPrompt } from './services/personal-mirror';
+import { automaticReflectionBillingSource, extractMirrorAutonomyDecision, extractMirrorObservation, mirrorComparisonPrompt, mirrorDecisionReason, mirrorGenerationPrompt, mirrorImageAttachment, mirrorImageDataUrl, mirrorObservationPrompt, personalMirrorReflectionPrompt } from './services/personal-mirror';
 import { runLocalMirrorAutonomy, type LocalMirrorOutcome } from './services/local-mirror-autonomy';
 import { DEFAULT_LOCAL_MIRROR_AUTONOMY_INTERVAL_MINUTES, DEFAULT_LOCAL_MIRROR_AUTONOMY_MAX_ATTEMPTS, startLocalMirrorAutonomyScheduler } from './services/local-mirror-autonomy-scheduler';
 import type { MirrorImagePreview, MirrorReadResult } from './types';
@@ -35,6 +35,7 @@ import { PROJECT_WORKTREE_SELECT_EVENT, PROJECT_WORKTREE_SELECT_RESULT_EVENT, cl
 import { VISUAL_PREVIEW_ANALYSIS_EVENT } from './services/project-visual-analysis';
 import type { VisualPreviewAnalysisRequest } from './services/project-visual-analysis';
 import { sessionActivityKey } from './services/activity-session';
+import { applyProjectFolderSelection } from './services/project-selection';
 import { visualPreviewMessagesFromHistory } from './services/visual-preview-conversation';
 
 const MirrorDialog = lazy(() => import('./components/MirrorDialog').then((module) => ({ default: module.MirrorDialog })));
@@ -122,9 +123,12 @@ function localAutonomyOutcomeMessage(outcome: LocalMirrorOutcome): string {
   switch (outcome) {
     case 'maintained': return 'Qwen3-VL decidiu manter o retrato atual; nenhuma proposta foi gerada.';
     case 'undetermined': return 'Qwen3-VL não apresentou uma decisão estética explícita; o retrato atual foi preservado.';
-    case 'identity_unconfirmed': return 'Qwen3-VL não confirmou identidade facial e fotorrealismo; a proposta permanece no histórico e o retrato atual foi preservado.';
-    case 'candidate_rejected': return 'Qwen3-VL não preferiu a proposta; o retrato atual foi preservado.';
-    case 'candidate_applied': return 'Qwen3-VL aprovou a proposta e ela foi aplicada. A versão anterior permanece no histórico para reversão.';
+    case 'no_concrete_intent': return 'Qwen3-VL não registrou uma intenção estética concreta para orientar uma proposta; nenhuma imagem será gerada e o retrato atual foi preservado.';
+    case 'candidate_applied': return 'Qwen confirmou a proposta e a autonomia a aplicou ao retrato atual. A versão anterior está preservada no histórico e pode ser restaurada.';
+    case 'current_maintained': return 'Qwen comparou âncora, retrato atual e proposta; a decisão registrada foi manter o retrato atual. A proposta não foi aplicada.';
+    case 'generation_failed': return 'A geração local do experimento falhou; a falha foi registrada e o retrato oficial foi preservado.';
+    case 'reflection_only_completed': return 'Validação concluída: análise Qwen e reflexão pessoal registradas; FLUX, comparação e aplicação não foram executados.';
+    case 'reflection_only_pending': return 'A avaliação Qwen foi registrada, mas a reflexão pessoal não foi concluída; FLUX, comparação e aplicação não foram executados.';
   }
 }
 
@@ -324,6 +328,7 @@ function App() {
   sendingRef.current = sending;
   const localMirrorCommandInFlightRef = useRef(false);
   const localAutonomyCycleInFlightRef = useRef(false);
+  const reflectionOnlyValidationUsedRef = useRef(false);
   const localAutonomySessionAttemptsRef = useRef(0);
   const localAutonomyLimitNoticeRef = useRef<number | null>(null);
   const localAutonomyCycleRef = useRef<((portraitVersionId: string) => Promise<LocalMirrorOutcome>) | null>(null);
@@ -1004,20 +1009,22 @@ function App() {
         comparedPortraitVersionId ?? null,
       );
       setMirrorState(result.mirror);
+      mirrorStateRef.current = result.mirror;
       return result;
     } finally {
       localMirrorCommandInFlightRef.current = false;
     }
   }, [mirrorState, personalMode, sending]);
 
-  const generateLocalMirrorPreview = useCallback(async (operationId: string, prompt: string): Promise<import('./types').LocalMirrorGenerationResult> => {
+  const generateLocalMirrorPreview = useCallback(async (operationId: string, prompt: string, experiment?: { evaluationId: string; aestheticIntent: string }): Promise<import('./types').LocalMirrorGenerationResult> => {
     if (!personalMode || !mirrorState) throw new Error('A geração local está disponível somente no Espelho da Conversa livre.');
     if (sending) throw new Error('Aguarde a conversa atual terminar antes de gerar uma prévia local.');
     if (localMirrorCommandInFlightRef.current) throw new Error('Outra operação visual local já está em andamento.');
     localMirrorCommandInFlightRef.current = true;
     try {
-      const result = await openCode.generatePersonalMirrorLocal(operationId, mirrorState.memory.currentPortrait.versionId, prompt);
+      const result = await openCode.generatePersonalMirrorLocal(operationId, mirrorState.memory.currentPortrait.versionId, prompt, experiment);
       setMirrorState(result.mirror);
+      mirrorStateRef.current = result.mirror;
       return result;
     } finally {
       localMirrorCommandInFlightRef.current = false;
@@ -1033,7 +1040,7 @@ function App() {
       : result;
   }, [mirrorState]);
 
-  async function createPersonalMirrorReflection(evaluationId: string): Promise<void> {
+  async function createPersonalMirrorReflection(evaluationId: string, automatic = false): Promise<void> {
     if (!isTauri() || !personalModeRef.current) {
       throw new Error('A reflexão pessoal do Espelho só pode ser formulada na Conversa livre nativa.');
     }
@@ -1047,9 +1054,20 @@ function App() {
       throw new Error('Esta avaliação já possui uma reflexão pessoal registrada.');
     }
     if (!selectedModel
-      || !personalConnectedProviders.length
+      || !personalConnectedProviders.includes(selectedModel.providerID)
       || !modelSupportsTextOutput(selectedModel.providerID, selectedModel.modelID, personalProviders)) {
-      throw new Error('Selecione um modelo pessoal de texto configurado para formular a reflexão. Nenhum fallback será escolhido automaticamente.');
+      throw new Error('Selecione e conecte o modelo pessoal de texto pretendido para formular a reflexão. Nenhum fallback será escolhido automaticamente.');
+    }
+    if (automatic) {
+      const model = personalProviders.find((provider) => provider.id === selectedModel.providerID)?.models?.[selectedModel.modelID];
+      const billingSource = automaticReflectionBillingSource(
+        selectedModel.providerID,
+        model?.cost,
+        personalProviderAccounts[selectedModel.providerID],
+      );
+      if (!billingSource) {
+        throw new Error('A reflexão automática foi adiada: use um modelo não-OpenAI com custo 0/0 confirmado ou uma conta OpenAI/ChatGPT ativa por OAuth de assinatura. Chaves OpenAI API nunca são usadas para reflexões automáticas. A avaliação Qwen foi preservada para reflexão posterior.');
+      }
     }
 
     let reflectionSaved = false;
@@ -1065,6 +1083,7 @@ function App() {
         response.assistantMessageId,
       );
       setMirrorState(saved);
+      mirrorStateRef.current = saved;
       reflectionSaved = true;
     });
     if (!sent || !reflectionSaved) {
@@ -1127,55 +1146,152 @@ function App() {
     setMirrorPortraitDataUrl(portrait);
   }
 
-  const runLocalMirrorAutonomyCycle = useCallback(async (portraitVersionId: string): Promise<LocalMirrorOutcome> => {
+  const runLocalMirrorAutonomyCycle = useCallback(async (portraitVersionId: string, reflectionOnly = false): Promise<LocalMirrorOutcome> => {
     if (localAutonomyCycleInFlightRef.current) throw new Error('Já há uma reflexão espontânea local em andamento.');
-    if (!personalModeRef.current || !mirrorStateRef.current?.memory.localAutonomyEnabled) {
+    if (sendingRef.current) throw new Error('Aguarde a conversa pessoal atual terminar antes da reflexão espontânea.');
+    const currentMemory = mirrorStateRef.current?.memory;
+    if (!personalModeRef.current || !currentMemory || (!reflectionOnly && !currentMemory.localAutonomyEnabled)) {
       throw new Error('A autonomia local foi desativada ou a Normandy saiu da Conversa livre; nenhuma nova proposta será iniciada.');
     }
-    if (mirrorStateRef.current.memory.currentPortrait.versionId !== portraitVersionId) {
+    if (currentMemory.currentPortrait.versionId !== portraitVersionId) {
       throw new Error('O retrato mudou antes da reflexão local; nenhuma geração será iniciada.');
     }
-    if (!localMirrorVisionStatus.configured || !localMirrorGeneratorStatus.configured) {
-      throw new Error('A autonomia local requer Qwen3-VL 2B e FLUX.2 Klein 4B configurados.');
+    if (!localMirrorVisionStatus.configured || (!reflectionOnly && !localMirrorGeneratorStatus.configured)) {
+      throw new Error(reflectionOnly
+        ? 'A validação de reflexão isolada requer Qwen3-VL 2B local configurado.'
+        : 'A autonomia local requer Qwen3-VL 2B e FLUX.2 Klein 4B configurados.');
     }
 
     localAutonomyCycleInFlightRef.current = true;
+    let spontaneousAnalysisId: string | null = null;
     try {
       const outcome = await runLocalMirrorAutonomy({
-        currentVersionId: portraitVersionId,
+        reflectionOnly,
         evaluate: async (kind, candidateId) => {
-          if (!personalModeRef.current || !mirrorStateRef.current?.memory.localAutonomyEnabled) {
+          if (!personalModeRef.current || (!reflectionOnly && !mirrorStateRef.current?.memory.localAutonomyEnabled)) {
             throw new Error('A autonomia local foi desativada; o retrato atual será preservado.');
           }
           setMirrorAutomationNotice(kind === 'analysis'
-            ? 'Reflexão espontânea: Qwen3-VL está analisando o retrato atual localmente…'
-            : 'Reflexão espontânea: Qwen3-VL está comparando a âncora, o retrato atual e a proposta FLUX…');
+            ? 'Reflexão espontânea: Qwen3-VL está analisando o retrato atual e a memória estética localmente…'
+            : 'Experimento estético: Qwen3-VL está comparando a âncora facial, o retrato atual e a proposta FLUX…');
           return evaluateLocalMirror(kind, candidateId);
         },
-        generate: async (prompt) => {
+        reflect: async (analysis) => {
+          spontaneousAnalysisId = analysis.evaluation.id;
+          setMirrorAutomationNotice('Reflexão espontânea: a avaliação Qwen foi registrada; formulando reflexão pessoal…');
+          await createPersonalMirrorReflection(analysis.evaluation.id, true);
+        },
+        generate: async (prompt, evaluationId, aestheticIntent) => {
+          if (reflectionOnly) throw new Error('A validação de reflexão isolada bloqueia FLUX.');
           if (!personalModeRef.current || !mirrorStateRef.current?.memory.localAutonomyEnabled) {
             throw new Error('A autonomia local foi desativada antes da geração; nenhuma proposta foi criada.');
           }
-          setMirrorAutomationNotice('Qwen3-VL decidiu experimentar. Iniciando uma única geração local FLUX.2 Klein 4B…');
+          setMirrorAutomationNotice('Qwen3-VL decidiu experimentar com uma intenção fundamentada. Iniciando uma geração local FLUX.2 Klein 4B; o resultado ficará como proposta…');
           const operationId = `local-${globalThis.crypto?.randomUUID?.() ?? `${Date.now()}-${Math.random().toString(16).slice(2)}`}`;
-          return generateLocalMirrorPreview(operationId, prompt);
+          return generateLocalMirrorPreview(operationId, prompt, { evaluationId, aestheticIntent });
+        },
+        recordGenerationFailure: async (evaluationId, aestheticIntent, failureReason) => {
+          const failed = await openCode.recordPersonalMirrorLocalExperimentFailure(evaluationId, aestheticIntent, failureReason);
+          setMirrorState(failed);
+          mirrorStateRef.current = failed;
+        },
+        recordComparison: async (evaluationId, comparisonEvaluationId) => {
+          const compared = await openCode.recordPersonalMirrorLocalExperimentComparison(evaluationId, comparisonEvaluationId);
+          setMirrorState(compared);
+          mirrorStateRef.current = compared;
+          return compared.memory;
+        },
+        apply: async (candidateVersionId, baselineVersionId) => {
+          if (reflectionOnly) throw new Error('A validação de reflexão isolada bloqueia aplicação de retrato.');
+          if (!personalModeRef.current || !mirrorStateRef.current?.memory.localAutonomyEnabled) {
+            throw new Error('A autonomia local foi desativada antes da aplicação; o retrato atual foi preservado.');
+          }
+          const applied = await openCode.applyPersonalMirrorLocalChoice(candidateVersionId, baselineVersionId);
+          const portrait = applied.memory.currentPortrait.mirrored
+            ? applied.currentPortraitDataUrl
+            : await mirrorImageDataUrl(applied.currentPortraitDataUrl);
+          setMirrorState(applied);
+          mirrorStateRef.current = applied;
+          setMirrorPortraitDataUrl(portrait);
+          return applied.memory;
         },
         generationPrompt: (analysis) => mirrorGenerationPrompt(analysis),
-        apply: async (candidateId, baselineId) => {
-          const applied = await openCode.applyPersonalMirrorLocalChoice(candidateId, baselineId);
-          setMirrorState(applied);
-          setMirrorPortraitDataUrl(applied.memory.currentPortrait.mirrored
-            ? applied.currentPortraitDataUrl
-            : await mirrorImageDataUrl(applied.currentPortraitDataUrl));
-        },
       });
-      setMirrorAutomationNotice(localAutonomyOutcomeMessage(outcome));
+      const reflectionPending = spontaneousAnalysisId
+        && !mirrorStateRef.current?.memory.localEvaluations?.find((evaluation) => evaluation.id === spontaneousAnalysisId)?.personalReflection;
+      setMirrorAutomationNotice(`${localAutonomyOutcomeMessage(outcome)}${reflectionPending ? ' A avaliação Qwen foi preservada; a reflexão pessoal pode ser formulada depois no Espelho Vivo.' : ''}`);
       return outcome;
     } finally {
       localAutonomyCycleInFlightRef.current = false;
     }
-  }, [evaluateLocalMirror, generateLocalMirrorPreview, localMirrorGeneratorStatus.configured, localMirrorVisionStatus.configured]);
+  }, [createPersonalMirrorReflection, evaluateLocalMirror, generateLocalMirrorPreview, localMirrorGeneratorStatus.configured, localMirrorVisionStatus.configured]);
   localAutonomyCycleRef.current = runLocalMirrorAutonomyCycle;
+
+  const runSpontaneousReflectionValidation = useCallback(async (): Promise<void> => {
+    if (!isTauri() || !import.meta.env.DEV || !personalModeRef.current) {
+      throw new Error('A validação isolada só está disponível na Conversa livre da janela Tauri DEV.');
+    }
+    if (sendingRef.current) throw new Error('Aguarde a conversa pessoal atual terminar antes da validação.');
+    if (reflectionOnlyValidationUsedRef.current) {
+      throw new Error('A validação de reflexão espontânea já foi tentada nesta sessão; nenhuma inferência adicional será iniciada.');
+    }
+    const selectedPersonalModel = selectedModel;
+    if (!selectedPersonalModel || selectedPersonalModel.providerID !== 'openai'
+      || !personalConnectedProviders.includes('openai')
+      || !modelSupportsTextOutput(selectedPersonalModel.providerID, selectedPersonalModel.modelID, personalProviders)) {
+      throw new Error('Validação bloqueada antes do Qwen: selecione um modelo pessoal OpenAI de texto conectado.');
+    }
+    const selectedModelInfo = personalProviders.find((provider) => provider.id === 'openai')?.models?.[selectedPersonalModel.modelID];
+    const selectedModelLabel = `${selectedModelInfo?.name ?? ''} ${selectedPersonalModel.modelID}`;
+    if (!/gpt[\s._/-]*6[\s._/-]*luna/i.test(selectedModelLabel)) {
+      throw new Error('Validação bloqueada antes do Qwen: o modelo OpenAI selecionado não foi confirmado como GPT-6 Luna.');
+    }
+    if (automaticReflectionBillingSource(
+      selectedPersonalModel.providerID,
+      selectedModelInfo?.cost,
+      personalProviderAccounts.openai,
+    ) !== 'openai-chatgpt-subscription-oauth') {
+      throw new Error('Validação bloqueada antes do Qwen: a conta OpenAI ativa não está confirmada como OAuth do ChatGPT. Nenhuma solicitação foi enviada a uma API key.');
+    }
+    const currentMemory = mirrorStateRef.current?.memory;
+    const portraitVersionId = currentMemory?.currentPortrait.versionId;
+    if (!portraitVersionId) throw new Error('O retrato atual do Espelho não está disponível.');
+    const previousEvaluationIds = new Set((currentMemory.localEvaluations ?? []).map((evaluation) => evaluation.id));
+    reflectionOnlyValidationUsedRef.current = true;
+    setError(null);
+    setMirrorAutomationNotice('Validação isolada: iniciando Qwen e reflexão pessoal; FLUX, comparação e aplicação de imagens estão bloqueados.');
+    const outcome = await runLocalMirrorAutonomyCycle(portraitVersionId, true);
+
+    setMirrorOpen(false);
+    await new Promise<void>((resolve) => window.setTimeout(resolve, 50));
+    setMirrorOpen(true);
+    const recovered = await refreshMirrorState();
+    const newEvaluations = (recovered.memory.localEvaluations ?? []).filter((evaluation) => !previousEvaluationIds.has(evaluation.id));
+    if (newEvaluations.length !== 1) {
+      throw new Error(`A validação não recuperou exatamente uma nova avaliação Qwen após reabrir o Espelho (resultado: ${outcome}).`);
+    }
+    if (!newEvaluations[0]?.personalReflection) {
+      throw new Error(`O Qwen foi registrado, mas a reflexão pessoal não foi recuperada após reabrir o Espelho (resultado: ${outcome}).`);
+    }
+    if (recovered.memory.currentPortrait.versionId !== portraitVersionId) {
+      throw new Error('O retrato atual mudou durante a validação; revise o histórico do Espelho.');
+    }
+    setMirrorAutomationNotice('Validação real concluída: uma análise Qwen e uma reflexão Luna foram recuperadas após reabrir o Espelho. Nenhuma geração, comparação ou aplicação de imagem foi executada.');
+  }, [automaticReflectionBillingSource, personalConnectedProviders, personalProviders, personalProviderAccounts, refreshMirrorState, runLocalMirrorAutonomyCycle, selectedModel]);
+
+  useEffect(() => {
+    if (!isTauri() || !import.meta.env.DEV) return;
+    const handleReflectionValidationShortcut = (event: KeyboardEvent) => {
+      if (!event.ctrlKey || !event.altKey || !event.shiftKey || event.code !== 'KeyR') return;
+      event.preventDefault();
+      void runSpontaneousReflectionValidation().catch((reason: unknown) => {
+        setError(friendlyError(reason));
+        setMirrorAutomationNotice(friendlyError(reason));
+      });
+    };
+    window.addEventListener('keydown', handleReflectionValidationShortcut);
+    return () => window.removeEventListener('keydown', handleReflectionValidationShortcut);
+  }, [runSpontaneousReflectionValidation]);
 
   async function reflectInMirror(portraitDataUrl: string, portraitVersionId: string) {
     setMirrorAutomationNotice(null);
@@ -1477,7 +1593,7 @@ function App() {
     }
   }, [project, personalMode]);
 
-  async function chooseProject() {
+  async function chooseProject(targetSection: WorkspaceSection = 'project') {
     if (projectFinishStageIsRunning()) { setError('Aguarde a finalização de etapa terminar antes de trocar de projeto.'); return; }
     if (visualPreviewBusy) { setError('Aguarde a execução aceita de Mudar visual terminar ou reconciliar antes de trocar de projeto.'); return; }
     if (sending) { setError('Aguarde a execução atual terminar ou cancele-a antes de trocar de projeto.'); return; }
@@ -1491,11 +1607,25 @@ function App() {
       title: 'Selecione a pasta do projeto',
       ...(nativeTestProject ? { defaultPath: nativeTestProject } : {}),
     });
-    if (typeof selected === 'string') {
-      if (sessionId) void openCode.unwatchSession(project, sessionId).catch(() => undefined);
-      activeSessionRef.current = null;
-      setProjectRoot(selected); setSelectedWorktreeDirectory(null); setSessions([]); setPersonalMode(false); setSessionId(null); setMessages([]); setExecutionStatus('idle'); setError(null);
+    const currentContext = { projectRoot, selectedWorktreeDirectory, personalMode, sessionId };
+    const nextContext = applyProjectFolderSelection(currentContext, selected);
+    if (nextContext === currentContext) return;
+    if (sessionId) {
+      if (personalMode) void openCode.personalUnwatchSession(sessionId).catch(() => undefined);
+      else if (project) void openCode.unwatchSession(project, sessionId).catch(() => undefined);
     }
+    activeSessionRef.current = null;
+    setProjectRoot(nextContext.projectRoot);
+    setSelectedWorktreeDirectory(nextContext.selectedWorktreeDirectory);
+    setSessions([]);
+    setPersonalMode(nextContext.personalMode);
+    setSessionId(nextContext.sessionId);
+    setMessages([]);
+    setExecutionStatus('idle');
+    setExecutionError(null);
+    setCanAbortSession(false);
+    setError(null);
+    setActiveSection(targetSection);
   }
 
   async function selectProjectWorktreeDirectory(projectDirectory: string): Promise<void> {
@@ -1555,16 +1685,17 @@ function App() {
     if (projectFinishStageIsRunning()) { setError('Aguarde a finalização de etapa terminar antes de trocar de modo.'); return; }
     if (visualPreviewBusy) { setError('Aguarde a execução aceita de Mudar visual terminar ou reconciliar antes de trocar de modo.'); return; }
     if (sending) { setError('Aguarde a execução atual terminar ou cancele-a antes de trocar de modo.'); return; }
-    if (personalMode && sessionId) void openCode.personalUnwatchSession(sessionId).catch(() => undefined);
-    activeSessionRef.current = null;
-    setPersonalMode(false); setSessionId(null); setMessages([]); setExecutionStatus('idle'); setExecutionError(null); setError(null);
-    if (!project) void chooseProject();
+    if (personalMode) void chooseProject('project');
   }
 
   function navigateWorkspace(section: WorkspaceSection) {
     if ((section === 'project' || section === 'models3d') && personalMode) {
       if (sending || visualPreviewBusy || projectFinishStageIsRunning()) {
         setError('Aguarde a operação atual terminar antes de abrir um workspace de projeto.');
+        return;
+      }
+      if (!project) {
+        void chooseProject(section);
         return;
       }
       enterProjectMode();
@@ -3048,7 +3179,7 @@ function App() {
     <main className={`desktop-shell desktop-shell--${activeSection}${personalMode ? ' desktop-shell--personal' : ' desktop-shell--project-mode'}`}>
       <header className="topbar">
         <div className="brand"><span className="brand__emblem"><Sparkles size={19} /></span><span className="brand__name">NORMANDY</span><span className="brand__edition">DESKTOP</span></div>
-          <div className="topbar__context"><button type="button" className="topbar__project" onClick={() => navigateWorkspace('project')} title={personalMode ? 'Abrir workspace Projeto' : project || 'Nenhum projeto selecionado'}><FolderKanban size={15} /><span className="topbar__project-label">{personalMode ? 'PERFIL' : 'PROJETO'}</span><strong>{personalMode ? 'Conversa livre' : projectLabel}</strong><span className="topbar__project-action">{personalMode ? 'Abrir projeto' : 'Selecionar'}</span></button>{!personalMode && project && <span className="topbar__worktree" title={selectedWorktreeDirectory ?? project}><small>Worktree</small><strong>{activeWorktreeLabel || 'principal'}</strong></span>}</div>
+          <div className="topbar__context"><button type="button" className="topbar__project" onClick={() => personalMode ? void chooseProject('project') : navigateWorkspace('project')} title={personalMode ? 'Selecionar e abrir um projeto' : project || 'Nenhum projeto selecionado'}><FolderKanban size={15} /><span className="topbar__project-label">{personalMode ? 'PERFIL' : 'PROJETO'}</span><strong>{personalMode ? 'Conversa livre' : projectLabel}</strong><span className="topbar__project-action">{personalMode ? 'Selecionar projeto' : 'Selecionar'}</span></button>{!personalMode && project && <span className="topbar__worktree" title={selectedWorktreeDirectory ?? project}><small>Worktree</small><strong>{activeWorktreeLabel || 'principal'}</strong></span>}</div>
           <ConnectionBadge state={activeConnection} version={activeVersion} endpoint={activeEndpoint} otherInstanceDetected={personalMode ? false : otherOpenCodeInstance} onRetry={() => void (personalMode ? checkPersonalConnection() : checkConnection())} />
         <button className="topbar__settings" onClick={() => navigateWorkspace('settings')} title="Configurações" aria-label="Configurações"><Settings2 size={18} /></button>
       </header>
@@ -3087,6 +3218,7 @@ function App() {
           onSelectLocalGenerator={configureLocalMirrorGenerator}
           onSelectLocalVisionModel={configureLocalMirrorVision}
           onEvaluateLocalVision={evaluateLocalMirror}
+          onRunSpontaneousReflectionTest={isTauri() && import.meta.env.DEV && personalMode ? runSpontaneousReflectionValidation : undefined}
           canCreatePersonalReflection={Boolean(isTauri() && personalMode && !sending && selectedModel && personalConnectedProviders.length > 0 && modelSupportsTextOutput(selectedModel.providerID, selectedModel.modelID, personalProviders))}
           onCreatePersonalReflection={createPersonalMirrorReflection}
           onGenerateLocal={generateLocalMirrorPreview}

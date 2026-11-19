@@ -72,3 +72,43 @@ it('shows the Mirror entry only in the personal panel and invokes its action', (
   renderPanel({ project: 'C:\\fixture\\project', personal: false, onOpenMirror });
   expect(screen.queryByRole('button', { name: /Espelho/ })).toBeNull();
 });
+
+it('offers a visible new personal conversation action without replacing prior sessions locally', async () => {
+  const onNewSession = vi.fn();
+  const existingPersonalSessions = [{ id: 'ses_personal_old', title: 'Conversa pessoal anterior' }];
+  renderPanel({
+    project: 'Conversa livre',
+    personal: true,
+    sessions: existingPersonalSessions,
+    onNewSession,
+  });
+
+  fireEvent.click(screen.getByRole('button', { name: 'Iniciar nova conversa pessoal' }));
+
+  expect(onNewSession).toHaveBeenCalledOnce();
+  expect(screen.getByText('Conversa pessoal anterior')).toBeTruthy();
+});
+
+it('shows the new conversation action in the chat context panel', () => {
+  const onNewSession = vi.fn();
+  renderPanel({
+    view: 'context',
+    project: 'Conversa livre',
+    personal: true,
+    onNewSession,
+  });
+
+  expect(screen.getByRole('button', { name: 'Iniciar nova conversa pessoal' })).toBeTruthy();
+  fireEvent.click(screen.getByRole('button', { name: 'Iniciar nova conversa pessoal' }));
+  expect(onNewSession).toHaveBeenCalledOnce();
+});
+
+it('routes personal project selection to the picker callback without locally switching context', () => {
+  const onPick = vi.fn();
+  renderPanel({ project: 'Conversa livre', personal: true, onPick });
+
+  fireEvent.click(screen.getAllByRole('button', { name: 'Selecionar projeto' }).at(-1)!);
+
+  expect(onPick).toHaveBeenCalledOnce();
+  expect(screen.getByRole('button', { name: 'Iniciar nova conversa pessoal' })).toBeTruthy();
+});
