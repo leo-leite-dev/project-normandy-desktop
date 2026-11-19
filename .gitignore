@@ -9,6 +9,11 @@ test-results/
 src-tauri/target/
 src-tauri/gen/
 artifacts/
+# Local 3D validation runs and generated model/render outputs
+/references/normandy-*/
+/src-tauri/tauri.phase2b-persistence-validation-v2.conf.json
+/src-tauri/tauri.phase2b-persistence-validation.conf.json
+/src-tauri/tauri.phase2b-validation.conf.json
 # Official OpenCode v2 runtime provisioned locally for development and Tauri bundles
 .opencode-v2.2.5/
 
