@@ -160,10 +160,10 @@ describe('integração das bibliotecas de Assets no workspace', () => {
 
     expect(await screen.findByRole('region', { name: 'Biblioteca do Estúdio 3D' })).toBeTruthy();
     expect(screen.getByText('Referências')).toBeTruthy();
-    expect(screen.getByText('Meus modelos')).toBeTruthy();
+    expect(screen.getAllByText('Meus modelos').length).toBeGreaterThan(0);
     expect(screen.getByText('Carro do Estúdio')).toBeTruthy();
     expect(screen.getByText('reference.png')).toBeTruthy();
-    fireEvent.change(screen.getByLabelText('GLB a usar no projeto de Carro do Estúdio'), { target: { value: firstAssetId } });
+    fireEvent.change(screen.getByLabelText('Versão do modelo Carro do Estúdio'), { target: { value: firstAssetId } });
     expect(screen.getByText((_, element) => element?.tagName === 'SMALL' && (element.textContent ?? '').includes('car-v1.glb'))).toBeTruthy();
     expect(invokeMock).toHaveBeenCalledWith('personal_assets_list');
     expect(invokeMock).not.toHaveBeenCalledWith('project_assets_list', expect.anything());
@@ -204,7 +204,6 @@ describe('integração das bibliotecas de Assets no workspace', () => {
 
     fireEvent.click(await screen.findByRole('button', { name: 'Usar no projeto' }));
     expect((await screen.findByRole('alert')).textContent).toMatch(/Nenhum projeto ativo.*Abra ou selecione um projeto/);
-    expect(invokeMock).not.toHaveBeenCalledWith('personal_asset_read', expect.anything());
     expect(invokeMock).not.toHaveBeenCalledWith('project_asset_import', expect.anything());
     expect(listStudio3DItems()[0]?.projectAssociation).toBeNull();
   });

@@ -5064,12 +5064,29 @@ pub(super) fn project_asset_remove(
 pub(super) async fn personal_assets_list(
     app: AppHandle,
 ) -> Result<Vec<ProjectAssetSummary>, String> {
+    personal_assets_list_for_runtime(app).await
+}
+
+pub(super) async fn personal_assets_list_for_runtime<R: tauri::Runtime>(
+    app: AppHandle<R>,
+) -> Result<Vec<ProjectAssetSummary>, String> {
     tokio::task::spawn_blocking(move || {
         let project_id = asset_scope_for_personal(&app)?;
         list_assets(&app, "personal", &project_id)
     })
     .await
     .map_err(|_| "A consulta dos Assets pessoais foi interrompida.".to_string())?
+}
+
+#[cfg(feature = "tauri-test-host")]
+pub(super) fn import_personal_image_for_test<R: tauri::Runtime>(
+    app: &AppHandle<R>,
+    filename: String,
+    mime: String,
+    bytes: Vec<u8>,
+) -> Result<ProjectAssetSummary, String> {
+    let project_id = asset_scope_for_personal(app)?;
+    import_asset_bytes(app, "personal", &project_id, filename, mime, bytes)
 }
 
 #[tauri::command]
@@ -5105,6 +5122,95 @@ pub(super) fn personal_asset_remove(
 ) -> Result<ProjectAssetSummary, String> {
     let project_id = asset_scope_for_personal(&app)?;
     remove_asset(&app, "personal", &project_id, &asset_id)
+}
+
+fn delete_unreferenced_personal_model_asset<R: tauri::Runtime>(
+    app: &AppHandle<R>,
+    project_id: &str,
+    asset_id: &str,
+) -> Result<ProjectAssetSummary, String> {
+    if !valid_hash(asset_id) {
+        return Err("O SHA-256 do modelo selecionado é inválido.".into());
+    }
+    let local = app
+        .path()
+        .app_local_data_dir()
+        .map_err(|_| "O armazenamento privado da Normandy não está disponível.".to_string())?;
+    let directory = scope_directory(&local, "personal", project_id, false)?
+        .ok_or("A biblioteca pessoal não está disponível.")?;
+    delete_unreferenced_personal_model_asset_in_directory(&directory, project_id, asset_id)
+}
+
+fn delete_unreferenced_personal_model_asset_in_directory(
+    directory: &Path,
+    project_id: &str,
+    asset_id: &str,
+) -> Result<ProjectAssetSummary, String> {
+    if !valid_hash(project_id) || !valid_hash(asset_id) {
+        return Err("O escopo ou SHA-256 do modelo pessoal é inválido.".into());
+    }
+    let _mutation = lock_asset_mutations()?;
+    let mut manifest = load_manifest(directory, "personal", project_id)?;
+    let index = manifest
+        .assets
+        .iter()
+        .position(|asset| asset.asset_id == asset_id && asset.available)
+        .ok_or("O modelo não está disponível nos Assets pessoais.")?;
+    let record = manifest.assets[index].clone();
+    if !matches!(
+        record.mime.as_str(),
+        "model/gltf-binary" | "model/gltf+json"
+    ) || record.sha256 != asset_id
+        || record.asset_id != asset_id
+    {
+        return Err("A exclusão definitiva aceita somente modelos GLB/GLTF verificados.".into());
+    }
+    if !record.references.is_empty() || !record.exports.is_empty() {
+        return Err("O arquivo possui vínculos históricos ou exportações; foi preservado nos Assets pessoais.".into());
+    }
+    let maximum = asset_max_bytes(&record.mime)
+        .ok_or("O tipo do modelo não possui um limite de bytes conhecido.")?;
+    let blob_path = asset_file_path(directory, asset_id)?;
+    let bytes = regular_file_bytes(&blob_path, maximum as u64, "O modelo pessoal")?;
+    if bytes.len() != record.size || digest(&bytes) != asset_id {
+        return Err("Os bytes do modelo não correspondem ao SHA-256 registrado; nenhum arquivo foi removido.".into());
+    }
+
+    let manifest_before = manifest.clone();
+    manifest.assets.remove(index);
+    save_manifest(directory, &manifest)?;
+
+    let deletion_result = (|| {
+        let current = regular_file_bytes(&blob_path, maximum as u64, "O modelo pessoal")?;
+        if current.len() != record.size || digest(&current) != asset_id {
+            return Err(
+                "O modelo mudou antes da remoção; a versão atual foi preservada.".to_string(),
+            );
+        }
+        fs::remove_file(&blob_path)
+            .map_err(|_| "O arquivo do modelo não pôde ser removido com segurança.".to_string())
+    })();
+    if let Err(error) = deletion_result {
+        return match save_manifest(directory, &manifest_before) {
+            Ok(()) => Err(error),
+            Err(rollback_error) => Err(format!(
+                "{error} A cópia do arquivo foi preservada, mas o manifesto não pôde ser restaurado: {rollback_error}"
+            )),
+        };
+    }
+
+    let mut removed = record;
+    removed.available = false;
+    Ok(summary(directory, &removed))
+}
+
+#[tauri::command]
+pub(super) fn personal_asset_delete_unreferenced_model(
+    asset_id: String,
+    app: AppHandle,
+) -> Result<ProjectAssetSummary, String> {
+    let project_id = asset_scope_for_personal(&app)?;
+    delete_unreferenced_personal_model_asset(&app, &project_id, &asset_id)
 }
 
 pub(super) fn link_project_asset_for_directory<R: tauri::Runtime>(
@@ -5425,6 +5531,186 @@ mod tests {
             &two.sha256
         )
         .is_err());
+    }
+
+    fn personal_model_fixture(
+        directory: &Path,
+        project_id: &str,
+        bytes: &[u8],
+        references: Vec<AssetReference>,
+        exports: Vec<AssetExportRecord>,
+    ) -> String {
+        let asset_id = digest(bytes);
+        fs::write(asset_file_path(directory, &asset_id).unwrap(), bytes).unwrap();
+        save_manifest(
+            directory,
+            &AssetManifest {
+                schema_version: SCHEMA_VERSION,
+                assets: vec![AssetRecord {
+                    asset_id: asset_id.clone(),
+                    profile_id: "personal".into(),
+                    project_id: project_id.into(),
+                    filename: "fixture.glb".into(),
+                    mime: "model/gltf-binary".into(),
+                    size: bytes.len(),
+                    sha256: asset_id.clone(),
+                    added_at: timestamp_millis(),
+                    available: true,
+                    references,
+                    exports,
+                }],
+            },
+        )
+        .unwrap();
+        asset_id
+    }
+
+    #[test]
+    fn removes_only_an_unreferenced_personal_model_fixture() {
+        let app_data = TempDir::new();
+        let project_id = "c".repeat(64);
+        let directory = scope_directory(&app_data.0, "personal", &project_id, true)
+            .unwrap()
+            .unwrap();
+        let fixture = b"temporary isolated personal GLB fixture";
+        let asset_id =
+            personal_model_fixture(&directory, &project_id, fixture, Vec::new(), Vec::new());
+        let blob = asset_file_path(&directory, &asset_id).unwrap();
+
+        let result = delete_unreferenced_personal_model_asset_in_directory(
+            &directory,
+            &project_id,
+            &asset_id,
+        )
+        .unwrap();
+
+        assert!(!blob.exists());
+        assert!(!result.available);
+        assert!(!result.file_available);
+        assert!(load_manifest(&directory, "personal", &project_id)
+            .unwrap()
+            .assets
+            .is_empty());
+    }
+
+    #[test]
+    fn refuses_personal_model_fixture_with_history_or_export_and_preserves_bytes() {
+        let app_data = TempDir::new();
+        let project_id = "d".repeat(64);
+        let directory = scope_directory(&app_data.0, "personal", &project_id, true)
+            .unwrap()
+            .unwrap();
+        let fixture = b"temporary protected personal GLB fixture";
+        let asset_id = digest(fixture);
+        let blob = asset_file_path(&directory, &asset_id).unwrap();
+        let history = AssetReference {
+            session_id: "ses_fixture".into(),
+            request_id: "msg_fixture".into(),
+            attachment_id: "att_fixture".into(),
+            usage: "exact_asset".into(),
+            linked_at: timestamp_millis(),
+        };
+        let export = AssetExportRecord {
+            worktree_path: "C:/fixture".into(),
+            base_directory: "C:/fixture".into(),
+            relative_path: "assets/model.glb".into(),
+            sha256: asset_id.clone(),
+            size: fixture.len(),
+            exported_at: timestamp_millis(),
+        };
+
+        for (references, exports) in [(vec![history], Vec::new()), (Vec::new(), vec![export])] {
+            personal_model_fixture(&directory, &project_id, fixture, references, exports);
+            assert!(delete_unreferenced_personal_model_asset_in_directory(
+                &directory,
+                &project_id,
+                &asset_id,
+            )
+            .is_err());
+            assert_eq!(fs::read(&blob).unwrap(), fixture);
+            assert_eq!(
+                load_manifest(&directory, "personal", &project_id)
+                    .unwrap()
+                    .assets
+                    .len(),
+                1
+            );
+        }
+    }
+
+    #[test]
+    fn permanently_removes_only_verified_unreferenced_personal_model_fixture() {
+        let app_data = TempDir::new();
+        let project_id = "a".repeat(64);
+        let directory = scope_directory(&app_data.0, "personal", &project_id, true)
+            .unwrap()
+            .unwrap();
+        let bytes = b"isolated temporary GLB fixture";
+        let asset_id =
+            personal_model_fixture(&directory, &project_id, bytes, Vec::new(), Vec::new());
+        let blob = asset_file_path(&directory, &asset_id).unwrap();
+
+        let removed = delete_unreferenced_personal_model_asset_in_directory(
+            &directory,
+            &project_id,
+            &asset_id,
+        )
+        .unwrap();
+
+        assert!(!blob.exists());
+        assert!(!removed.available);
+        assert!(!removed.file_available);
+        assert!(load_manifest(&directory, "personal", &project_id)
+            .unwrap()
+            .assets
+            .is_empty());
+    }
+
+    #[test]
+    fn preserves_personal_model_fixture_with_historical_links_or_exports() {
+        let app_data = TempDir::new();
+        let project_id = "b".repeat(64);
+        let directory = scope_directory(&app_data.0, "personal", &project_id, true)
+            .unwrap()
+            .unwrap();
+        let bytes = b"historically linked temporary GLB fixture";
+        let asset_id = digest(bytes);
+        let blob = asset_file_path(&directory, &asset_id).unwrap();
+        let reference = AssetReference {
+            session_id: "ses_1".into(),
+            request_id: "msg_1".into(),
+            attachment_id: "att_1".into(),
+            usage: "exact_asset".into(),
+            linked_at: timestamp_millis(),
+        };
+        let export = AssetExportRecord {
+            worktree_path: "C:/fixture".into(),
+            base_directory: "C:/fixture".into(),
+            relative_path: "assets/model.glb".into(),
+            sha256: asset_id.clone(),
+            size: bytes.len(),
+            exported_at: timestamp_millis(),
+        };
+
+        for (references, exports) in [(vec![reference], Vec::new()), (Vec::new(), vec![export])] {
+            let current_id =
+                personal_model_fixture(&directory, &project_id, bytes, references, exports);
+            assert_eq!(current_id, asset_id);
+            assert!(delete_unreferenced_personal_model_asset_in_directory(
+                &directory,
+                &project_id,
+                &asset_id,
+            )
+            .is_err());
+            assert!(blob.exists());
+            assert_eq!(
+                load_manifest(&directory, "personal", &project_id)
+                    .unwrap()
+                    .assets
+                    .len(),
+                1
+            );
+        }
     }
 
     #[test]

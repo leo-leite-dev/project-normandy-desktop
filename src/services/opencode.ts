@@ -166,6 +166,8 @@ export const openCode = {
   removePersonalAsset: (assetId: string) => invoke<ProjectAsset>('personal_asset_remove', { assetId }),
   runProjectVisualAnalysis: (directory: string, sessionId: string, analysisId: string, sourceKind: 'attachments' | 'screenshot', attachments: ChatAttachment[], model: ModelSelection | null) =>
     invoke<ProjectVisualAnalysis>('project_visual_analysis_run', { directory, sessionId, analysisId, sourceKind, attachments, providerId: model?.providerID ?? null, modelId: model?.modelID ?? null, variant: model?.variant ?? null }),
+  deleteUnreferencedPersonalModelAsset: (assetId: string) => invoke<ProjectAsset>('personal_asset_delete_unreferenced_model', { assetId }),
+  projectVisualAnalysisStatus: () => invoke<LocalMirrorVisionStatus>('project_visual_analysis_get_status'),
   projectVisualAnalyses: (directory: string, sessionId: string) =>
     invoke<ProjectVisualAnalysis[]>('project_visual_analysis_list', { directory, sessionId }),
   projectVisualAnalysis: (directory: string, sessionId: string, analysisId: string) =>
@@ -197,7 +199,7 @@ export const openCode = {
   personalUnwatchSession: (sessionId: string) => invoke<void>('opencode_personal_unwatch_session', { sessionId }),
   personalAbortSession: (sessionId: string) => invoke<boolean>('opencode_personal_abort_session', { sessionId }),
   personalSessionIsActive: (sessionId: string) => invoke<boolean>('opencode_personal_session_is_active', { sessionId }),
-  personalSend: (sessionId: string | null, text: string, model?: ModelSelection | null, attachments: ChatAttachment[] = [], operationId: string | null = null, operationInstanceId: string | null = null) => invoke<unknown>('opencode_personal_send', { sessionId, text, providerId: model?.providerID ?? null, modelId: model?.modelID ?? null, variant: model?.variant ?? null, attachments, operationId, operationInstanceId }),
+  personalSend: (sessionId: string | null, text: string, model?: ModelSelection | null, attachments: ChatAttachment[] = [], operationId: string | null = null, operationInstanceId: string | null = null, includeMirrorContext = true) => invoke<unknown>('opencode_personal_send', { sessionId, text, providerId: model?.providerID ?? null, modelId: model?.modelID ?? null, variant: model?.variant ?? null, attachments, operationId, operationInstanceId, includeMirrorContext }),
   personalProviderCatalog: () => invoke<ProviderCatalogSnapshot>('opencode_personal_provider_catalog'),
   personalSetApiKey: (providerID: string, apiKey: string) => invoke<void>('opencode_personal_set_api_key', { providerId: providerID, apiKey }),
   personalSetNvidiaApiKey: (apiKey: string) => invoke<void>('opencode_personal_set_nvidia_api_key', { apiKey }),

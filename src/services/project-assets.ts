@@ -250,6 +250,21 @@ export const projectAssets = {
     announceChange(scope);
     return asset;
   },
+  async deleteUnreferencedPersonalModel(scope: ProjectAssetScope, assetId: string): Promise<ProjectAsset> {
+    if (!scope.personal || !/^[a-f0-9]{64}$/i.test(assetId)) {
+      throw new Error('A exclusão definitiva exige um Asset ID pessoal válido.');
+    }
+    try {
+      const asset = await openCode.deleteUnreferencedPersonalModelAsset(assetId);
+      if (asset.profileId !== 'personal' || asset.assetId !== assetId || asset.sha256 !== assetId
+        || asset.available || asset.fileAvailable || !['model/gltf-binary', 'model/gltf+json'].includes(asset.mime)) {
+        throw new Error('A resposta nativa não confirmou a remoção do arquivo GLB/GLTF pessoal.');
+      }
+      return asset;
+    } finally {
+      announceChange(scope);
+    }
+  },
   async planDeletion(scope: ProjectAssetScope, worktreeDirectory: string, assetId: string): Promise<ProjectAssetDeletionPlan> {
     if (scope.personal) throw new Error('A exclusão completa de cópias da worktree está disponível somente para Assets do Projeto.');
     return openCode.projectAssetDeletionPlan(scope.directory, worktreeDirectory, assetId);

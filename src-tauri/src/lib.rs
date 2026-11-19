@@ -29,8 +29,11 @@ mod project_finish_stage;
 mod project_registry;
 mod project_visual_analysis;
 mod studio3d_generation;
+mod studio3d_multiview;
 mod studio3d_trellis;
 mod studio3d_trellis_generation;
+mod studio3d_trellis_refinement;
+mod studio3d_visual_hull;
 mod task_changes;
 mod task_coordinator;
 mod task_manual;
@@ -4123,6 +4126,18 @@ fn append_personal_mirror_context(app: &AppHandle, text: &str) -> Result<String,
     let memory = load_mirror_memory(&directory)?;
     let context = mirror_context(&memory)?;
     Ok(format!("{text}{context}"))
+}
+
+fn personal_send_contextual_text(
+    text: String,
+    include_mirror_context: bool,
+    append_context: impl FnOnce(&str) -> Result<String, String>,
+) -> Result<String, String> {
+    if include_mirror_context {
+        append_context(&text)
+    } else {
+        Ok(text)
+    }
 }
 
 fn attach_personal_reflection(
@@ -8722,13 +8737,18 @@ async fn opencode_personal_send(
     attachments: Vec<ChatAttachmentInput>,
     operation_id: Option<String>,
     operation_instance_id: Option<String>,
+    include_mirror_context: Option<bool>,
     service: State<'_, PersonalOpenCodeService>,
     app: AppHandle,
 ) -> Result<serde_json::Value, String> {
     let profile = service.configure(&app)?;
     let target = service.service.target(true)?;
     let directory = profile.workspace.to_string_lossy().into_owned();
-    let contextual_text = append_personal_mirror_context(&app, &text)?;
+    let contextual_text = personal_send_contextual_text(
+        text,
+        include_mirror_context.unwrap_or(true),
+        |text| append_personal_mirror_context(&app, text),
+    )?;
     let capture_store = app.path().app_local_data_dir().ok();
     let project_id = task_changes::project_id(Path::new(&directory));
     let response = match opencode_v2::send(
@@ -11099,6 +11119,7 @@ pub fn run() {
         .manage(project_registry::ProjectRegistryService::default())
         .manage(studio3d_generation::GenerationState::default())
         .manage(studio3d_trellis_generation::TrellisGenerationState::default())
+        .manage(studio3d_trellis_refinement::TrellisRefinementState::default())
         .plugin(tauri_plugin_dialog::init())
         .plugin(tauri_plugin_opener::init())
         .plugin(tauri_plugin_clipboard_manager::init())
@@ -11165,14 +11186,27 @@ pub fn run() {
             project_assets::personal_asset_import,
             project_assets::personal_asset_read,
             project_assets::personal_asset_remove,
+            project_assets::personal_asset_delete_unreferenced_model,
             studio3d_generation::studio3d_generation_start,
             studio3d_generation::studio3d_generation_cancel,
             studio3d_generation::studio3d_generation_status,
+            studio3d_multiview::studio3d_multiview_preflight,
+            studio3d_visual_hull::studio3d_visual_hull_generate,
             studio3d_trellis::studio3d_trellis_status,
             studio3d_trellis::studio3d_trellis_configure,
             studio3d_trellis_generation::studio3d_trellis_generation_start,
             studio3d_trellis_generation::studio3d_trellis_generation_cancel,
             studio3d_trellis_generation::studio3d_trellis_generation_status,
+            studio3d_trellis_refinement::studio3d_trellis_refinement_sources,
+            studio3d_trellis_refinement::studio3d_trellis_refinement_start,
+            studio3d_trellis_refinement::studio3d_trellis_refinement_cancel,
+            studio3d_trellis_refinement::studio3d_trellis_refinement_status,
+            studio3d_trellis_refinement::studio3d_trellis_refinement_read_result,
+            studio3d_trellis_refinement::studio3d_trellis_refinement_reviews,
+            studio3d_trellis_refinement::studio3d_trellis_refinement_review,
+            studio3d_trellis_refinement::studio3d_trellis_refinement_read_source,
+            studio3d_trellis_refinement::studio3d_trellis_refinement_read_approved,
+            studio3d_trellis_refinement::studio3d_trellis_refinement_mark_registered,
             opencode_auto_activity_dismissals,
             opencode_auto_activity_dismiss,
             opencode_auto_manual_task_completions,
@@ -11304,6 +11338,7 @@ mod tests {
         opencode_config_content_with_task_planning_inner, opencode_config_content_with_todo,
         opencode_health, opencode_messages, opencode_permission_response, opencode_send,
         opencode_sessions, opencode_v2, parse_loopback_port, parse_sse_frame, personal_log_cursor,
+        personal_send_contextual_text,
         personal_provider_error_from_log_line, personal_workspace_directory,
         prepare_personal_profile, prepare_runtime_profile, project_catalog_directory,
         project_instructions_read, project_instructions_save, project_runtime_profile,
@@ -14411,6 +14446,30 @@ mod tests {
         )
         .unwrap_err()
         .contains("provedor vercel não está configurado"));
+    }
+
+    #[test]
+    fn personal_send_can_skip_mirror_memory_for_isolated_text_experiments() {
+        let mut context_loader_called = false;
+        let isolated = personal_send_contextual_text(
+            "pedido isolado".into(),
+            false,
+            |_| {
+                context_loader_called = true;
+                Ok("pedido com contexto".into())
+            },
+        )
+        .expect("isolated send text");
+        assert_eq!(isolated, "pedido isolado");
+        assert!(!context_loader_called);
+
+        let normal = personal_send_contextual_text(
+            "pedido normal".into(),
+            true,
+            |text| Ok(format!("{text} · contexto")),
+        )
+        .expect("normal send text");
+        assert_eq!(normal, "pedido normal · contexto");
     }
 
     #[test]

@@ -273,9 +273,11 @@ export const studio3dGeneration = {
     referenceAssetId: string,
     provenance: { referenceSource: 'original' | 'prepared'; originalReferenceAssetId: string },
     onOperationCreated?: (operationId: string) => void,
+    suppliedOperationId?: string,
   ): Promise<string> {
     await ensureEventBridge();
-    const operationId = crypto.randomUUID();
+    const operationId = suppliedOperationId ?? crypto.randomUUID();
+    if (!/^[a-f0-9-]{36}$/i.test(operationId)) throw new Error('O identificador da operação 3D é inválido.');
     const pending = pendingOperations();
     pending[operationId] = { itemId, referenceAssetId, ...provenance };
     savePendingOperations(pending);

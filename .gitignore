@@ -18,8 +18,14 @@ artifacts/
 /tauri.phase3-final-validation.conf.json
 /tauri.phase3-validation.conf.json
 /vite.main-1421.config.ts
+# Local 3D validation runs and generated model/render outputs
+/references/normandy-*/
+/src-tauri/tauri.phase2b-persistence-validation-v2.conf.json
+/src-tauri/tauri.phase2b-persistence-validation.conf.json
+/src-tauri/tauri.phase2b-validation.conf.json
 # Official OpenCode v2 runtime provisioned locally for development and Tauri bundles
 .opencode-v2.2.5/
+.opencode-v2.2.7/
 
 # Local environment and credentials
 .env

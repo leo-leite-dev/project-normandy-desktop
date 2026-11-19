@@ -1,8 +1,16 @@
 import { describe, expect, it } from 'vitest';
 import { AnimationClip, BoxGeometry, BufferGeometry, Float32BufferAttribute, Group, Mesh, MeshStandardMaterial, Texture } from 'three';
-import { decodeModelAssetDataUrl, inspectModel3DScene } from './Model3DViewer';
+import { decodeModelAssetDataUrl, inspectModel3DScene, model3DCameraFitDistance } from './Model3DViewer';
 
 describe('inspeção local de GLB/GLTF', () => {
+  it('enquadra o modelo sem cortes considerando proporção paisagem e retrato', () => {
+    const landscapeDistance = model3DCameraFitDistance(2, 42, 1.8);
+    const portraitDistance = model3DCameraFitDistance(2, 42, 0.65);
+    expect(landscapeDistance).toBeGreaterThan(2);
+    expect(portraitDistance).toBeGreaterThan(landscapeDistance);
+    expect(model3DCameraFitDistance(0, 42, 1)).toBeGreaterThan(0);
+  });
+
   it('valida MIME/bytes e recusa referências GLTF a arquivos externos', () => {
     const header = new Uint8Array(12);
     header.set([0x67, 0x6c, 0x54, 0x46]);
