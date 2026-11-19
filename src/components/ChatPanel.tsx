@@ -4,11 +4,11 @@ import ReactMarkdown from 'react-markdown';
 import remarkGfm from 'remark-gfm';
 import { writeText } from '@tauri-apps/plugin-clipboard-manager';
 import { isTauri } from '@tauri-apps/api/core';
-import type { ChatMessage, ChatWorkMode, ConnectionState, ProjectVisualAnalysis, SessionActivity, SessionExecutionStatus } from '../types';
+import type { ChatMessage, ChatWorkMode, ConnectionState, OpenCodeSession, ProjectVisualAnalysis, SessionActivity, SessionExecutionStatus } from '../types';
 import avatarUrl from '../../references/normandy-avatar.png';
 import { ReportDialog } from './ReportDialog';
 import type { Provider, ModelSelection } from '../services/opencode';
-import { MAX_ATTACHMENT_COUNT, MAX_ATTACHMENT_TOTAL_BYTES, MAX_IMAGE_BYTES, MAX_BINARY_ATTACHMENT_BYTES, MAX_REFERENCE_LABEL_LENGTH, attachmentAccept, attachmentDisplaySize, attachmentRoleLabel, attachmentUsageLabel, inferAttachmentMime, modelSupportsAttachmentMime, modelSupportsAttachments, prepareAttachments } from '../services/attachments';
+import { MAX_ATTACHMENT_COUNT, MAX_ATTACHMENT_TOTAL_BYTES, MAX_IMAGE_BYTES, MAX_BINARY_ATTACHMENT_BYTES, MAX_REFERENCE_LABEL_LENGTH, attachmentAccept, attachmentDisplaySize, attachmentRoleLabel, attachmentUsageLabel, inferAttachmentMime, modelSupportsAttachmentMime, modelSupportsAttachments, modelSupportsTextOutput, prepareAttachments } from '../services/attachments';
 import { projectAssetAttachmentLimit } from '../services/asset-files';
 import { PROJECT_ASSET_PATH_USE_EVENT, PROJECT_ASSET_REUSE_EVENT, projectAssetScopeKey, projectAssets, queueProjectAssetForReuse } from '../services/project-assets';
 import { projectAssetDirectoryFor, projectEnvironment, rememberProjectAssetDirectory, subscribeProjectAssetDirectory } from '../services/project-environment';
@@ -38,6 +38,7 @@ interface Props {
   demoLabel: string | null;
   openReportOnMount: boolean;
   providers: Provider[];
+  connectedProviders?: string[];
   selectedModel: ModelSelection | null;
   onSelectModel: (model: ModelSelection | null) => void;
   executionLabel: string;
@@ -57,6 +58,7 @@ interface Props {
   onLoadVisualAnalyses?: () => Promise<ProjectVisualAnalysis[]>;
   externalVisualAnalysis?: { analysis: ProjectVisualAnalysis; attachments: ChatAttachment[] } | null;
   onClearExternalVisualAnalysis?: () => void;
+  onDedicatedSessionCreated?: (session: OpenCodeSession, personal: boolean) => void;
 }
 
 const connectionLabel: Record<ConnectionState, string> = {
@@ -67,7 +69,7 @@ const connectionLabel: Record<ConnectionState, string> = {
   web_preview: 'PRÉVIA WEB',
 };
 
-export function ChatPanel({ messages, connection, sending, canCancel, error, onSend, onCancel, demoLabel, openReportOnMount, providers, selectedModel, onSelectModel, executionLabel, executionStatus, freeMode, personalPortraitUrl, canPrepareContinuation, onPrepareContinuation, draftPrefill, onDraftPrefillConsumed, assetDirectory = '', currentActivity = null, workMode = 'general', onWorkModeChange, activeSessionId = null, onAnalyzeVisual, onLoadVisualAnalyses, externalVisualAnalysis = null, onClearExternalVisualAnalysis }: Props) {
+export function ChatPanel({ messages, connection, sending, canCancel, error, onSend, onCancel, demoLabel, openReportOnMount, providers, connectedProviders = [], selectedModel, onSelectModel, executionLabel, executionStatus, freeMode, personalPortraitUrl, canPrepareContinuation, onPrepareContinuation, draftPrefill, onDraftPrefillConsumed, assetDirectory = '', currentActivity = null, workMode = 'general', onWorkModeChange, activeSessionId = null, onAnalyzeVisual, onLoadVisualAnalyses, externalVisualAnalysis = null, onClearExternalVisualAnalysis, onDedicatedSessionCreated }: Props) {
   const [draft, setDraft] = useState('');
   const [questionAnswerNotice, setQuestionAnswerNotice] = useState<string | null>(null);
   const [questionCanceling, setQuestionCanceling] = useState(false);
@@ -146,6 +148,9 @@ export function ChatPanel({ messages, connection, sending, canCancel, error, onS
   const connected = connection === 'connected';
   const selectedProvider = selectedModel ? providers.find((provider) => provider.id === selectedModel.providerID) : undefined;
   const selectedCatalogModel = selectedProvider?.models?.[selectedModel?.modelID ?? ''];
+  const selectedModelSupportsTextInput = Boolean(selectedModel && modelSupportsAttachments(selectedModel.providerID, selectedModel.modelID, providers, false));
+  const selectedModelSupportsTextOutput = Boolean(selectedModel && modelSupportsTextOutput(selectedModel.providerID, selectedModel.modelID, providers));
+  const selectedVariantConfigured = !selectedModel?.variant || Object.prototype.hasOwnProperty.call(selectedCatalogModel?.variants ?? {}, selectedModel.variant);
   const selectableModels = providers.filter((provider) => Object.keys(provider.models ?? {}).length > 0);
   const comparisonAttachments = [currentImage, targetImage].filter((item): item is ChatAttachment => item !== null);
   const pendingAttachments = workMode === 'visual'
@@ -654,7 +659,7 @@ export function ChatPanel({ messages, connection, sending, canCancel, error, onS
   }
 
   const workspaceContext = useContext(WorkspaceSectionContext);
-  if (workspaceContext?.section === 'models3d') return <Model3DWorkspace projectDirectory={freeMode ? '' : assetDirectory} nativeAvailable={isTauri()} />;
+  if (workspaceContext?.section === 'models3d') return <Model3DWorkspace projectDirectory={freeMode ? '' : assetDirectory} nativeAvailable={isTauri()} personalMode={freeMode} connection={connection} connectedProviders={connectedProviders} selectedModel={selectedModel} selectedModelConfigured={Boolean(selectedCatalogModel)} selectedModelSupportsTextInput={selectedModelSupportsTextInput} selectedModelSupportsTextOutput={selectedModelSupportsTextOutput} selectedVariantConfigured={selectedVariantConfigured} onConfigureProfile={() => workspaceContext.navigate('settings')} onDedicatedSessionCreated={onDedicatedSessionCreated} />;
   if (workspaceContext && workspaceContext.section !== 'chat') return null;
 
   return (

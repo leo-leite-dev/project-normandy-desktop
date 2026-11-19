@@ -1,7 +1,10 @@
 import type {
   Studio3DItemType, Studio3DLibraryItem, Studio3DModelFileLink, Studio3DModelQualityStatus,
   Studio3DModelReview, Studio3DPipelineStatus, Studio3DPurpose, Studio3DPreparedReferenceLink,
-  Studio3DReferenceConcern, Studio3DReferenceView, Studio3DVisualReview,
+  Studio3DGeometryRefinementLink,
+  Studio3DReferenceConcern, Studio3DReferenceMetadata, Studio3DReferencePurpose,
+  Studio3DReferenceValidationState, Studio3DReferenceView, Studio3DVisualReview,
+  Studio3DMultiviewTrace, Studio3DMultiviewOperationState, Studio3DVisualHullSettings,
 } from '../types';
 
 export const STUDIO_3D_LIBRARY_CHANGED_EVENT = 'normandy:studio-3d-library-changed';
@@ -16,15 +19,27 @@ export interface NewStudio3DItem {
   purpose: Studio3DPurpose;
 }
 
+export interface Studio3DItemDeletionPlan {
+  item: Studio3DLibraryItem;
+  exclusiveModelAssetIds: string[];
+  preservedModelAssetIds: string[];
+}
+
 const itemTypes: readonly Studio3DItemType[] = ['character', 'creature', 'vehicle', 'object', 'environment', 'other'];
 const purposes: readonly Studio3DPurpose[] = ['static', 'rigging', 'animation', 'concept'];
 const statuses: readonly Studio3DPipelineStatus[] = ['awaiting_reference', 'ready_to_generate', 'generating', 'generated', 'failed', 'needs_review'];
-const referenceViews: readonly Studio3DReferenceView[] = ['front', 'rear', 'side', 'three_quarter', 'other'];
+const referenceViews: readonly Studio3DReferenceView[] = [
+  'front', 'rear', 'left_side', 'right_side', 'top', 'bottom', 'front_left_diagonal', 'front_right_diagonal',
+  'rear_left_diagonal', 'rear_right_diagonal', 'free_perspective', 'component_detail', 'side', 'three_quarter', 'other',
+];
 const referenceConcerns: readonly Studio3DReferenceConcern[] = ['complex_background', 'contains_text', 'promotional_art', 'highly_stylized', 'partial_or_complex_object'];
+const referencePurposes: readonly Studio3DReferencePurpose[] = ['geometry', 'appearance', 'geometry_and_appearance', 'detail'];
+const referenceValidationStates: readonly Studio3DReferenceValidationState[] = ['unvalidated', 'valid', 'invalid', 'duplicate', 'incomplete'];
 const qualityStatuses: readonly Studio3DModelQualityStatus[] = [
   'failed', 'draft', 'improved', 'promising', 'approved_for_retopology', 'rejected_for_animation',
   'low_fidelity', 'needs_better_references', 'visually_validated', 'ready_for_future_rig',
 ];
+const visualHullResolutions = [32, 48, 64, 96, 128] as const;
 const visualReviews: readonly Studio3DVisualReview[] = ['not_reviewed', 'geometry_acceptable', 'geometry_deformed', 'insufficient_detail', 'not_ready_for_rig'];
 
 function isRecord(value: unknown): value is Record<string, unknown> {
@@ -48,7 +63,20 @@ function validModelFileLink(
   referenceAssetIds: readonly string[],
   preparedReferences: readonly Studio3DPreparedReferenceLink[],
 ): value is Studio3DModelFileLink {
-  if (!isRecord(value) || !validAssetId(value.assetId) || !(value.source === 'imported' || value.source === 'generated')) return false;
+  if (!isRecord(value) || !validAssetId(value.assetId)
+    || !(value.source === 'imported' || value.source === 'generated' || value.source === 'refined')) return false;
+  const geometry = value.geometryRefinement;
+  if (value.source === 'refined') {
+    if (!isRecord(geometry) || typeof geometry.operationId !== 'string' || !/^[a-f0-9-]{36}$/i.test(geometry.operationId)
+      || typeof geometry.sourceOperationId !== 'string' || !/^[a-f0-9-]{36}$/i.test(geometry.sourceOperationId)
+      || !validAssetId(geometry.parentGlbSha256) || !validAssetId(geometry.refinedSha256)
+      || geometry.refinedSha256 !== value.assetId || !Number.isSafeInteger(geometry.approvedAt)
+      || geometry.approvalKind !== 'visual_for_future_texturing'
+      || !Array.isArray(geometry.topologyWarnings) || geometry.topologyWarnings.length > 32
+      || !geometry.topologyWarnings.every((warning) => typeof warning === 'string' && warning.length <= 500)) return false;
+  } else if (geometry !== undefined) {
+    return false;
+  }
   if (value.primaryReferenceAssetId === undefined) {
     return value.primaryReferenceSource === undefined && value.primaryReferenceOriginalAssetId === undefined;
   }
@@ -73,6 +101,82 @@ function validConcernMap(value: unknown, allowedAssets: readonly string[]): valu
       && new Set(concerns).size === concerns.length);
 }
 
+function validCameraMetadata(value: unknown): boolean {
+  if (!isRecord(value)) return false;
+  const scalar = (entry: unknown, minimum: number, maximum: number) => entry === undefined
+    || (typeof entry === 'number' && Number.isFinite(entry) && entry >= minimum && entry <= maximum);
+  const vector = (entry: unknown, length: number) => entry === undefined || (Array.isArray(entry) && entry.length === length
+    && entry.every((coordinate) => typeof coordinate === 'number' && Number.isFinite(coordinate) && Math.abs(coordinate) <= 1_000_000));
+  return scalar(value.focalLengthMm, 1, 2_000) && scalar(value.sensorWidthMm, 1, 200)
+    && (value.projection === undefined || value.projection === 'orthographic' || value.projection === 'perspective')
+    && scalar(value.orthographicScale, 0.01, 10_000) && vector(value.principalPoint, 2)
+    && (!Array.isArray(value.principalPoint) || value.principalPoint.every((coordinate) => coordinate >= 0 && coordinate <= 1))
+    && scalar(value.calibrationConfidence, 0, 1) && vector(value.cameraPosition, 3)
+    && vector(value.cameraOrientationQuaternion, 4);
+}
+
+function validReferenceMetadataMap(value: unknown, allowedAssets: readonly string[]): value is Record<string, Studio3DReferenceMetadata> {
+  return isRecord(value) && Object.keys(value).length <= MAX_ASSETS_PER_ITEM
+    && Object.entries(value).every(([assetId, metadata]) => allowedAssets.includes(assetId) && isRecord(metadata)
+      && referenceViews.includes(metadata.perspective as Studio3DReferenceView)
+      && referencePurposes.includes(metadata.purpose as Studio3DReferencePurpose)
+      && Number.isSafeInteger(metadata.priority) && (metadata.priority as number) >= 0 && (metadata.priority as number) <= 100
+      && typeof metadata.selectedForProcessing === 'boolean'
+      && referenceValidationStates.includes(metadata.validationState as Studio3DReferenceValidationState)
+      && (metadata.camera === undefined || validCameraMetadata(metadata.camera)));
+}
+
+function validMultiviewTrace(value: unknown): value is Studio3DMultiviewTrace {
+  if (!isRecord(value) || typeof value.operationId !== 'string' || !/^[a-f0-9-]{36}$/i.test(value.operationId)
+    || !Number.isSafeInteger(value.createdAt) || !['prepared', 'submitted', 'completed', 'failed'].includes(String(value.state))
+    || typeof value.projectId !== 'string' || value.projectId.length > 32_768
+    || !(value.projectAssociation === null || (typeof value.projectAssociation === 'string' && value.projectAssociation.length <= 32_768))
+    || !['modelado_triposr', 'trellis_cpp'].includes(String(value.backend))
+    || !['new_model', 'geometry_only', 'full'].includes(String(value.mode))
+    || !validAssetId(value.primaryReferenceAssetId) || !validAssetId(value.generationInputAssetId)
+    || !Array.isArray(value.expectedEngineInputReferenceAssetIds) || value.expectedEngineInputReferenceAssetIds.length > MAX_ASSETS_PER_ITEM
+    || !value.expectedEngineInputReferenceAssetIds.every(validAssetId)
+    || !Array.isArray(value.errors) || value.errors.length > 32
+    || !value.errors.every((error) => typeof error === 'string' && error.length <= 500)
+    || !Array.isArray(value.references) || value.references.length === 0 || value.references.length > MAX_ASSETS_PER_ITEM) return false;
+  if (![value.generationInputAssetId, value.primaryReferenceAssetId].every(validAssetId)) return false;
+  const capabilities = value.capabilities;
+  if (!isRecord(capabilities) || capabilities.backend !== value.backend || capabilities.mode !== value.mode
+    || !['single_image', 'multi_image'].includes(String(capabilities.inputMode))
+    || typeof capabilities.supportsMultipleImages !== 'boolean' || !Number.isSafeInteger(capabilities.maximumInputImages)
+    || (capabilities.maximumInputImages as number) < 1 || typeof capabilities.supportsCameraMetadata !== 'boolean'
+    || typeof capabilities.preservesExistingGeometry !== 'boolean' || typeof capabilities.separatesComponents !== 'boolean'
+    || typeof capabilities.supportsPbrTextureOutput !== 'boolean' || typeof capabilities.gpuBackend !== 'string'
+    || capabilities.gpuBackend.length > 100 || typeof capabilities.gpuTarget !== 'string' || capabilities.gpuTarget.length > 200
+     || !['code_contract', 'runtime_verified', 'inference_verified'].includes(String(capabilities.evidence))
+     || typeof capabilities.note !== 'string' || capabilities.note.length > 1_000) return false;
+  const output = value.outputPreferences;
+  if (!isRecord(output) || output.format !== 'glb' || typeof output.includeTextures !== 'boolean'
+    || typeof output.includePbr !== 'boolean' || typeof output.preserveGeometry !== 'boolean'
+    || output.includeTextures !== (value.mode !== 'geometry_only')
+    || output.preserveGeometry !== capabilities.preservesExistingGeometry
+    || (output.includePbr && !capabilities.supportsPbrTextureOutput)) return false;
+  if (value.expectedEngineInputReferenceAssetIds.length > (capabilities.maximumInputImages as number)
+    || new Set(value.expectedEngineInputReferenceAssetIds as string[]).size !== value.expectedEngineInputReferenceAssetIds.length
+    || (capabilities.inputMode === 'single_image' && (capabilities.supportsMultipleImages !== false || capabilities.maximumInputImages !== 1))
+    || (value.state === 'prepared' && value.references.some((reference) => isRecord(reference) && reference.passedToGenerationEngine === true))) return false;
+  const ids = new Set<string>();
+  return value.references.every((reference) => isRecord(reference) && validAssetId(reference.assetId)
+    && !ids.has(reference.assetId as string)
+    && (() => {
+      ids.add(reference.assetId as string);
+      return referenceViews.includes(reference.perspective as Studio3DReferenceView)
+        && referencePurposes.includes(reference.purpose as Studio3DReferencePurpose)
+        && Number.isSafeInteger(reference.priority) && (reference.priority as number) >= 0 && (reference.priority as number) <= 100
+        && (reference.camera === undefined || validCameraMetadata(reference.camera))
+        && typeof reference.selectedForProcessing === 'boolean' && typeof reference.forwardedToOrchestrator === 'boolean'
+        && typeof reference.receivedByNativeBackend === 'boolean'
+        && typeof reference.passedToGenerationEngine === 'boolean'
+        && (reference.consumedByEngine === null || typeof reference.consumedByEngine === 'boolean')
+        && (reference.ignoredReason === null || (typeof reference.ignoredReason === 'string' && reference.ignoredReason.length <= 500));
+    })());
+}
+
 function validReviewMap(value: unknown, allowedAssets: readonly string[]): value is Record<string, Studio3DModelReview> {
   return isRecord(value) && Object.keys(value).length <= MAX_ASSETS_PER_ITEM
     && Object.entries(value).every(([assetId, review]) => allowedAssets.includes(assetId)
@@ -80,6 +184,11 @@ function validReviewMap(value: unknown, allowedAssets: readonly string[]): value
       && visualReviews.includes(review.visualReview as Studio3DVisualReview)
       && Number.isSafeInteger(review.reviewedAt)
       && (review.observations === undefined || (typeof review.observations === 'string' && review.observations.length <= 500)));
+}
+
+function validVisualHullSettings(value: unknown, referenceAssetIds: readonly string[]): value is Studio3DVisualHullSettings {
+  return isRecord(value) && visualHullResolutions.includes(value.resolution as (typeof visualHullResolutions)[number])
+    && (value.holdoutAssetId === null || (validAssetId(value.holdoutAssetId) && referenceAssetIds.includes(value.holdoutAssetId)));
 }
 
 function parseItem(value: unknown): Studio3DLibraryItem | null {
@@ -94,18 +203,22 @@ function parseItem(value: unknown): Studio3DLibraryItem | null {
       || !value.referenceAssetIds.includes(value.primaryReferenceAssetId)))
     || !Array.isArray(value.modelFiles) || value.modelFiles.length > MAX_ASSETS_PER_ITEM
     || !value.modelFiles.every((file) => isRecord(file) && validAssetId(file.assetId)
-      && (file.source === 'imported' || file.source === 'generated'))
+      && (file.source === 'imported' || file.source === 'generated' || file.source === 'refined'))
     || !(value.projectAssociation === null || (typeof value.projectAssociation === 'string' && value.projectAssociation.length <= 32_768))
     || !Number.isSafeInteger(value.createdAt) || !Number.isSafeInteger(value.updatedAt)
     || (value.lastError !== undefined && (typeof value.lastError !== 'string' || value.lastError.length > 2_000))) return null;
   const modelAssetIds = (value.modelFiles as Studio3DModelFileLink[]).map((file) => file.assetId);
   if ((value.referenceViews !== undefined && !validAssetMap(value.referenceViews, value.referenceAssetIds as string[], referenceViews))
+    || (value.referenceMetadata !== undefined && !validReferenceMetadataMap(value.referenceMetadata, value.referenceAssetIds as string[]))
     || (value.referenceConcerns !== undefined && !validConcernMap(value.referenceConcerns, value.referenceAssetIds as string[]))
-    || (value.preparedReferences !== undefined && (!Array.isArray(value.preparedReferences)
-      || value.preparedReferences.length > MAX_ASSETS_PER_ITEM
-      || !value.preparedReferences.every((prepared) => validPreparedReference(prepared, value.referenceAssetIds as string[]))
-      || new Set((value.preparedReferences as Studio3DPreparedReferenceLink[]).map((prepared) => prepared.assetId)).size !== value.preparedReferences.length))
-    || (value.modelReviews !== undefined && !validReviewMap(value.modelReviews, modelAssetIds))) return null;
+    || (value.multiviewTraces !== undefined && (!Array.isArray(value.multiviewTraces) || value.multiviewTraces.length > 50
+      || !value.multiviewTraces.every((trace) => validMultiviewTrace(trace))))
+     || (value.preparedReferences !== undefined && (!Array.isArray(value.preparedReferences)
+       || value.preparedReferences.length > MAX_ASSETS_PER_ITEM
+       || !value.preparedReferences.every((prepared) => validPreparedReference(prepared, value.referenceAssetIds as string[]))
+       || new Set((value.preparedReferences as Studio3DPreparedReferenceLink[]).map((prepared) => prepared.assetId)).size !== value.preparedReferences.length))
+     || (value.visualHullSettings !== undefined && !validVisualHullSettings(value.visualHullSettings, value.referenceAssetIds as string[]))
+     || (value.modelReviews !== undefined && !validReviewMap(value.modelReviews, modelAssetIds))) return null;
   const preparedReferences = (value.preparedReferences ?? []) as Studio3DPreparedReferenceLink[];
   if (!(value.modelFiles as unknown[]).every((file) => validModelFileLink(file, value.referenceAssetIds as string[], preparedReferences))) return null;
   return value as unknown as Studio3DLibraryItem;
@@ -174,7 +287,50 @@ export function linkStudio3DReference(itemId: string, assetId: string, view: Stu
       ...item, referenceAssetIds,
       primaryReferenceAssetId: item.primaryReferenceAssetId ?? referenceAssetIds[0],
       referenceViews: { ...item.referenceViews, [assetId]: view },
+      referenceMetadata: item.referenceMetadata?.[assetId] ? item.referenceMetadata : {
+        ...item.referenceMetadata,
+        [assetId]: {
+          perspective: view,
+          purpose: 'geometry_and_appearance',
+          priority: Math.max(1, 100 - (referenceAssetIds.length - 1)),
+          selectedForProcessing: true,
+          validationState: 'unvalidated',
+        },
+      },
       status: item.modelFiles.length > 0 ? 'needs_review' : 'ready_to_generate', lastError: undefined,
+    };
+  });
+}
+
+/** Removes an item-to-reference link only; the private Asset bytes are never deleted. */
+export function unlinkStudio3DReference(itemId: string, assetId: string): Studio3DLibraryItem {
+  if (!validAssetId(assetId)) throw new Error('O Asset ID da referência a remover é inválido.');
+  return updateItem(itemId, (item) => {
+    if (!item.referenceAssetIds.includes(assetId)) throw new Error('A referência não está vinculada a este item.');
+    const preparedIds = (item.preparedReferences ?? []).filter((prepared) => prepared.originalAssetId === assetId).map((prepared) => prepared.assetId);
+    const inUse = item.modelFiles.some((model) => model.primaryReferenceOriginalAssetId === assetId
+      || (model.primaryReferenceSource === 'prepared' && preparedIds.includes(model.primaryReferenceAssetId ?? '')));
+    if (inUse) throw new Error('A referência está citada pela proveniência de uma versão GLB existente e foi mantida para preservar o histórico.');
+    const referenceAssetIds = item.referenceAssetIds.filter((id) => id !== assetId);
+    const referenceViews = { ...item.referenceViews };
+    const referenceMetadata = { ...item.referenceMetadata };
+    const referenceConcerns = { ...item.referenceConcerns };
+    delete referenceViews[assetId];
+    delete referenceMetadata[assetId];
+    delete referenceConcerns[assetId];
+    const preparedReferences = (item.preparedReferences ?? []).filter((prepared) => prepared.originalAssetId !== assetId);
+    return {
+      ...item,
+      referenceAssetIds,
+      primaryReferenceAssetId: item.primaryReferenceAssetId === assetId ? referenceAssetIds[0] : item.primaryReferenceAssetId,
+      referenceViews,
+      referenceMetadata,
+      referenceConcerns,
+      preparedReferences,
+      visualHullSettings: item.visualHullSettings?.holdoutAssetId === assetId
+        ? { ...item.visualHullSettings, holdoutAssetId: null }
+        : item.visualHullSettings,
+      status: referenceAssetIds.length === 0 ? 'awaiting_reference' : item.status,
     };
   });
 }
@@ -187,12 +343,126 @@ export function setStudio3DPrimaryReference(itemId: string, assetId: string): St
   });
 }
 
+export function setStudio3DVisualHullSettings(itemId: string, settings: Studio3DVisualHullSettings): Studio3DLibraryItem {
+  if (!visualHullResolutions.includes(settings.resolution)
+    || (settings.holdoutAssetId !== null && !validAssetId(settings.holdoutAssetId))) {
+    throw new Error('A resolução ou a vista holdout do Visual Hull é inválida.');
+  }
+  return updateItem(itemId, (item) => {
+    if (settings.holdoutAssetId !== null && !item.referenceAssetIds.includes(settings.holdoutAssetId)) {
+      throw new Error('A vista holdout do Visual Hull não está vinculada ao item.');
+    }
+    return { ...item, visualHullSettings: { ...settings } };
+  });
+}
+
 export function setStudio3DReferenceView(itemId: string, assetId: string, view: Studio3DReferenceView): Studio3DLibraryItem {
   if (!validAssetId(assetId) || !referenceViews.includes(view)) throw new Error('Asset ID ou vista da referência 3D inválidos.');
   return updateItem(itemId, (item) => {
     if (!item.referenceAssetIds.includes(assetId)) throw new Error('A imagem não está vinculada a este item 3D.');
-    return { ...item, referenceViews: { ...item.referenceViews, [assetId]: view } };
+    const current = item.referenceMetadata?.[assetId];
+    return {
+      ...item,
+      referenceViews: { ...item.referenceViews, [assetId]: view },
+      referenceMetadata: {
+        ...item.referenceMetadata,
+        [assetId]: {
+          perspective: view,
+          purpose: current?.purpose ?? 'geometry_and_appearance',
+          priority: current?.priority ?? 50,
+          selectedForProcessing: current?.selectedForProcessing ?? true,
+          validationState: 'unvalidated',
+          ...(current?.camera ? { camera: current.camera } : {}),
+        },
+      },
+    };
   });
+}
+
+export function setStudio3DReferenceMetadata(itemId: string, assetId: string, metadata: Studio3DReferenceMetadata): Studio3DLibraryItem {
+  if (!validAssetId(assetId) || !referenceViews.includes(metadata.perspective) || !referencePurposes.includes(metadata.purpose)
+    || !Number.isSafeInteger(metadata.priority) || metadata.priority < 0 || metadata.priority > 100
+    || typeof metadata.selectedForProcessing !== 'boolean' || !referenceValidationStates.includes(metadata.validationState)
+    || (metadata.camera !== undefined && !validCameraMetadata(metadata.camera))) {
+    throw new Error('Os metadados multivista da referência não passaram na validação.');
+  }
+  return updateItem(itemId, (item) => {
+    if (!item.referenceAssetIds.includes(assetId)) throw new Error('A referência não está vinculada ao item selecionado.');
+    return {
+      ...item,
+      referenceViews: { ...item.referenceViews, [assetId]: metadata.perspective },
+      referenceMetadata: { ...item.referenceMetadata, [assetId]: { ...metadata, camera: metadata.camera ? { ...metadata.camera } : undefined } },
+    };
+  });
+}
+
+export function setStudio3DReferenceValidationStates(
+  itemId: string,
+  states: Readonly<Record<string, Studio3DReferenceValidationState>>,
+): Studio3DLibraryItem {
+  return updateItem(itemId, (item) => {
+    const metadata = { ...item.referenceMetadata };
+    for (const [assetId, validationState] of Object.entries(states)) {
+      if (!item.referenceAssetIds.includes(assetId) || !referenceValidationStates.includes(validationState)) continue;
+      const current = metadata[assetId] ?? {
+        perspective: item.referenceViews?.[assetId] ?? 'other', purpose: 'geometry_and_appearance' as const,
+        priority: 50, selectedForProcessing: true, validationState: 'unvalidated' as const,
+      };
+      metadata[assetId] = { ...current, validationState };
+    }
+    return { ...item, referenceMetadata: metadata };
+  });
+}
+
+export function saveStudio3DMultiviewTrace(itemId: string, trace: Studio3DMultiviewTrace): Studio3DLibraryItem {
+  return updateItem(itemId, (item) => {
+    const currentIds = new Set([...item.referenceAssetIds, ...(item.preparedReferences ?? []).map((reference) => reference.assetId)]);
+    if (!validMultiviewTrace(trace) || !item.referenceAssetIds.includes(trace.primaryReferenceAssetId)
+      || !currentIds.has(trace.generationInputAssetId)
+      || trace.references.some((reference) => !item.referenceAssetIds.includes(reference.assetId))) {
+      throw new Error('O registro de rastreabilidade multivista não corresponde ao item selecionado.');
+    }
+    const current = item.multiviewTraces ?? [];
+    const next = current.filter((entry) => entry.operationId !== trace.operationId);
+    next.push(trace);
+    return { ...item, multiviewTraces: next.slice(-50) };
+  });
+}
+
+export function readStudio3DMultiviewTrace(itemId: string, operationId: string): Studio3DMultiviewTrace | null {
+  const item = listStudio3DItems().find((candidate) => candidate.id === itemId);
+  return item?.multiviewTraces?.find((trace) => trace.operationId === operationId) ?? null;
+}
+
+export function setStudio3DMultiviewTraceState(
+  itemId: string,
+  operationId: string,
+  state: Studio3DMultiviewOperationState,
+  consumedAssetIds: readonly string[] | null = null,
+  error?: string,
+): Studio3DLibraryItem {
+  if (!/^[a-f0-9-]{36}$/i.test(operationId) || !['prepared', 'submitted', 'completed', 'failed'].includes(state)
+    || (consumedAssetIds !== null && (consumedAssetIds.length > MAX_ASSETS_PER_ITEM || !consumedAssetIds.every(validAssetId)))
+    || (error !== undefined && error.length > 500)) throw new Error('O estado final da operação multivista é inválido.');
+  return updateItem(itemId, (item) => ({
+    ...item,
+    multiviewTraces: (item.multiviewTraces ?? []).map((trace) => {
+      if (trace.operationId !== operationId || (['completed', 'failed'].includes(trace.state) && ['prepared', 'submitted'].includes(state))) return trace;
+      return {
+        ...trace,
+        state,
+        references: trace.references.map((reference) => ({
+          ...reference,
+          passedToGenerationEngine: ['submitted', 'completed'].includes(state)
+            ? reference.assetId === trace.primaryReferenceAssetId
+            : reference.passedToGenerationEngine,
+          consumedByEngine: consumedAssetIds === null ? reference.consumedByEngine
+            : consumedAssetIds.includes(reference.assetId),
+        })),
+        errors: error ? [...trace.errors, error.slice(0, 500)].slice(-32) : trace.errors,
+      };
+    }),
+  }));
 }
 
 export function setStudio3DReferenceConcerns(itemId: string, assetId: string, concerns: readonly Studio3DReferenceConcern[]): Studio3DLibraryItem {
@@ -243,7 +513,7 @@ export function moveStudio3DReference(itemId: string, assetId: string, direction
 export function linkStudio3DModelFile(
   itemId: string,
   assetId: string,
-  source: Studio3DModelFileLink['source'],
+  source: 'imported' | 'generated',
   provenance?: { primaryReferenceAssetId: string; primaryReferenceSource: 'original' | 'prepared'; primaryReferenceOriginalAssetId: string },
 ): Studio3DLibraryItem {
   if (!validAssetId(assetId)) throw new Error('O modelo não possui um assetId/SHA-256 válido.');
@@ -273,6 +543,33 @@ export function linkStudio3DModelFile(
     const modelReviews = { ...item.modelReviews };
     if (!modelReviews[assetId]) modelReviews[assetId] = { qualityStatus: 'draft', visualReview: 'not_reviewed', reviewedAt: Date.now() };
     return { ...item, modelFiles, modelReviews, status: source === 'generated' ? 'generated' : 'needs_review', lastError: undefined };
+  });
+}
+
+export function linkStudio3DRefinedGeometry(
+  itemId: string,
+  assetId: string,
+  provenance: Studio3DGeometryRefinementLink,
+): Studio3DLibraryItem {
+  if (!validAssetId(assetId) || provenance.refinedSha256 !== assetId
+    || !/^[a-f0-9-]{36}$/i.test(provenance.operationId)
+    || !/^[a-f0-9-]{36}$/i.test(provenance.sourceOperationId)
+    || !validAssetId(provenance.parentGlbSha256)
+    || !Number.isSafeInteger(provenance.approvedAt) || provenance.approvedAt < 0
+    || provenance.approvalKind !== 'visual_for_future_texturing'
+    || !Array.isArray(provenance.topologyWarnings) || provenance.topologyWarnings.length > 32
+    || provenance.topologyWarnings.some((warning) => typeof warning !== 'string' || warning.length > 500)) {
+    throw new Error('A proveniência da geometria aprovada não passou na validação local.');
+  }
+  return updateItem(itemId, (item) => {
+    const existing = item.modelFiles.find((file) => file.assetId === assetId);
+    const modelFiles = existing
+      ? item.modelFiles.map((file) => file.assetId === assetId ? { ...file, source: 'refined' as const, geometryRefinement: provenance } : file)
+      : [...item.modelFiles, { assetId, source: 'refined' as const, geometryRefinement: provenance }];
+    if (modelFiles.length > MAX_ASSETS_PER_ITEM) throw new Error('O item excede 100 versões de modelo 3D.');
+    const modelReviews = { ...item.modelReviews };
+    if (!modelReviews[assetId]) modelReviews[assetId] = { qualityStatus: 'draft', visualReview: 'not_reviewed', reviewedAt: Date.now() };
+    return { ...item, modelFiles, modelReviews, status: 'needs_review', lastError: undefined };
   });
 }
 
@@ -337,6 +634,43 @@ export function associateStudio3DItemWithProject(itemId: string, projectDirector
     if (item.modelFiles.length === 0) throw new Error('Importe um arquivo GLB/GLTF antes de preparar o uso no projeto.');
     return { ...item, projectAssociation: directory };
   });
+}
+
+export function disassociateStudio3DItemFromProject(itemId: string): Studio3DLibraryItem {
+  return updateItem(itemId, (item) => ({ ...item, projectAssociation: null }));
+}
+
+export function planStudio3DItemDeletion(itemId: string): Studio3DItemDeletionPlan {
+  const items = listStudio3DItems();
+  const item = items.find((candidate) => candidate.id === itemId);
+  if (!item) throw new Error('O modelo não existe mais na biblioteca.');
+
+  const otherItems = items.filter((candidate) => candidate.id !== itemId);
+  const modelAssetUsage = new Map<string, number>();
+  const referencedAssets = new Set<string>();
+  for (const candidate of items) {
+    for (const assetId of candidate.referenceAssetIds) referencedAssets.add(assetId);
+    for (const prepared of candidate.preparedReferences ?? []) referencedAssets.add(prepared.assetId);
+  }
+  for (const candidate of otherItems) {
+    for (const modelFile of candidate.modelFiles) {
+      modelAssetUsage.set(modelFile.assetId, (modelAssetUsage.get(modelFile.assetId) ?? 0) + 1);
+    }
+  }
+
+  const modelAssetIds = [...new Set(item.modelFiles.map((modelFile) => modelFile.assetId))];
+  const exclusiveModelAssetIds = modelAssetIds.filter((assetId) =>
+    !modelAssetUsage.has(assetId) && !referencedAssets.has(assetId));
+  const exclusive = new Set(exclusiveModelAssetIds);
+  const preservedModelAssetIds = modelAssetIds.filter((assetId) => !exclusive.has(assetId));
+  return { item, exclusiveModelAssetIds, preservedModelAssetIds };
+}
+
+export function deleteStudio3DItem(itemId: string): Studio3DItemDeletionPlan {
+  const plan = planStudio3DItemDeletion(itemId);
+  const items = listStudio3DItems();
+  saveStudio3DItems(items.filter((candidate) => candidate.id !== itemId));
+  return plan;
 }
 
 export function subscribeStudio3DLibrary(callback: () => void): () => void {

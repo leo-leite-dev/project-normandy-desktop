@@ -146,6 +146,7 @@ export const openCode = {
   importPersonalAsset: (attachment: ChatAttachment) => invoke<ProjectAsset>('personal_asset_import', { attachment }),
   readPersonalAsset: (assetId: string) => invoke<ProjectAssetFile>('personal_asset_read', { assetId }),
   removePersonalAsset: (assetId: string) => invoke<ProjectAsset>('personal_asset_remove', { assetId }),
+  deleteUnreferencedPersonalModelAsset: (assetId: string) => invoke<ProjectAsset>('personal_asset_delete_unreferenced_model', { assetId }),
   projectVisualAnalysisStatus: () => invoke<LocalMirrorVisionStatus>('project_visual_analysis_get_status'),
   runProjectVisualAnalysis: (directory: string, sessionId: string, analysisId: string, sourceKind: 'attachments' | 'screenshot', attachments: ChatAttachment[]) =>
     invoke<ProjectVisualAnalysis>('project_visual_analysis_run', { directory, sessionId, analysisId, sourceKind, attachments }),
@@ -177,7 +178,7 @@ export const openCode = {
   personalUnwatchSession: (sessionId: string) => invoke<void>('opencode_personal_unwatch_session', { sessionId }),
   personalAbortSession: (sessionId: string) => invoke<boolean>('opencode_personal_abort_session', { sessionId }),
   personalSessionIsActive: (sessionId: string) => invoke<boolean>('opencode_personal_session_is_active', { sessionId }),
-  personalSend: (sessionId: string | null, text: string, model?: ModelSelection | null, attachments: ChatAttachment[] = []) => invoke<unknown>('opencode_personal_send', { sessionId, text, providerId: model?.providerID ?? null, modelId: model?.modelID ?? null, variant: model?.variant ?? null, attachments }),
+  personalSend: (sessionId: string | null, text: string, model?: ModelSelection | null, attachments: ChatAttachment[] = [], includeMirrorContext = true) => invoke<unknown>('opencode_personal_send', { sessionId, text, providerId: model?.providerID ?? null, modelId: model?.modelID ?? null, variant: model?.variant ?? null, attachments, includeMirrorContext }),
   personalProviderCatalog: () => invoke<ProviderCatalogSnapshot>('opencode_personal_provider_catalog'),
   personalSetApiKey: (providerID: string, apiKey: string) => invoke<void>('opencode_personal_set_api_key', { providerId: providerID, apiKey }),
   personalSetNvidiaApiKey: (apiKey: string) => invoke<void>('opencode_personal_set_nvidia_api_key', { apiKey }),

@@ -2,6 +2,32 @@ import { invoke } from '@tauri-apps/api/core';
 import { listen } from '@tauri-apps/api/event';
 
 export type Studio3DTrellisAvailability = 'available' | 'absent' | 'invalid';
+export type Studio3DGenerationMode = 'full' | 'geometry_only';
+
+export interface Studio3DGenerationParameters {
+  resolution: number;
+  seed: number;
+  steps: number;
+  gpuIndex: number;
+  requireGpu: boolean;
+  cpuFallbackAllowed: boolean;
+  textureFormat: string;
+  textureEnabled: boolean;
+}
+
+export interface Studio3DGenerationProvenance {
+  engine: string;
+  runtimeVersion: string;
+  backend: string;
+  gpu: string;
+  generationMode: Studio3DGenerationMode;
+  referenceAssetId: string;
+  referenceSha256: string;
+  referenceFilename: string;
+  referenceMime: string;
+  parameters: Studio3DGenerationParameters;
+  resultOrigin: 'local_staging';
+}
 
 export interface Studio3DTrellisValidatedConfiguration {
   resolution: number;
@@ -29,8 +55,8 @@ export interface Studio3DTrellisStatus {
   configuration: Studio3DTrellisValidatedConfiguration | null;
 }
 
-export interface Studio3DTrellisProgress { operationId: string; stage: string; message: string; completed: number | null; total: number | null; logsDirectory: string }
-export type Studio3DTrellisSnapshot = { status: 'running'; result: Studio3DTrellisProgress } | { status: 'completed'; result: Record<string, unknown> } | { status: 'failed'; result: { operationId: string; error: string; cancelled: boolean; logsDirectory: string } };
+export interface Studio3DTrellisProgress { operationId: string; stage: string; message: string; completed: number | null; total: number | null; logsDirectory: string; generationMode?: Studio3DGenerationMode }
+export type Studio3DTrellisSnapshot = { status: 'running'; result: Studio3DTrellisProgress } | { status: 'completed'; result: Record<string, unknown> & { generationMode?: Studio3DGenerationMode; resultLabel?: string; provenance?: Studio3DGenerationProvenance } } | { status: 'failed'; result: { operationId: string; error: string; cancelled: boolean; logsDirectory: string } };
 
 function isRecord(value: unknown): value is Record<string, unknown> {
   return value !== null && typeof value === 'object' && !Array.isArray(value);
@@ -114,8 +140,8 @@ export const studio3dTrellis = {
     const result: unknown = await invoke('studio3d_trellis_configure', { sourceRoot });
     return parseStatus(result);
   },
-  start(operationId: string, referenceAssetId: string): Promise<string> {
-    return invoke('studio3d_trellis_generation_start', { operationId, referenceAssetId, timeoutSeconds: null });
+  start(operationId: string, referenceAssetId: string, generationMode: Studio3DGenerationMode = 'full'): Promise<string> {
+    return invoke('studio3d_trellis_generation_start', { operationId, referenceAssetId, timeoutSeconds: null, generationMode });
   },
   cancel(operationId: string): Promise<boolean> { return invoke('studio3d_trellis_generation_cancel', { operationId }); },
   async operationStatus(operationId: string): Promise<Studio3DTrellisSnapshot | null> {
