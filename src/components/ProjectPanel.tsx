@@ -46,7 +46,7 @@ function readHiddenSessions(project: string): Set<string> {
 
 export function ProjectPanel({ view: requestedView, project, sessions, activeSession, nativeAvailable, onPick, onSelectSession, onRenameSession, onDeleteSession, isSessionRunning, getSessionDisplayStatus, onOpenInstructions, instructionStatus = null, onRefreshInstructionStatus, finishStageBlocked = false, personal = false, onNewSession, onOpenMirror }: Props) {
   const workspaceContext = useContext(WorkspaceSectionContext);
-  const contextualView: ProjectPanelView | undefined = workspaceContext?.section === 'chat' ? 'context'
+  const contextualView: ProjectPanelView | undefined = workspaceContext?.section === 'chat' || workspaceContext?.section === 'visualqa' ? 'context'
     : workspaceContext?.section;
   const view: ProjectPanelView = requestedView ?? contextualView ?? 'all';
   const [hiddenByProject, setHiddenByProject] = useState<Record<string, string[]>>({});

@@ -1,7 +1,7 @@
 import { createContext } from 'react';
 import type { ConnectionState, MirrorReadResult } from '../types';
 
-export type WorkspaceSection = 'chat' | 'project' | 'sessions' | 'assets' | 'models3d' | 'mirror' | 'settings';
+export type WorkspaceSection = 'chat' | 'project' | 'sessions' | 'assets' | 'models3d' | 'mirror' | 'visualqa' | 'settings';
 
 export interface WorkspaceSectionContextValue {
   section: WorkspaceSection;

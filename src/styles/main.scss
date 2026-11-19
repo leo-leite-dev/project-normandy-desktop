@@ -1399,3 +1399,21 @@ button:focus-visible, textarea:focus-visible { outline: 2px solid var(--cyan); o
 @media (prefers-reduced-motion: reduce) {
   .main-navigation__item { transition: none; }
 }
+
+.desktop-shell--visualqa .workspace { grid-template-columns: minmax(0, 1fr); grid-template-rows: minmax(0, 1fr); }
+.visual-qa { grid-column: 1 / -1; min-height: 0; overflow: auto; padding: clamp(16px, 3vw, 32px); }
+.visual-qa__heading { display: flex; align-items: center; justify-content: space-between; gap: 14px; padding-bottom: 14px; border-bottom: 1px solid var(--line); }
+.visual-qa__heading h1 { margin: 7px 0 0; color: #e3f4ff; font-size: clamp(20px, 2vw, 28px); }
+.visual-qa__state { padding: 6px 10px; border: 1px solid var(--line); border-radius: 20px; color: #8faac1; font-size: 11px; }
+.visual-qa__state--success { border-color: #24785f; color: #63e1b5; }.visual-qa__state--error,.visual-qa__state--unavailable { border-color: #7b4146; color: #ffaaa0; }.visual-qa__state--capturing { border-color: #276887; color: #79dfff; }
+.visual-qa__context,.visual-qa__empty,.visual-qa__message { color: #91a9c0; font-size: 12px; line-height: 1.55; overflow-wrap: anywhere; }
+.visual-qa__context strong,.visual-qa__authorized strong { color: #d9ebf8; font-weight: 600; }
+.visual-qa__controls { display: flex; align-items: center; flex-wrap: wrap; gap: 10px; margin: 18px 0; }
+.visual-qa__controls label { color: #91a9c0; font-size: 11px; }
+.visual-qa__controls select { min-width: min(320px, 100%); max-width: 100%; padding: 9px 10px; border: 1px solid var(--line); border-radius: 7px; color: #d9ebf8; background: #081522; }
+.visual-qa__controls > button:not(.secondary-button) { display: inline-flex; align-items: center; gap: 7px; padding: 9px 12px; border: 1px solid #176b95; border-radius: 7px; color: #c9f4ff; background: #0a3450; cursor: pointer; }
+.visual-qa__controls button:disabled { opacity: .5; cursor: not-allowed; }
+.visual-qa__authorized { color: #72dfb5; font-size: 11px; }
+.visual-qa__preview { display: grid; gap: 8px; margin: 18px 0 0; padding: 12px; border: 1px solid var(--line); border-radius: 8px; background: #050d17; }
+.visual-qa__preview img { display: block; max-width: 100%; max-height: min(68vh, 900px); margin: auto; object-fit: contain; }
+.visual-qa__preview figcaption { color: #829bb2; font-size: 10px; text-align: center; }

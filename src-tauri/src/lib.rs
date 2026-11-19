@@ -33,6 +33,7 @@ mod studio3d_trellis_generation;
 mod task_changes;
 mod task_manual;
 mod visual_preview;
+mod visual_qa_capture;
 
 #[derive(Debug, Serialize, Deserialize)]
 #[serde(rename_all = "camelCase")]
@@ -9680,6 +9681,7 @@ pub fn run() {
         .manage(project_finish_stage::ProjectFinishStageService::default())
         .manage(studio3d_generation::GenerationState::default())
         .manage(studio3d_trellis_generation::TrellisGenerationState::default())
+        .manage(visual_qa_capture::VisualQaCaptureState::default())
         .plugin(tauri_plugin_dialog::init())
         .plugin(tauri_plugin_opener::init())
         .plugin(tauri_plugin_clipboard_manager::init())
@@ -9722,6 +9724,10 @@ pub fn run() {
             project_environment::project_screenshots_list,
             project_environment::project_screenshot_capture,
             project_environment::project_screenshot_compare,
+            visual_qa_capture::visual_qa_windows,
+            visual_qa_capture::visual_qa_authorize_window,
+            visual_qa_capture::visual_qa_capture,
+            visual_qa_capture::visual_qa_revoke_window,
             project_environment::project_dev_scripts,
             project_environment::project_localhost_candidates,
             project_environment::project_dev_server_start,

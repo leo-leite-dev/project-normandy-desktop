@@ -7,7 +7,7 @@ export default defineConfig(({ mode }) => ({
   clearScreen: false,
   server: {
     host: '127.0.0.1',
-    port: 1423,
+    port: 1424,
     strictPort: true,
     watch: { ignored: ['**/src-tauri/**', '**/.opencode-v2.2.5/**'] },
   },

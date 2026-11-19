@@ -16,6 +16,34 @@ export interface ProjectScreenshot {
   dataUrl: string;
 }
 
+export interface VisualQaWindow { id: string; processId: number; title: string }
+export interface VisualQaCapture { title: string; width: number; height: number; capturedAt: number; dataUrl: string }
+
+function parseVisualQaWindow(value: unknown): VisualQaWindow {
+  if (!value || typeof value !== 'object') throw new Error('A lista de janelas retornada pelo Windows está inválida.');
+  const item = value as Record<string, unknown>;
+  if (typeof item['id'] !== 'string' || !/^[0-9a-f]+$/i.test(item['id']) || !Number.isSafeInteger(item['processId']) || typeof item['title'] !== 'string' || !item['title'].trim()) {
+    throw new Error('Uma janela retornada pelo Windows está inválida.');
+  }
+  return { id: item['id'], processId: item['processId'] as number, title: item['title'] };
+}
+
+function parseVisualQaCapture(value: unknown): VisualQaCapture {
+  if (!value || typeof value !== 'object') throw new Error('A captura retornada pelo Windows está inválida.');
+  const item = value as Record<string, unknown>;
+  const width = item['width'];
+  const height = item['height'];
+  const dataUrl = item['dataUrl'];
+  if (typeof item['title'] !== 'string' || !item['title'].trim() || typeof width !== 'number' || !Number.isInteger(width) || width <= 0
+    || typeof height !== 'number' || !Number.isInteger(height) || height <= 0 || width * height > 3_145_728
+    || typeof item['capturedAt'] !== 'number' || !Number.isSafeInteger(item['capturedAt'])
+    || typeof dataUrl !== 'string' || !dataUrl.startsWith('data:image/bmp;base64,Qk') || dataUrl.length > 18_000_000
+    || !/^[A-Za-z0-9+/=]+$/.test(dataUrl.slice('data:image/bmp;base64,'.length))) {
+    throw new Error('A captura retornada pelo Windows não passou na validação.');
+  }
+  return { title: item['title'], width, height, capturedAt: item['capturedAt'], dataUrl };
+}
+
 export function requestActivityStreamReconnect(sessionId: string): Promise<void> {
   return new Promise((resolve, reject) => {
     if (typeof window === 'undefined') {
@@ -39,6 +67,18 @@ export function requestActivityStreamReconnect(sessionId: string): Promise<void>
 }
 
 export const openCode = {
+  async visualQaWindows(): Promise<VisualQaWindow[]> {
+    const value: unknown = await invoke('visual_qa_windows');
+    if (!Array.isArray(value) || value.length > 2_000) throw new Error('A lista de janelas retornada pelo Windows está inválida.');
+    return value.map(parseVisualQaWindow);
+  },
+  async visualQaAuthorizeWindow(directory: string, sessionId: string | null, window: VisualQaWindow): Promise<VisualQaWindow> {
+    return parseVisualQaWindow(await invoke('visual_qa_authorize_window', { directory, sessionId, windowId: window.id, processId: window.processId }));
+  },
+  async visualQaCapture(directory: string, sessionId: string | null): Promise<VisualQaCapture> {
+    return parseVisualQaCapture(await invoke('visual_qa_capture', { directory, sessionId }));
+  },
+  visualQaRevokeWindow: () => invoke<void>('visual_qa_revoke_window'),
   structuredPlanningSettings: () => invoke<StructuredPlanningSettings>('opencode_structured_planning_get'),
   setStructuredPlanningEnabled: (enabled: boolean) => invoke<StructuredPlanningSettings>('opencode_structured_planning_set', { enabled }),
   readProjectInstructions: (directory: string) => invoke<string | null>('project_instructions_read', { directory }),
