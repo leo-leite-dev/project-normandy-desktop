@@ -1,5 +1,5 @@
 import { openCode } from './opencode';
-import type { FinishStagePlan, FinishStageProgress, ProjectDevScript, ProjectDevScriptsSnapshot, ProjectDevServerInfo, ProjectLocalhostCandidate, ProjectPackageManager, ProjectWorktree, ProjectWorktreeSnapshot } from '../types';
+import type { FinishStagePlan, FinishStageProgress, ProjectDevScript, ProjectDevScriptsSnapshot, ProjectDevServerInfo, ProjectFileEntry, ProjectFileEntryKind, ProjectFileListing, ProjectLocalhostCandidate, ProjectPackageManager, ProjectPreviewImage, ProjectPreviewImagesListing, ProjectWorktree, ProjectWorktreeSnapshot } from '../types';
 
 const MAX_WORKTREES = 256;
 const MAX_PATH_LENGTH = 32_768;
@@ -274,6 +274,82 @@ export function parseProjectDevScripts(value: unknown): ProjectDevScriptsSnapsho
   return { packageDirectory, packageManager: packageManager as ProjectPackageManager | null, scripts: parsed as ProjectDevScript[] };
 }
 
+function parseProjectFileListing(value: unknown, requestedDirectory: string): ProjectFileListing {
+  const listing = record(value);
+  const relativeDirectory = listing?.['relativeDirectory'];
+  const entries = listing?.['entries'];
+  const normalizedRequested = requestedDirectory.replaceAll('\\', '/');
+  if (!listing || relativeDirectory !== normalizedRequested || !Array.isArray(entries)
+    || entries.length > 2_000) {
+    throw new Error('O inventário do explorador de arquivos está malformado.');
+  }
+  const parsed = entries.map((value): ProjectFileEntry | null => {
+    const item = record(value);
+    if (!item || typeof item['name'] !== 'string' || item['name'].length < 1 || item['name'].length > 512
+      || /[\\/\u0000-\u001f]/.test(item['name']) || item['name'] === '.' || item['name'] === '..'
+      || typeof item['relativePath'] !== 'string' || item['relativePath'].length > 2_048
+      || typeof item['kind'] !== 'string' || !['directory', 'file', 'symlink'].includes(item['kind'])
+      || typeof item['size'] !== 'number' || !Number.isSafeInteger(item['size']) || item['size'] < 0) return null;
+    const expectedPath = normalizedRequested ? `${normalizedRequested}/${item['name']}` : item['name'];
+    if (item['relativePath'] !== expectedPath
+      || item['relativePath'].split('/').some((part) => part === '' || part === '.' || part === '..')) return null;
+    return {
+      name: item['name'], relativePath: item['relativePath'],
+      kind: item['kind'] as ProjectFileEntryKind, size: item['size'],
+    };
+  });
+  if (parsed.some((entry) => entry === null)) throw new Error('Uma entrada do explorador de arquivos está malformada.');
+  return { relativeDirectory: normalizedRequested, entries: parsed as ProjectFileEntry[] };
+}
+
+export function parseProjectPreviewsUiListing(value: unknown): ProjectPreviewImagesListing {
+  const listing = record(value);
+  const images = listing?.['images'];
+  const warnings = listing?.['warnings'];
+  if (!listing || !pathString(listing['directory']) || typeof listing['exists'] !== 'boolean'
+    || !Array.isArray(images) || images.length > 200 || !Array.isArray(warnings) || warnings.length > 32
+    || warnings.some((warning) => typeof warning !== 'string' || warning.length > 1_000)) {
+    throw new Error('A lista de previews-ui retornada pelo aplicativo está malformada.');
+  }
+  const parsed = images.map((value): ProjectPreviewImage | null => {
+    const item = record(value);
+    if (!item || typeof item['filename'] !== 'string' || item['filename'].length < 1 || item['filename'].length > 512
+      || /[\\/\u0000-\u001f\u007f]/.test(item['filename'])
+      || typeof item['relativePath'] !== 'string' || item['relativePath'].length > 2_048
+      || !item['relativePath'].startsWith('previews-ui/')
+      || item['relativePath'].split('/').some((part) => !part || part === '.' || part === '..' || part.startsWith('.'))
+      || item['relativePath'].split('/').at(-1) !== item['filename']
+      || !['image/png', 'image/jpeg', 'image/webp'].includes(String(item['mime']))
+      || typeof item['size'] !== 'number' || !Number.isSafeInteger(item['size']) || item['size'] < 1 || item['size'] > 20 * 1024 * 1024
+      || typeof item['modifiedAt'] !== 'number' || !Number.isSafeInteger(item['modifiedAt']) || item['modifiedAt'] < 0) return null;
+    return {
+      filename: item['filename'], relativePath: item['relativePath'], mime: item['mime'] as ProjectPreviewImage['mime'],
+      size: item['size'], modifiedAt: item['modifiedAt'],
+    };
+  });
+  if (parsed.some((image) => image === null) || (!listing['exists'] && parsed.length > 0)) {
+    throw new Error('Uma screenshot retornada por previews-ui está inválida.');
+  }
+  const directory = listing['directory'];
+  if (typeof directory !== 'string') throw new Error('O caminho da pasta previews-ui retornado pelo aplicativo está inválido.');
+  return {
+    directory, exists: listing['exists'],
+    images: (parsed as ProjectPreviewImage[]).sort((left, right) => right.modifiedAt - left.modifiedAt || left.filename.localeCompare(right.filename)),
+    warnings: warnings as string[],
+  };
+}
+
+function parsePreviewImageData(value: unknown, mime: ProjectPreviewImage['mime']): string {
+  const result = record(value);
+  const dataUrl = result?.['dataUrl'];
+  if (typeof dataUrl !== 'string' || dataUrl.length > 28 * 1024 * 1024
+    || !dataUrl.startsWith(`data:${mime};base64,`)
+    || !/^[A-Za-z0-9+/]+={0,2}$/.test(dataUrl.slice(dataUrl.indexOf(',') + 1))) {
+    throw new Error('Os bytes da screenshot retornados pelo aplicativo estão inválidos.');
+  }
+  return dataUrl;
+}
+
 function parseServerInfo(value: unknown): ProjectDevServerInfo {
   const item = record(value);
   const allowedStates = new Set<ProjectDevServerInfo['state']>(['stopped', 'starting', 'running', 'failed', 'connected']);
@@ -319,6 +395,26 @@ export const projectEnvironment = {
   async worktrees(directory: string): Promise<ProjectWorktreeSnapshot> {
     return parseProjectWorktreeSnapshot(await openCode.projectWorktrees(directory));
   },
+  async files(directory: string, relativeDirectory = ''): Promise<ProjectFileListing> {
+    if (!directory || directory.length > MAX_PATH_LENGTH || relativeDirectory.length > 2_048) {
+      throw new Error('Informe uma pasta válida do projeto para abrir o explorador.');
+    }
+    return parseProjectFileListing(await openCode.projectFileEntries(directory, relativeDirectory), relativeDirectory);
+  },
+  async previewsUiImages(worktreeDirectory: string): Promise<ProjectPreviewImagesListing> {
+    if (!worktreeDirectory || worktreeDirectory.length > MAX_PATH_LENGTH) {
+      throw new Error('A worktree ativa não está disponível para consultar previews-ui.');
+    }
+    return parseProjectPreviewsUiListing(await openCode.projectPreviewsUiList(worktreeDirectory));
+  },
+  async readPreviewsUiImage(worktreeDirectory: string, image: ProjectPreviewImage): Promise<string> {
+    const value: unknown = await openCode.projectPreviewsUiImageRead(
+      worktreeDirectory, image.relativePath, image.size, image.modifiedAt,
+    );
+    return parsePreviewImageData(value, image.mime);
+  },
+  openPreviewsUiFolder: (worktreeDirectory: string): Promise<void> =>
+    openCode.projectPreviewsUiOpenFolder(worktreeDirectory),
   async devScripts(directory: string): Promise<ProjectDevScriptsSnapshot> {
     return parseProjectDevScripts(await openCode.projectDevScripts(directory));
   },

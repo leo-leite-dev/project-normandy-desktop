@@ -1,9 +1,12 @@
 // @vitest-environment jsdom
 import { afterEach, beforeEach, describe, expect, it } from 'vitest';
 import {
-  associateStudio3DItemWithProject, createStudio3DItem, linkStudio3DModelFile, linkStudio3DReference,
+  associateStudio3DItemWithProject, createStudio3DItem, deleteStudio3DItem, disassociateStudio3DItemFromProject,
+  linkStudio3DModelFile, linkStudio3DReference,
+  linkStudio3DRefinedGeometry,
   linkStudio3DPreparedReference, listStudio3DItems, moveStudio3DReference, setStudio3DModelReview, setStudio3DPipelineStatus,
-  setStudio3DPrimaryReference, setStudio3DReferenceConcerns, setStudio3DReferenceView,
+  setStudio3DPrimaryReference, setStudio3DReferenceConcerns, setStudio3DReferenceMetadata,
+  setStudio3DReferenceView, saveStudio3DMultiviewTrace, setStudio3DMultiviewTraceState, setStudio3DVisualHullSettings, unlinkStudio3DReference,
 } from './studio3d-library';
 
 const storageKey = 'normandy:studio-3d-library:v1';
@@ -81,6 +84,97 @@ describe('índice local do Estúdio 3D', () => {
     });
   });
 
+  it('persiste perspectiva, finalidade, prioridade, seleção e validade sem alterar os registros legados', () => {
+    const item = createStudio3DItem({ name: 'Riffshot', type: 'vehicle', purpose: 'animation' });
+    const reference = 'f'.repeat(64);
+    linkStudio3DReference(item.id, reference, 'front');
+    setStudio3DReferenceMetadata(item.id, reference, {
+      perspective: 'front_left_diagonal', purpose: 'appearance', priority: 87,
+      selectedForProcessing: false, validationState: 'valid',
+      camera: { focalLengthMm: 50, cameraPosition: [1, 2, 3], calibrationConfidence: 0.8 },
+    });
+    expect(listStudio3DItems()[0]?.referenceMetadata?.[reference]).toEqual({
+      perspective: 'front_left_diagonal', purpose: 'appearance', priority: 87,
+      selectedForProcessing: false, validationState: 'valid',
+      camera: { focalLengthMm: 50, cameraPosition: [1, 2, 3], calibrationConfidence: 0.8 },
+    });
+  });
+
+  it('persiste resolução e holdout do Visual Hull por item e limpa a vista se ela for desvinculada', () => {
+    const item = createStudio3DItem({ name: 'Visual Hull persistente', type: 'vehicle', purpose: 'concept' });
+    const front = 'a'.repeat(64);
+    const right = 'b'.repeat(64);
+    linkStudio3DReference(item.id, front, 'front');
+    linkStudio3DReference(item.id, right, 'right_side');
+
+    setStudio3DVisualHullSettings(item.id, { holdoutAssetId: right, resolution: 96 });
+    expect(listStudio3DItems()[0]?.visualHullSettings).toEqual({ holdoutAssetId: right, resolution: 96 });
+    expect(() => setStudio3DVisualHullSettings(item.id, { holdoutAssetId: 'c'.repeat(64), resolution: 32 })).toThrow(/não está vinculada/);
+
+    unlinkStudio3DReference(item.id, right);
+    expect(listStudio3DItems()[0]?.visualHullSettings).toEqual({ holdoutAssetId: null, resolution: 96 });
+  });
+
+  it('persiste rastreabilidade de referências encaminhadas e do limite real do motor', () => {
+    const item = createStudio3DItem({ name: 'Riffshot com rastreabilidade', type: 'vehicle', purpose: 'animation' });
+    const front = 'a'.repeat(64);
+    const rear = 'b'.repeat(64);
+    linkStudio3DReference(item.id, front, 'front');
+    linkStudio3DReference(item.id, rear, 'rear');
+    const operationId = '12345678-1234-abcd-1234-1234567890ab';
+    saveStudio3DMultiviewTrace(item.id, {
+      operationId, createdAt: Date.now(), state: 'prepared', projectId: item.id, projectAssociation: null,
+      primaryReferenceAssetId: front, generationInputAssetId: front, backend: 'modelado_triposr', mode: 'new_model',
+      capabilities: {
+        backend: 'modelado_triposr', mode: 'new_model', inputMode: 'single_image', supportsMultipleImages: false,
+        maximumInputImages: 1, supportsCameraMetadata: false, preservesExistingGeometry: false,
+        separatesComponents: false, supportsPbrTextureOutput: false, gpuBackend: 'DirectML',
+        gpuTarget: 'Modelado runtime', evidence: 'code_contract', note: 'Recebe um caminho de imagem.',
+      },
+      outputPreferences: { format: 'glb', includeTextures: true, includePbr: false, preserveGeometry: false },
+      expectedEngineInputReferenceAssetIds: [front],
+      references: [front, rear].map((assetId, index) => ({
+        assetId, perspective: index === 0 ? 'front' : 'rear', purpose: 'geometry_and_appearance', priority: 100 - index,
+        selectedForProcessing: true, forwardedToOrchestrator: true, receivedByNativeBackend: true, passedToGenerationEngine: false,
+        consumedByEngine: null, ignoredReason: index === 0 ? null : 'Limite de uma imagem.',
+      })),
+      errors: [],
+    });
+    expect(listStudio3DItems()[0]?.multiviewTraces?.[0]?.references[0]?.passedToGenerationEngine).toBe(false);
+    setStudio3DMultiviewTraceState(item.id, operationId, 'submitted');
+    const submittedTrace = listStudio3DItems()[0]?.multiviewTraces?.[0];
+    expect(submittedTrace?.state).toBe('submitted');
+    expect(submittedTrace?.references[0]).toMatchObject({ assetId: front, passedToGenerationEngine: true, consumedByEngine: null });
+    setStudio3DMultiviewTraceState(item.id, operationId, 'completed', [front]);
+    expect(listStudio3DItems()[0]?.multiviewTraces?.[0]).toMatchObject({
+      state: 'completed',
+      references: [
+        { assetId: front, forwardedToOrchestrator: true, passedToGenerationEngine: true, consumedByEngine: true },
+        { assetId: rear, forwardedToOrchestrator: true, passedToGenerationEngine: false, consumedByEngine: false, ignoredReason: 'Limite de uma imagem.' },
+      ],
+    });
+  });
+
+  it('desvincula uma referência sem apagar o Asset e protege referências usadas pela proveniência de GLB', () => {
+    const item = createStudio3DItem({ name: 'Referências editáveis', type: 'vehicle', purpose: 'animation' });
+    const front = 'a'.repeat(64);
+    const side = 'b'.repeat(64);
+    linkStudio3DReference(item.id, front, 'front');
+    linkStudio3DReference(item.id, side, 'left_side');
+    unlinkStudio3DReference(item.id, front);
+    expect(listStudio3DItems()[0]).toMatchObject({
+      referenceAssetIds: [side], primaryReferenceAssetId: side,
+      referenceViews: { [side]: 'left_side' },
+    });
+    expect(() => unlinkStudio3DReference(item.id, side)).not.toThrow();
+    linkStudio3DReference(item.id, front, 'front');
+    linkStudio3DModelFile(item.id, 'c'.repeat(64), 'generated', {
+      primaryReferenceAssetId: front, primaryReferenceSource: 'original', primaryReferenceOriginalAssetId: front,
+    });
+    expect(() => unlinkStudio3DReference(item.id, front)).toThrow(/preservar o histórico/);
+    expect(listStudio3DItems()[0]?.referenceAssetIds).toContain(front);
+  });
+
   it('mantém a revisão por GLB e exige revisão visual/topológica explícita para rig futuro', () => {
     const item = createStudio3DItem({ name: 'Carro', type: 'vehicle', purpose: 'static' });
     const assetId = 'c'.repeat(64);
@@ -111,6 +205,29 @@ describe('índice local do Estúdio 3D', () => {
     }
   });
 
+  it('vincula uma geometria aprovada visualmente ao GLB pai, preservando SHA e alertas topológicos', () => {
+    const item = createStudio3DItem({ name: 'Versão refinada', type: 'vehicle', purpose: 'static' });
+    const assetId = 'd'.repeat(64);
+    const provenance = {
+      operationId: '3610f31c-e589-4f72-a6eb-676c3756bea7',
+      sourceOperationId: 'c43c7b8c-9251-42f4-b234-d45a28c25c99',
+      parentGlbSha256: 'a'.repeat(64),
+      refinedSha256: assetId,
+      approvedAt: Date.now(),
+      approvalKind: 'visual_for_future_texturing' as const,
+      topologyWarnings: ['222 arestas abertas', '520 arestas não-manifold'],
+    };
+    linkStudio3DRefinedGeometry(item.id, assetId, provenance);
+
+    expect(listStudio3DItems()[0]).toMatchObject({
+      status: 'needs_review',
+      modelFiles: [{ assetId, source: 'refined', geometryRefinement: provenance }],
+    });
+    expect(() => linkStudio3DRefinedGeometry(item.id, assetId, { ...provenance, refinedSha256: 'e'.repeat(64) }))
+      .toThrow(/proveniência/);
+    expect(localStorage.getItem(storageKey)).not.toContain('data:model/gltf-binary');
+  });
+
   it('vincula a geração somente à imagem principal que pertence ao item', () => {
     const item = createStudio3DItem({ name: 'Carro local', type: 'vehicle', purpose: 'static' });
     const reference = 'a'.repeat(64);
@@ -130,6 +247,48 @@ describe('índice local do Estúdio 3D', () => {
     expect(listStudio3DItems()[0]?.modelFiles[0]).toMatchObject({
       assetId: model, source: 'generated', primaryReferenceAssetId: prepared,
       primaryReferenceSource: 'prepared', primaryReferenceOriginalAssetId: reference,
+    });
+  });
+
+  it('exclui somente o registro e planeja GLBs exclusivos sem atingir modelos compartilhados ou referências', () => {
+    const removed = createStudio3DItem({ name: 'Remover com segurança', type: 'object', purpose: 'static' });
+    const retained = createStudio3DItem({ name: 'Modelo que permanece', type: 'object', purpose: 'static' });
+    const exclusiveModel = 'a'.repeat(64);
+    const sharedModel = 'b'.repeat(64);
+    const originalReference = 'c'.repeat(64);
+    const sharedReference = 'd'.repeat(64);
+    linkStudio3DReference(removed.id, originalReference);
+    linkStudio3DModelFile(removed.id, exclusiveModel, 'imported');
+    linkStudio3DModelFile(removed.id, sharedModel, 'generated');
+    linkStudio3DReference(retained.id, sharedReference);
+    linkStudio3DReference(retained.id, sharedModel);
+    linkStudio3DModelFile(retained.id, sharedModel, 'generated');
+
+    const plan = deleteStudio3DItem(removed.id);
+
+    expect(plan.item.id).toBe(removed.id);
+    expect(plan.exclusiveModelAssetIds).toEqual([exclusiveModel]);
+    expect(plan.preservedModelAssetIds).toEqual([sharedModel]);
+    expect(listStudio3DItems().map((item) => item.id)).toEqual([retained.id]);
+    expect(listStudio3DItems()[0]?.referenceAssetIds).toEqual([sharedReference, sharedModel]);
+    expect(listStudio3DItems()[0]?.modelFiles).toHaveLength(1);
+    expect(plan.item.referenceAssetIds).toEqual([originalReference]);
+  });
+
+  it('remove somente a associação com projeto sem tocar versões ou referências', () => {
+    const item = createStudio3DItem({ name: 'Desvincular projeto', type: 'vehicle', purpose: 'static' });
+    const reference = 'e'.repeat(64);
+    const model = 'f'.repeat(64);
+    linkStudio3DReference(item.id, reference);
+    linkStudio3DModelFile(item.id, model, 'generated');
+    associateStudio3DItemWithProject(item.id, 'C:/Projects/keep');
+
+    disassociateStudio3DItemFromProject(item.id);
+
+    expect(listStudio3DItems()[0]).toMatchObject({
+      projectAssociation: null,
+      referenceAssetIds: [reference],
+      modelFiles: [{ assetId: model, source: 'generated' }],
     });
   });
 });

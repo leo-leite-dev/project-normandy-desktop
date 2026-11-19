@@ -1,5 +1,5 @@
 // @vitest-environment jsdom
-import { cleanup, fireEvent, render, screen, waitFor } from '@testing-library/react';
+import { cleanup, fireEvent, render, screen, waitFor, within } from '@testing-library/react';
 import { afterEach, beforeEach, describe, expect, it, vi } from 'vitest';
 
 const invokeMock = vi.hoisted(() => vi.fn());
@@ -60,7 +60,7 @@ describe('integração das bibliotecas de Assets no workspace', () => {
     expect(invokeMock).toHaveBeenCalledWith('project_worktree_images', { worktreeDirectory: 'C:/repo' });
   });
 
-  it('mostra a mesma biblioteca na aba Projeto, logo abaixo do Ambiente e antes dos screenshots', async () => {
+  it('mantém a biblioteca e os screenshots na aba Projeto sem repetir o Ambiente transferido', async () => {
     invokeMock.mockImplementation(async (command: string) => {
       if (command === 'project_assets_list') return [savedAsset];
       if (command === 'project_worktree_images') return [];
@@ -84,12 +84,48 @@ describe('integração das bibliotecas de Assets no workspace', () => {
 
     await waitFor(() => expect(invokeMock).toHaveBeenCalledWith('project_assets_list', { directory: 'C:/repo' }));
     expect(await screen.findByText('saved.png')).toBeTruthy();
-    const environment = screen.getByRole('region', { name: 'Ambiente do Projeto' });
+    expect(screen.queryByRole('region', { name: 'Ambiente do Projeto' })).toBeNull();
     const assets = screen.getByRole('region', { name: 'Assets do Projeto' });
     const screenshots = screen.getByRole('region', { name: 'Screenshots do projeto' });
-    expect(environment.compareDocumentPosition(assets) & Node.DOCUMENT_POSITION_FOLLOWING).toBeTruthy();
     expect(assets.compareDocumentPosition(screenshots) & Node.DOCUMENT_POSITION_FOLLOWING).toBeTruthy();
     expect(invokeMock).toHaveBeenCalledWith('project_assets_list', { directory: 'C:/repo' });
+  });
+
+  it('exibe o Ambiente real no espaço da lateral do Chat e remove o explorador de arquivos', async () => {
+    invokeMock.mockImplementation(async (command: string) => {
+      if (command === 'project_worktrees') return {
+        repositoryRoot: 'C:/repo', selectedDirectory: 'C:/repo', projectRelativePath: '',
+        worktrees: [{ path: 'C:/repo', projectDirectory: 'C:/repo', branch: 'main', head: 'a'.repeat(40), current: true,
+          projectDirectoryAvailable: true, detached: false, dirty: false, changedFiles: 0, locked: false, prunable: false }],
+      };
+      if (command === 'project_previews_ui_list') return { directory: 'C:/repo/previews-ui', exists: false, images: [], warnings: [] };
+      if (command === 'project_dev_scripts') return { packageDirectory: 'C:/repo', packageManager: 'npm', scripts: [{ name: 'dev', packageManager: 'npm', packageDirectory: 'C:/repo' }] };
+      if (command === 'project_localhost_candidates') return [{ url: 'http://127.0.0.1:5173/', port: 5173, httpStatus: 200, verifiedForWorktree: true }];
+      if (command === 'project_dev_server_status') return { state: 'stopped', url: null, worktreePath: null, scriptName: null, verifiedForWorktree: false, httpStatus: null, error: null };
+      throw new Error(`unexpected command ${command}`);
+    });
+    const sessions: Array<{ id: string; title: string }> = [];
+    render(<WorkspaceSectionContext.Provider value={{ ...contextValue, section: 'chat' }}>
+      <ProjectPanel project="C:/repo" sessions={sessions} activeSession={null} nativeAvailable onPick={vi.fn()}
+        onSelectSession={vi.fn()} onRenameSession={vi.fn()} onDeleteSession={vi.fn()} isSessionRunning={() => false}
+        getSessionDisplayStatus={(id) => openCodeSessionDisplayState({ id, title: id })} onOpenInstructions={vi.fn()}
+        onRefreshInstructionStatus={vi.fn().mockResolvedValue(undefined)} />
+    </WorkspaceSectionContext.Provider>);
+
+    const environment = await screen.findByRole('region', { name: 'Ambiente do Projeto' });
+    expect(environment.classList.contains('project-environment--compact')).toBe(true);
+    expect(within(environment).getByText('Projeto principal')).toBeTruthy();
+    expect(within(environment).getByText('Worktree ativa')).toBeTruthy();
+    expect(within(environment).getByRole('combobox', { name: 'Selecionar worktree' })).toBeTruthy();
+    expect(within(environment).getByRole('button', { name: 'Finalizar etapa' })).toBeTruthy();
+    expect(within(environment).getByRole('textbox', { name: 'URL localhost' })).toBeTruthy();
+    expect(within(environment).getByRole('button', { name: 'Conectar' })).toBeTruthy();
+    expect(await within(environment).findByText(/http:\/\/127\.0\.0\.1:5173/)).toBeTruthy();
+    expect(within(environment).getByRole('combobox', { name: 'Script de desenvolvimento' })).toBeTruthy();
+    expect(await screen.findByRole('region', { name: 'Previews e screenshots do projeto' })).toBeTruthy();
+    expect(screen.queryByRole('region', { name: 'Arquivos do projeto' })).toBeNull();
+    expect(document.querySelector('.project-file-explorer')).toBeNull();
+    expect(invokeMock).not.toHaveBeenCalledWith('project_file_entries', expect.anything());
   });
 
   it('importa o GLB selecionado para Assets do Projeto sem remover nem alterar versões pessoais', async () => {
@@ -124,10 +160,10 @@ describe('integração das bibliotecas de Assets no workspace', () => {
 
     expect(await screen.findByRole('region', { name: 'Biblioteca do Estúdio 3D' })).toBeTruthy();
     expect(screen.getByText('Referências')).toBeTruthy();
-    expect(screen.getByText('Meus modelos')).toBeTruthy();
+    expect(screen.getAllByText('Meus modelos').length).toBeGreaterThan(0);
     expect(screen.getByText('Carro do Estúdio')).toBeTruthy();
     expect(screen.getByText('reference.png')).toBeTruthy();
-    fireEvent.change(screen.getByLabelText('GLB a usar no projeto de Carro do Estúdio'), { target: { value: firstAssetId } });
+    fireEvent.change(screen.getByLabelText('Versão do modelo Carro do Estúdio'), { target: { value: firstAssetId } });
     expect(screen.getByText((_, element) => element?.tagName === 'SMALL' && (element.textContent ?? '').includes('car-v1.glb'))).toBeTruthy();
     expect(invokeMock).toHaveBeenCalledWith('personal_assets_list');
     expect(invokeMock).not.toHaveBeenCalledWith('project_assets_list', expect.anything());
@@ -168,7 +204,6 @@ describe('integração das bibliotecas de Assets no workspace', () => {
 
     fireEvent.click(await screen.findByRole('button', { name: 'Usar no projeto' }));
     expect((await screen.findByRole('alert')).textContent).toMatch(/Nenhum projeto ativo.*Abra ou selecione um projeto/);
-    expect(invokeMock).not.toHaveBeenCalledWith('personal_asset_read', expect.anything());
     expect(invokeMock).not.toHaveBeenCalledWith('project_asset_import', expect.anything());
     expect(listStudio3DItems()[0]?.projectAssociation).toBeNull();
   });

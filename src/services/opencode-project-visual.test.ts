@@ -14,14 +14,14 @@ it('expõe projectVisualAnalyses e a encaminha para o comando de listagem por pr
   expect(invokeMock).toHaveBeenCalledWith('project_visual_analysis_list', { directory: 'C:/work/site', sessionId: 'ses_project' });
 });
 
-it('expõe execução, consulta unitária e status da análise visual do projeto', async () => {
+it('encaminha provider, modelo e variante selecionados à análise visual do projeto', async () => {
   invokeMock.mockResolvedValue({});
-  await openCode.runProjectVisualAnalysis('C:/work/site', 'ses_project', 'visual-1', 'attachments', []);
+  const model = { providerID: 'openai', modelID: 'gpt-5.5', variant: 'high' };
+  await openCode.runProjectVisualAnalysis('C:/work/site', 'ses_project', 'visual-1', 'attachments', [], model);
   expect(invokeMock).toHaveBeenCalledWith('project_visual_analysis_run', {
     directory: 'C:/work/site', sessionId: 'ses_project', analysisId: 'visual-1', sourceKind: 'attachments', attachments: [],
+    providerId: 'openai', modelId: 'gpt-5.5', variant: 'high',
   });
   await openCode.projectVisualAnalysis('C:/work/site', 'ses_project', 'visual-1');
   expect(invokeMock).toHaveBeenLastCalledWith('project_visual_analysis_get', { directory: 'C:/work/site', sessionId: 'ses_project', analysisId: 'visual-1' });
-  await openCode.projectVisualAnalysisStatus();
-  expect(invokeMock).toHaveBeenLastCalledWith('project_visual_analysis_get_status');
 });

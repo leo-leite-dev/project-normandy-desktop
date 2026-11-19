@@ -2,6 +2,7 @@ use base64::Engine;
 use serde::Serialize;
 use serde_json::Value;
 use std::collections::{HashMap, HashSet};
+use std::fs;
 use std::io::{BufRead, BufReader, Read, Write};
 use std::net::TcpStream;
 use std::path::{Path, PathBuf};
@@ -294,6 +295,506 @@ pub(super) fn project_worktree_or_plain_directory(
     }
     let display = display_path(&selected_path);
     Ok((display.clone(), display))
+}
+
+const MAX_PROJECT_FILE_LISTING_ENTRIES: usize = 2_000;
+const MAX_PROJECT_FILE_RELATIVE_PATH_BYTES: usize = 2_048;
+const MAX_PREVIEW_UI_SCAN_ENTRIES: usize = 20_000;
+const MAX_PREVIEW_UI_IMAGES: usize = 200;
+const MAX_PREVIEW_UI_IMAGE_BYTES: u64 = 20 * 1024 * 1024;
+const MAX_PREVIEW_UI_DEPTH: usize = 8;
+
+#[derive(Debug, Clone, Serialize)]
+#[serde(rename_all = "camelCase")]
+pub(crate) struct ProjectFileEntry {
+    pub name: String,
+    pub relative_path: String,
+    pub kind: ProjectFileEntryKind,
+    pub size: u64,
+}
+
+#[derive(Debug, Clone, Copy, Serialize)]
+#[serde(rename_all = "snake_case")]
+pub(crate) enum ProjectFileEntryKind {
+    Directory,
+    File,
+    Symlink,
+}
+
+#[derive(Debug, Clone, Serialize)]
+#[serde(rename_all = "camelCase")]
+pub(crate) struct ProjectFileListing {
+    pub relative_directory: String,
+    pub entries: Vec<ProjectFileEntry>,
+}
+
+fn blocked_project_file_directory(name: &str) -> bool {
+    [
+        ".git",
+        ".normandy",
+        ".opencode",
+        "node_modules",
+        "vendor",
+        "bower_components",
+        "target",
+        "dist",
+        "build",
+        "out",
+        "coverage",
+        ".cache",
+        "cache",
+        "caches",
+        ".next",
+        ".nuxt",
+        ".svelte-kit",
+        ".turbo",
+        ".vite",
+        "playwright-report",
+        "test-results",
+        "artifacts",
+    ]
+    .iter()
+    .any(|blocked| name.eq_ignore_ascii_case(blocked))
+}
+
+fn normalize_project_file_relative_directory(relative: &str) -> Result<Vec<&str>, String> {
+    if relative.len() > MAX_PROJECT_FILE_RELATIVE_PATH_BYTES
+        || relative.starts_with('/')
+        || relative.starts_with('\\')
+        || relative.as_bytes().get(1) == Some(&b':')
+        || relative.chars().any(char::is_control)
+    {
+        return Err("O caminho do explorador de arquivos é inválido.".into());
+    }
+    if relative.is_empty() {
+        return Ok(Vec::new());
+    }
+    let components = relative.split(['/', '\\']).collect::<Vec<_>>();
+    if components.len() > 32
+        || components.iter().any(|component| {
+            component.is_empty()
+                || *component == "."
+                || *component == ".."
+                || component.ends_with('.')
+                || component.ends_with(' ')
+                || component
+                    .chars()
+                    .any(|character| matches!(character, '<' | '>' | ':' | '"' | '|' | '?' | '*'))
+                || blocked_project_file_directory(component)
+        })
+    {
+        return Err("O caminho do explorador contém componentes bloqueados ou inválidos.".into());
+    }
+    Ok(components)
+}
+
+fn project_file_entries_sync(
+    worktree_directory: String,
+    relative_directory: String,
+) -> Result<ProjectFileListing, String> {
+    let (worktree, selected_directory) = project_worktree_or_plain_directory(&worktree_directory)?;
+    let worktree_root = PathBuf::from(worktree)
+        .canonicalize()
+        .map_err(|_| "A raiz da worktree não pôde ser normalizada.".to_string())?;
+    let selected_root = PathBuf::from(selected_directory)
+        .canonicalize()
+        .map_err(|_| "O diretório selecionado do projeto não pôde ser normalizado.".to_string())?;
+    if !selected_root.starts_with(&worktree_root) {
+        return Err("O diretório selecionado saiu da worktree validada.".into());
+    }
+
+    let components = normalize_project_file_relative_directory(&relative_directory)?;
+    let normalized_relative_directory = relative_directory.replace('\\', "/");
+    let mut directory = selected_root.clone();
+    for component in &components {
+        directory.push(component);
+        let metadata = fs::symlink_metadata(&directory).map_err(|_| {
+            "A pasta solicitada não existe ou não pôde ser inspecionada.".to_string()
+        })?;
+        if metadata.file_type().is_symlink() || !metadata.is_dir() {
+            return Err("O caminho solicitado não é uma pasta regular dentro do projeto.".into());
+        }
+    }
+    let canonical_directory = directory
+        .canonicalize()
+        .map_err(|_| "A pasta do explorador não pôde ser normalizada.".to_string())?;
+    if !canonical_directory.starts_with(&selected_root)
+        || !canonical_directory.starts_with(&worktree_root)
+    {
+        return Err("A pasta solicitada não pertence à raiz validada do projeto.".into());
+    }
+
+    let mut entries = Vec::new();
+    for result in fs::read_dir(&canonical_directory)
+        .map_err(|_| "Não foi possível listar esta pasta do projeto.".to_string())?
+    {
+        let entry = result
+            .map_err(|_| "A pasta mudou durante a listagem; atualize o explorador.".to_string())?;
+        let name = entry.file_name().to_string_lossy().into_owned();
+        if name.is_empty()
+            || name.chars().any(char::is_control)
+            || matches!(name.as_str(), "." | "..")
+        {
+            continue;
+        }
+        let metadata = fs::symlink_metadata(entry.path()).map_err(|_| {
+            "Uma entrada mudou durante a listagem; atualize o explorador.".to_string()
+        })?;
+        let kind = if metadata.file_type().is_symlink() {
+            ProjectFileEntryKind::Symlink
+        } else if metadata.is_dir() {
+            if blocked_project_file_directory(&name) {
+                continue;
+            }
+            ProjectFileEntryKind::Directory
+        } else if metadata.is_file() {
+            ProjectFileEntryKind::File
+        } else {
+            continue;
+        };
+        let relative_path = if normalized_relative_directory.is_empty() {
+            name.clone()
+        } else {
+            format!("{normalized_relative_directory}/{}", name)
+        };
+        entries.push(ProjectFileEntry {
+            name,
+            relative_path,
+            kind,
+            size: if metadata.is_file() {
+                metadata.len()
+            } else {
+                0
+            },
+        });
+        if entries.len() > MAX_PROJECT_FILE_LISTING_ENTRIES {
+            return Err(format!(
+                "Esta pasta contém mais de {MAX_PROJECT_FILE_LISTING_ENTRIES} entradas; escolha uma subpasta para continuar."
+            ));
+        }
+    }
+    entries.sort_by(|left, right| {
+        let left_directory = matches!(left.kind, ProjectFileEntryKind::Directory);
+        let right_directory = matches!(right.kind, ProjectFileEntryKind::Directory);
+        right_directory.cmp(&left_directory).then_with(|| {
+            left.name
+                .to_ascii_lowercase()
+                .cmp(&right.name.to_ascii_lowercase())
+        })
+    });
+    Ok(ProjectFileListing {
+        relative_directory: normalized_relative_directory,
+        entries,
+    })
+}
+
+#[tauri::command]
+pub(super) async fn project_file_entries(
+    worktree_directory: String,
+    relative_directory: String,
+) -> Result<ProjectFileListing, String> {
+    tauri::async_runtime::spawn_blocking(move || {
+        project_file_entries_sync(worktree_directory, relative_directory)
+    })
+    .await
+    .map_err(|_| "A listagem do explorador de arquivos foi interrompida.".to_string())?
+}
+
+#[derive(Debug, Clone, Serialize)]
+#[serde(rename_all = "camelCase")]
+pub(crate) struct ProjectPreviewImage {
+    pub filename: String,
+    pub relative_path: String,
+    pub mime: String,
+    pub size: u64,
+    pub modified_at: u64,
+}
+
+#[derive(Debug, Clone, Serialize)]
+#[serde(rename_all = "camelCase")]
+pub(crate) struct ProjectPreviewImagesListing {
+    pub directory: String,
+    pub exists: bool,
+    pub images: Vec<ProjectPreviewImage>,
+    pub warnings: Vec<String>,
+}
+
+fn previews_ui_directory(worktree_directory: &str) -> Result<(PathBuf, PathBuf), String> {
+    let (worktree_path, _) = project_worktree_or_plain_directory(worktree_directory)?;
+    let root = PathBuf::from(worktree_path)
+        .canonicalize()
+        .map_err(|_| "A raiz da worktree não pôde ser normalizada para previews-ui.".to_string())?;
+    Ok((root.clone(), root.join("previews-ui")))
+}
+
+fn preview_image_mime(path: &Path) -> Option<&'static str> {
+    match path.extension()?.to_str()?.to_ascii_lowercase().as_str() {
+        "png" => Some("image/png"),
+        "jpg" | "jpeg" => Some("image/jpeg"),
+        "webp" => Some("image/webp"),
+        _ => None,
+    }
+}
+
+fn preview_modified_at(metadata: &fs::Metadata) -> u64 {
+    metadata
+        .modified()
+        .ok()
+        .and_then(|modified| modified.duration_since(std::time::UNIX_EPOCH).ok())
+        .map(|duration| duration.as_millis().min(u64::MAX as u128) as u64)
+        .unwrap_or(0)
+}
+
+fn project_previews_ui_list_sync(
+    worktree_directory: String,
+) -> Result<ProjectPreviewImagesListing, String> {
+    let (root, previews_path) = previews_ui_directory(&worktree_directory)?;
+    let directory = display_path(&previews_path);
+    match fs::symlink_metadata(&previews_path) {
+        Ok(metadata) if metadata.is_dir() && !metadata.file_type().is_symlink() => {}
+        Ok(_) => return Err("A pasta previews-ui não é um diretório regular seguro.".into()),
+        Err(error) if error.kind() == std::io::ErrorKind::NotFound => {
+            return Ok(ProjectPreviewImagesListing {
+                directory,
+                exists: false,
+                images: Vec::new(),
+                warnings: Vec::new(),
+            });
+        }
+        Err(_) => {
+            return Err("Não foi possível validar a pasta previews-ui da worktree ativa.".into())
+        }
+    }
+    let previews_root = previews_path
+        .canonicalize()
+        .map_err(|_| "A pasta previews-ui não pôde ser normalizada.".to_string())?;
+    if !previews_root.starts_with(&root) {
+        return Err("A pasta previews-ui saiu dos limites da worktree ativa.".into());
+    }
+
+    let mut pending = vec![(previews_root.clone(), 0usize)];
+    let mut entries_seen = 0usize;
+    let mut images = Vec::new();
+    let mut warnings = Vec::new();
+    let mut omitted_warnings = 0usize;
+    while let Some((folder, depth)) = pending.pop() {
+        let mut entries = fs::read_dir(&folder)
+            .map_err(|_| "Não foi possível listar imagens dentro de previews-ui.".to_string())?
+            .map(|entry| {
+                entry.map_err(|_| "Uma entrada mudou durante a leitura de previews-ui.".to_string())
+            })
+            .collect::<Result<Vec<_>, _>>()?;
+        entries.sort_by_key(|entry| entry.file_name().to_string_lossy().to_ascii_lowercase());
+        for entry in entries {
+            entries_seen += 1;
+            if entries_seen > MAX_PREVIEW_UI_SCAN_ENTRIES {
+                return Err(format!("A pasta previews-ui excede o limite de {MAX_PREVIEW_UI_SCAN_ENTRIES} entradas; a galeria não exibirá um inventário parcial."));
+            }
+            let name = entry.file_name().to_string_lossy().into_owned();
+            if name.is_empty() || name.starts_with('.') || name.chars().any(char::is_control) {
+                continue;
+            }
+            let entry_path = entry.path();
+            let metadata = fs::symlink_metadata(&entry_path)
+                .map_err(|_| "Uma entrada de previews-ui mudou durante a leitura.".to_string())?;
+            if metadata.file_type().is_symlink() {
+                continue;
+            }
+            if metadata.is_dir() {
+                if depth < MAX_PREVIEW_UI_DEPTH && !blocked_project_file_directory(&name) {
+                    let canonical = entry_path.canonicalize().map_err(|_| {
+                        "Uma subpasta de previews-ui não pôde ser normalizada.".to_string()
+                    })?;
+                    if !canonical.starts_with(&previews_root) || !canonical.starts_with(&root) {
+                        return Err("Uma subpasta de previews-ui saiu da worktree ativa.".into());
+                    }
+                    pending.push((canonical, depth + 1));
+                }
+                continue;
+            }
+            if !metadata.is_file() {
+                continue;
+            }
+            let Some(mime) = preview_image_mime(&entry_path) else {
+                continue;
+            };
+            if metadata.len() == 0 || metadata.len() > MAX_PREVIEW_UI_IMAGE_BYTES {
+                if warnings.len() < 20 {
+                    warnings.push(format!(
+                        "`{name}` foi ignorado por estar vazio ou exceder 20 MiB."
+                    ));
+                } else {
+                    omitted_warnings += 1;
+                }
+                continue;
+            }
+            let canonical = entry_path
+                .canonicalize()
+                .map_err(|_| "Uma imagem de previews-ui não pôde ser normalizada.".to_string())?;
+            if !canonical.starts_with(&previews_root) || !canonical.starts_with(&root) {
+                return Err("Uma imagem de previews-ui saiu dos limites da worktree ativa.".into());
+            }
+            let relative_path = canonical
+                .strip_prefix(&root)
+                .map_err(|_| {
+                    "Uma imagem de previews-ui saiu dos limites da worktree ativa.".to_string()
+                })?
+                .to_string_lossy()
+                .replace('\\', "/");
+            images.push(ProjectPreviewImage {
+                filename: name,
+                relative_path,
+                mime: mime.into(),
+                size: metadata.len(),
+                modified_at: preview_modified_at(&metadata),
+            });
+            if images.len() > MAX_PREVIEW_UI_IMAGES {
+                return Err(format!("A pasta previews-ui contém mais de {MAX_PREVIEW_UI_IMAGES} imagens suportadas; reduza ou organize a pasta para abrir a galeria."));
+            }
+        }
+    }
+    if omitted_warnings > 0 {
+        warnings.push(format!(
+            "… mais {omitted_warnings} arquivo(s) foram omitidos por limite de tamanho."
+        ));
+    }
+    images.sort_by(|left, right| {
+        right.modified_at.cmp(&left.modified_at).then_with(|| {
+            left.relative_path
+                .to_lowercase()
+                .cmp(&right.relative_path.to_lowercase())
+        })
+    });
+    Ok(ProjectPreviewImagesListing {
+        directory,
+        exists: true,
+        images,
+        warnings,
+    })
+}
+
+#[tauri::command]
+pub(crate) async fn project_previews_ui_list(
+    worktree_directory: String,
+) -> Result<ProjectPreviewImagesListing, String> {
+    tauri::async_runtime::spawn_blocking(move || project_previews_ui_list_sync(worktree_directory))
+        .await
+        .map_err(|_| "A consulta da galeria previews-ui foi interrompida.".to_string())?
+}
+
+#[derive(Debug, Clone, Serialize)]
+#[serde(rename_all = "camelCase")]
+pub(crate) struct ProjectPreviewImageData {
+    pub data_url: String,
+}
+
+fn valid_preview_image_signature(mime: &str, bytes: &[u8]) -> bool {
+    match mime {
+        "image/png" => bytes.starts_with(b"\x89PNG\r\n\x1a\n"),
+        "image/jpeg" => bytes.starts_with(&[0xff, 0xd8, 0xff]),
+        "image/webp" => bytes.len() >= 12 && bytes.starts_with(b"RIFF") && &bytes[8..12] == b"WEBP",
+        _ => false,
+    }
+}
+
+fn project_previews_ui_image_read_sync(
+    worktree_directory: String,
+    relative_path: String,
+    expected_size: u64,
+    expected_modified_at: u64,
+) -> Result<ProjectPreviewImageData, String> {
+    let (root, previews_path) = previews_ui_directory(&worktree_directory)?;
+    let previews_root = previews_path.canonicalize().map_err(|_| {
+        "A pasta previews-ui não existe mais ou não pôde ser normalizada.".to_string()
+    })?;
+    if !previews_root.starts_with(&root) {
+        return Err("A pasta previews-ui saiu dos limites da worktree ativa.".into());
+    }
+    let components = normalize_project_file_relative_directory(&relative_path)?;
+    if components.len() < 2 || components[0] != "previews-ui" {
+        return Err("A imagem solicitada precisa estar dentro de previews-ui.".into());
+    }
+    let candidate = root.join(components.iter().collect::<PathBuf>());
+    let metadata = fs::symlink_metadata(&candidate)
+        .map_err(|_| "A screenshot selecionada não existe mais.".to_string())?;
+    if !metadata.is_file()
+        || metadata.file_type().is_symlink()
+        || metadata.len() != expected_size
+        || metadata.len() > MAX_PREVIEW_UI_IMAGE_BYTES
+        || preview_modified_at(&metadata) != expected_modified_at
+    {
+        return Err(
+            "A screenshot mudou desde a listagem; atualize a galeria antes de abri-la.".into(),
+        );
+    }
+    let mime = preview_image_mime(&candidate)
+        .ok_or("O formato da screenshot selecionada não é PNG, JPEG ou WebP.")?;
+    let canonical = candidate
+        .canonicalize()
+        .map_err(|_| "A screenshot selecionada não pôde ser normalizada.".to_string())?;
+    if !canonical.starts_with(&previews_root) || !canonical.starts_with(&root) {
+        return Err("A screenshot selecionada saiu de previews-ui ou da worktree ativa.".into());
+    }
+    let bytes = fs::read(&canonical)
+        .map_err(|_| "Não foi possível ler a screenshot selecionada.".to_string())?;
+    let after = fs::symlink_metadata(&canonical)
+        .map_err(|_| "A screenshot mudou durante a leitura.".to_string())?;
+    if after.file_type().is_symlink()
+        || !after.is_file()
+        || after.len() != expected_size
+        || preview_modified_at(&after) != expected_modified_at
+        || bytes.len() as u64 != expected_size
+        || !valid_preview_image_signature(mime, &bytes)
+    {
+        return Err("A screenshot mudou ou seu conteúdo não corresponde ao formato declarado; atualize a galeria.".into());
+    }
+    Ok(ProjectPreviewImageData {
+        data_url: format!(
+            "data:{mime};base64,{}",
+            base64::engine::general_purpose::STANDARD.encode(bytes)
+        ),
+    })
+}
+
+#[tauri::command]
+pub(crate) async fn project_previews_ui_image_read(
+    worktree_directory: String,
+    relative_path: String,
+    expected_size: u64,
+    expected_modified_at: u64,
+) -> Result<ProjectPreviewImageData, String> {
+    tauri::async_runtime::spawn_blocking(move || {
+        project_previews_ui_image_read_sync(
+            worktree_directory,
+            relative_path,
+            expected_size,
+            expected_modified_at,
+        )
+    })
+    .await
+    .map_err(|_| "A leitura da screenshot foi interrompida.".to_string())?
+}
+
+#[tauri::command]
+pub(crate) fn project_previews_ui_open_folder(
+    worktree_directory: String,
+    app: AppHandle,
+) -> Result<(), String> {
+    let (root, previews_path) = previews_ui_directory(&worktree_directory)?;
+    let metadata = fs::symlink_metadata(&previews_path)
+        .map_err(|_| "A pasta previews-ui não existe nesta worktree.".to_string())?;
+    if !metadata.is_dir() || metadata.file_type().is_symlink() {
+        return Err("A pasta previews-ui não é um diretório regular seguro.".into());
+    }
+    let canonical = previews_path
+        .canonicalize()
+        .map_err(|_| "A pasta previews-ui não pôde ser normalizada.".to_string())?;
+    if !canonical.starts_with(&root) {
+        return Err("A pasta previews-ui saiu dos limites da worktree ativa.".into());
+    }
+    app.opener()
+        .open_path(canonical.to_string_lossy().into_owned(), None::<&str>)
+        .map_err(|error| format!("Não foi possível abrir previews-ui no Windows: {error}"))
 }
 
 fn package_manager(package: &Value, package_directory: &Path, worktree_root: &Path) -> String {
@@ -1557,6 +2058,18 @@ fn canonical_worktree(path: PathBuf) -> Result<PathBuf, String> {
         .map_err(|_| "Não foi possível normalizar o caminho de uma worktree.".into())
 }
 
+fn containing_worktree_root(
+    paths: impl IntoIterator<Item = PathBuf>,
+    selected_path: &Path,
+) -> Result<PathBuf, String> {
+    paths
+        .into_iter()
+        .filter_map(|path| canonical_worktree(path).ok())
+        .filter(|path| selected_path.starts_with(path))
+        .max_by_key(|path| path.components().count())
+        .ok_or("O diretório selecionado não corresponde a uma worktree Git registrada.".into())
+}
+
 pub(super) fn display_path(path: &Path) -> String {
     let text = path.to_string_lossy().into_owned();
     if let Some(rest) = text.strip_prefix(r"\\?\UNC\") {
@@ -1586,12 +2099,10 @@ fn project_worktrees_sync(directory: String) -> Result<ProjectWorktreeSnapshot, 
         .ok_or(
             "O Git não retornou uma worktree física disponível para representar o repositório.",
         )?;
-    let current_root = entries
-        .iter()
-        .filter_map(|entry| entry.path.as_ref())
-        .filter_map(|path| canonical_worktree(path.clone()).ok())
-        .find(|path| selected_path.starts_with(path))
-        .ok_or("O diretório selecionado não corresponde a uma worktree Git registrada.")?;
+    let current_root = containing_worktree_root(
+        entries.iter().filter_map(|entry| entry.path.clone()),
+        &selected_path,
+    )?;
     let project_relative_path = selected_path
         .strip_prefix(&current_root)
         .map_err(|_| "Não foi possível relacionar o diretório do projeto à sua worktree.")?;
@@ -1922,19 +2433,22 @@ pub(super) fn validate_asset_library_directory(
 #[cfg(test)]
 mod tests {
     use super::{
-        assign_managed_job, command_for_script, dev_server_status_for_worktree, display_path,
-        excluded_localhost_port, git_text, invalid_managed_frontend_error, is_frontend_document,
+        assign_managed_job, command_for_script, containing_worktree_root,
+        dev_server_status_for_worktree, display_path, excluded_localhost_port, git_text,
+        invalid_managed_frontend_error, is_frontend_document,
         managed_root_404_needs_target_route_probe, parse_netstat_loopback_listeners,
         parse_netstat_loopback_ports, parse_worktrees, probe_frontend_url, probe_http_port,
-        project_dev_scripts_sync, project_worktree_or_plain_directory, project_worktrees_sync,
+        project_dev_scripts_sync, project_file_entries_sync, project_previews_ui_image_read_sync,
+        project_previews_ui_list_sync, project_worktree_or_plain_directory, project_worktrees_sync,
         start_server_for_worktree, startup_timed_out, stop_server_for_worktree,
         take_managed_server_if_current, terminate_child_tree, terminate_process_tree,
         validate_asset_library_directory, validate_localhost_url, verified_frontend_info,
         worktree_listener_process_ids, worktree_status, LoopbackListener, ManagedDevServer,
-        ProjectDevServerInfo, ProjectEnvironmentService, ProjectLocalhostCandidate,
-        SERVER_START_TIMEOUT,
+        ProjectDevServerInfo, ProjectEnvironmentService, ProjectFileEntryKind,
+        ProjectLocalhostCandidate, SERVER_START_TIMEOUT,
     };
     use std::collections::HashMap;
+    use std::fs;
     use std::io::{Read, Write};
     use std::net::{TcpListener, TcpStream};
     use std::path::{Path, PathBuf};
@@ -1961,6 +2475,27 @@ mod tests {
         fn drop(&mut self) {
             let _ = std::fs::remove_dir_all(&self.0);
         }
+    }
+
+    #[test]
+    fn containing_worktree_prefers_the_most_specific_nested_root() {
+        let parent = TempDir::new();
+        let nested = parent.0.join("nested-worktree");
+        std::fs::create_dir_all(&nested).expect("create nested worktree fixture");
+        let selected = nested.join("project");
+        std::fs::create_dir_all(&selected).expect("create selected project fixture");
+        let canonical_selected = selected
+            .canonicalize()
+            .expect("canonicalize selected project");
+
+        let root =
+            containing_worktree_root(vec![parent.0.clone(), nested.clone()], &canonical_selected)
+                .expect("resolve deepest containing worktree");
+
+        assert_eq!(
+            root,
+            nested.canonicalize().expect("canonicalize nested root")
+        );
     }
 
     fn git(path: &std::path::Path, args: &[&str]) {
@@ -2071,6 +2606,120 @@ mod tests {
             2
         );
         let _ = std::fs::remove_dir_all(feature);
+    }
+
+    #[test]
+    fn project_file_browser_lists_real_entries_and_rejects_traversal_or_build_directories() {
+        let project = TempDir::new();
+        std::fs::create_dir_all(project.0.join("src/components")).unwrap();
+        std::fs::create_dir_all(project.0.join("node_modules/pkg")).unwrap();
+        std::fs::create_dir_all(project.0.join("target/debug")).unwrap();
+        std::fs::create_dir_all(project.0.join(".git/objects")).unwrap();
+        std::fs::write(project.0.join("README.md"), "source README").unwrap();
+        std::fs::write(project.0.join("src/components/App.tsx"), "source file").unwrap();
+        std::fs::write(project.0.join("node_modules/pkg/index.js"), "dependency").unwrap();
+
+        let root_listing =
+            project_file_entries_sync(project.0.to_string_lossy().into_owned(), String::new())
+                .expect("list project root");
+        assert_eq!(root_listing.relative_directory, "");
+        assert!(root_listing.entries.iter().any(|entry| {
+            entry.name == "src" && matches!(entry.kind, ProjectFileEntryKind::Directory)
+        }));
+        assert!(root_listing.entries.iter().any(|entry| {
+            entry.name == "README.md" && matches!(entry.kind, ProjectFileEntryKind::File)
+        }));
+        assert!(!root_listing
+            .entries
+            .iter()
+            .any(|entry| { matches!(entry.name.as_str(), "node_modules" | "target" | ".git") }));
+
+        let nested_listing = project_file_entries_sync(
+            project.0.to_string_lossy().into_owned(),
+            "src/components".into(),
+        )
+        .expect("list nested source directory");
+        assert!(nested_listing.entries.iter().any(|entry| {
+            entry.relative_path == "src/components/App.tsx"
+                && entry.size == "source file".len() as u64
+        }));
+        assert!(project_file_entries_sync(
+            project.0.to_string_lossy().into_owned(),
+            "../outside".into(),
+        )
+        .is_err());
+    }
+
+    #[test]
+    fn previews_ui_listing_handles_missing_empty_and_sorts_recent_supported_images() {
+        let project = TempDir::new();
+        let missing =
+            project_previews_ui_list_sync(project.0.to_string_lossy().into_owned()).unwrap();
+        assert!(!missing.exists);
+        assert!(missing.images.is_empty());
+
+        let previews = project.0.join("previews-ui");
+        fs::create_dir_all(&previews).unwrap();
+        let empty =
+            project_previews_ui_list_sync(project.0.to_string_lossy().into_owned()).unwrap();
+        assert!(empty.exists);
+        assert!(empty.images.is_empty());
+
+        let image = include_bytes!("../../references/normandy-avatar.png");
+        fs::write(previews.join("old.png"), image).unwrap();
+        std::thread::sleep(Duration::from_millis(25));
+        fs::write(previews.join("recent.png"), image).unwrap();
+        fs::write(previews.join("ignore.gif"), b"gif is not supported").unwrap();
+        let listing =
+            project_previews_ui_list_sync(project.0.to_string_lossy().into_owned()).unwrap();
+        assert_eq!(
+            listing
+                .images
+                .iter()
+                .map(|item| item.filename.as_str())
+                .collect::<Vec<_>>(),
+            vec!["recent.png", "old.png"]
+        );
+        assert!(listing
+            .images
+            .iter()
+            .all(|item| item.relative_path.starts_with("previews-ui/")));
+    }
+
+    #[test]
+    fn previews_ui_image_read_revalidates_path_metadata_and_image_signature() {
+        let project = TempDir::new();
+        let previews = project.0.join("previews-ui");
+        fs::create_dir_all(&previews).unwrap();
+        let bytes = include_bytes!("../../references/normandy-avatar.png");
+        fs::write(previews.join("screen.png"), bytes).unwrap();
+        let item = project_previews_ui_list_sync(project.0.to_string_lossy().into_owned())
+            .unwrap()
+            .images
+            .remove(0);
+        let image = project_previews_ui_image_read_sync(
+            project.0.to_string_lossy().into_owned(),
+            item.relative_path.clone(),
+            item.size,
+            item.modified_at,
+        )
+        .unwrap();
+        assert!(image.data_url.starts_with("data:image/png;base64,"));
+        assert!(project_previews_ui_image_read_sync(
+            project.0.to_string_lossy().into_owned(),
+            "previews-ui/../screen.png".into(),
+            item.size,
+            item.modified_at
+        )
+        .is_err());
+        assert!(project_previews_ui_image_read_sync(
+            project.0.to_string_lossy().into_owned(),
+            item.relative_path,
+            item.size + 1,
+            item.modified_at
+        )
+        .unwrap_err()
+        .contains("mudou desde a listagem"));
     }
 
     #[test]

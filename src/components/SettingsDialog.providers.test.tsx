@@ -3,9 +3,11 @@ import { act, cleanup, fireEvent, render, screen, waitFor } from '@testing-libra
 import { afterEach, describe, expect, it, vi } from 'vitest';
 import { SettingsDialog } from './SettingsDialog';
 import type { Provider } from '../services/opencode';
+import { WorkspaceSectionContext } from './WorkspaceSectionContext';
 
 const providers: Provider[] = [
   { id: 'openai', name: 'OpenAI', models: { 'dynamic-test-model': { id: 'dynamic-test-model', name: 'Dynamic test model', variants: { low: {}, high: {} } } } },
+  { id: 'opencode', name: 'OpenCode', models: { 'big-pickle': { id: 'big-pickle', name: 'Big Pickle' } } },
   { id: 'opencode-go', name: 'OpenCode Go', models: { 'go-model-from-server': { id: 'go-model-from-server' } } },
   { id: 'nvidia', name: 'NVIDIA', models: {} },
   { id: 'anthropic', name: 'Anthropic', models: {} },
@@ -60,6 +62,39 @@ describe('gestão visual de provedores', () => {
     fireEvent.click(screen.getByRole('button', { name: /OpenAI \/ ChatGPT openai/ }));
     fireEvent.change(screen.getByLabelText('Modelo padrão'), { target: { value: 'dynamic-test-model' } });
     expect(onSelectModel).toHaveBeenCalledWith({ providerID: 'openai', modelID: 'dynamic-test-model' });
+  });
+
+  it('autentica OpenCode Console pelo fluxo OAuth oficial e confirma conexão no catálogo', async () => {
+    const flow = { integrationId: 'opencode', attemptId: 'attempt_opencode', methodId: 'device', callbackMethod: 'auto' as const, instructions: 'Conclua no navegador oficial' };
+    const start = vi.fn().mockResolvedValue(flow);
+    const complete = vi.fn().mockResolvedValue(undefined);
+    const refresh = vi.fn().mockResolvedValue(['openai', 'opencode-go', 'opencode']);
+    const cancel = vi.fn().mockResolvedValue(undefined);
+    const context = {
+      section: 'settings' as const,
+      mirror: null,
+      portraitUrl: null,
+      mirrorLoading: false,
+      mirrorError: null,
+      personalConnection: 'disconnected' as const,
+      navigate: vi.fn(),
+      refreshMirror: vi.fn(),
+      openMirrorControls: vi.fn(),
+      projectProviderOAuth: { start, complete, cancel },
+    };
+    render(<WorkspaceSectionContext.Provider value={context}>
+      <SettingsDialog {...baseProps}
+        connectedProviders={['openai', 'opencode-go']}
+        authMethods={{ ...baseProps.authMethods, opencode: [{ type: 'oauth', label: 'OpenCode Console account', methodId: 'device' }] }}
+        selectedModel={{ providerID: 'opencode', modelID: 'big-pickle' }}
+        onRefreshProviders={refresh} />
+    </WorkspaceSectionContext.Provider>);
+
+    fireEvent.click(screen.getByRole('button', { name: 'Entrar com OpenCode Console' }));
+    await waitFor(() => expect(start).toHaveBeenCalledWith('opencode', 'device'));
+    await waitFor(() => expect(complete).toHaveBeenCalledWith(flow, undefined));
+    await waitFor(() => expect(screen.getByText('OpenCode Console conectado e confirmado pelo servidor. Catálogo e modelos atualizados.')).toBeTruthy());
+    expect(refresh).toHaveBeenCalledOnce();
   });
 
   it('separa credencial autenticada de catálogo de modelos configurados no perfil pessoal', () => {

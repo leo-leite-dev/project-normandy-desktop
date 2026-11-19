@@ -19,7 +19,9 @@ const MAX_GLB_BYTES: u64 = 32 * 1024 * 1024;
 static GPU_GENERATION_LOCK: std::sync::Mutex<Option<String>> = std::sync::Mutex::new(None);
 
 pub(super) fn reserve_gpu_generation(operation_id: &str) -> Result<(), String> {
-    let mut active = GPU_GENERATION_LOCK.lock().map_err(|_| "O controle compartilhado de geração 3D está indisponível.".to_string())?;
+    let mut active = GPU_GENERATION_LOCK
+        .lock()
+        .map_err(|_| "O controle compartilhado de geração 3D está indisponível.".to_string())?;
     if active.is_some() {
         return Err("Outra geração 3D (TripoSR ou TRELLIS.2) já está usando recursos locais. Aguarde ou cancele antes de iniciar outra.".into());
     }
@@ -29,7 +31,9 @@ pub(super) fn reserve_gpu_generation(operation_id: &str) -> Result<(), String> {
 
 pub(super) fn release_gpu_generation(operation_id: &str) {
     if let Ok(mut active) = GPU_GENERATION_LOCK.lock() {
-        if active.as_deref() == Some(operation_id) { *active = None; }
+        if active.as_deref() == Some(operation_id) {
+            *active = None;
+        }
     }
 }
 
@@ -988,10 +992,10 @@ pub(super) fn studio3d_generation_start(
     let cancelled = Arc::new(AtomicBool::new(false));
     reserve_gpu_generation(&operation_id)?;
     {
-        let mut active = state
-            .active
-            .lock()
-            .map_err(|_| { release_gpu_generation(&operation_id); "O estado da geração 3D está indisponível.".to_string() })?;
+        let mut active = state.active.lock().map_err(|_| {
+            release_gpu_generation(&operation_id);
+            "O estado da geração 3D está indisponível.".to_string()
+        })?;
         if active.is_some() {
             release_gpu_generation(&operation_id);
             return Err("Já existe uma geração de modelo 3D em andamento.".into());
@@ -1054,8 +1058,8 @@ pub(super) fn studio3d_generation_status(
 #[cfg(test)]
 mod tests {
     use super::{
-        progress_from_line, release_gpu_generation, reports_cpu_fallback, reserve_gpu_generation, safe_operation_id, validate_glb_geometry,
-        validate_reference_provenance,
+        progress_from_line, release_gpu_generation, reports_cpu_fallback, reserve_gpu_generation,
+        safe_operation_id, validate_glb_geometry, validate_reference_provenance,
     };
     use serde_json::json;
 

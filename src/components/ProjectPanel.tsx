@@ -6,6 +6,7 @@ import { InstructionStatusIndicator } from './InstructionStatusIndicator';
 import { ProjectAssetsSection } from './ProjectAssetsSection';
 import { ProjectEnvironmentSection } from './ProjectEnvironmentSection';
 import { ProjectScreenshotsSection } from './ProjectScreenshotsSection';
+import { ProjectPreviewsGallery } from './ProjectPreviewsGallery';
 import { MirrorWorkspace } from './MirrorWorkspace';
 import { Studio3DLibraryPanel } from './Studio3DLibraryPanel';
 import { WorkspaceSectionContext } from './WorkspaceSectionContext';
@@ -65,7 +66,7 @@ export function ProjectPanel({ view: requestedView, project, sessions, activeSes
     rememberProjectAssetDirectory(activeDirectory, repositoryRoot);
   }, [project]);
   useEffect(() => {
-    if (view !== 'assets' || personal || !project || assetDirectoryFor === project) return;
+    if (!['assets', 'project'].includes(view) || personal || !project || assetDirectoryFor === project) return;
     let active = true;
     const cached = projectAssetDirectoryFor(project);
     if (cached) {
@@ -84,6 +85,7 @@ export function ProjectPanel({ view: requestedView, project, sessions, activeSes
   const showProject = view === 'all' || view === 'project';
   const showAssets = view === 'all' || view === 'assets';
   const showSessions = view === 'all' || view === 'sessions';
+  const showEnvironment = view === 'context' || (view === 'all' && showProject && !personal);
 
   function toggleHidden(sessionId: string) {
     const next = new Set(hidden);
@@ -116,14 +118,15 @@ export function ProjectPanel({ view: requestedView, project, sessions, activeSes
   return (
     <section className={`panel project-panel project-panel--${view}`}>
       {view !== 'context' && view !== 'models3d' && <div className="panel-heading"><div><span className="eyebrow">{personal ? 'ESPAÇO PESSOAL' : view === 'assets' ? 'BIBLIOTECA' : view === 'sessions' ? 'HISTÓRICO' : view === 'mirror' ? 'PERFIL PESSOAL' : view === 'settings' ? 'PREFERÊNCIAS LOCAIS' : 'CONTEXTO'}</span><h2><FolderOpen size={16} /> {personal ? 'Conversa livre' : view === 'assets' ? 'Assets do Projeto' : view === 'sessions' ? 'Sessões' : view === 'mirror' ? 'Espelho Vivo' : view === 'settings' ? 'Configurações' : 'Projeto'}</h2></div>{showProject && <button className="icon-button" onClick={onPick} disabled={!nativeAvailable} title="Selecionar pasta do projeto" aria-label="Selecionar projeto"><Plus size={17} /></button>}{showSessions && <button className="icon-button" onClick={personal ? onNewSession : onPick} disabled={!nativeAvailable} title={personal ? 'Criar nova sessão pessoal' : 'Selecionar pasta do projeto'} aria-label={personal ? 'Criar nova sessão pessoal' : 'Selecionar projeto'}><Plus size={17} /></button>}</div>}
-      {view === 'context' && <div className="project-panel__context"><span className="eyebrow">{personal ? 'PERFIL PESSOAL' : 'PROJETO ATIVO'}</span><strong title={project}>{personal ? 'Conversa livre' : project || 'Nenhum projeto selecionado'}</strong>{!personal && <button type="button" className="secondary-button" disabled={!nativeAvailable} onClick={onPick}>Abrir ou trocar projeto</button>}</div>}
+      {view === 'context' && (personal || !project) && <div className="project-panel__context"><span className="eyebrow">{personal ? 'PERFIL PESSOAL' : 'PROJETO ATIVO'}</span><strong title={project}>{personal ? 'Conversa livre' : project || 'Nenhum projeto selecionado'}</strong>{!personal && <button type="button" className="secondary-button" disabled={!nativeAvailable} onClick={onPick}>Abrir ou trocar projeto</button>}</div>}
+      {showEnvironment && <ProjectEnvironmentSection activeDirectory={personal ? '' : project} nativeAvailable={nativeAvailable} compact={view === 'context'} finishStageBlocked={finishStageBlocked || sessions.some((session) => isSessionRunning(session.id))} onRepositoryRootChanged={receiveRepositoryRoot} />}
+      {view === 'context' && <ProjectPreviewsGallery directory={personal ? '' : project} nativeAvailable={nativeAvailable} personal={personal} />}
       {view === 'mirror' && workspaceContext && <MirrorWorkspace mirror={workspaceContext.mirror} portraitUrl={workspaceContext.portraitUrl} loading={workspaceContext.mirrorLoading} error={workspaceContext.mirrorError} personalConnection={workspaceContext.personalConnection} onRefresh={workspaceContext.refreshMirror} onOpenControls={workspaceContext.openMirrorControls} />}
       {view === 'settings' && <div className="project-panel__context"><span className="eyebrow">CONFIGURAÇÕES LOCAIS</span><strong>OpenCode e preferências do Normandy</strong><p>Provedores, modelos, contas e planejamento são configurados pelo OpenCode e pelos controles existentes.</p></div>}
       {view === 'models3d' && <Studio3DLibraryPanel activeProjectDirectory={personal ? '' : project} nativeAvailable={nativeAvailable} />}
       {showProject && <>
         <button className="project-select" onClick={onPick} disabled={!nativeAvailable}><Folder size={17} /><span>{project || 'Selecionar um projeto'}</span><span className="project-select__action">Abrir / alterar</span></button>
         {project && <div className="project-panel__instructions"><button type="button" className="instructions-open-button" onClick={onOpenInstructions}><FileText size={14} /> {personal ? 'Personalidade da Normandy' : 'Instruções da IA'} <span>{personal ? 'PERSONALITY.md' : 'AGENTS.md'}</span></button><InstructionStatusIndicator status={instructionStatus} personal={personal} nativeAvailable={nativeAvailable} onRetry={onRefreshInstructionStatus} /></div>}
-        {!personal && project && <ProjectEnvironmentSection activeDirectory={project} nativeAvailable={nativeAvailable} finishStageBlocked={finishStageBlocked || sessions.some((session) => isSessionRunning(session.id))} onRepositoryRootChanged={receiveRepositoryRoot} />}
         {!personal && project && view === 'project' && (assetDirectoryFor === project
           ? <ProjectAssetsSection key={view} directory={assetDirectory} personal={false} nativeAvailable={nativeAvailable} worktreeDirectory={project} defaultExpanded />
           : <p className="project-assets__empty" role="status">Resolvendo a raiz estável dos Assets para a worktree ativa…</p>)}
@@ -144,7 +147,7 @@ export function ProjectPanel({ view: requestedView, project, sessions, activeSes
         const stateLabel: Record<OpenCodeSessionDisplayState, string> = {
           preparing: 'Preparando envio', checking_session: 'Verificando sessão',
           running: 'Em execução', waiting_model: 'Aguardando modelo', running_tool: 'Executando ferramenta',
-          testing: 'Executando teste', awaiting_authorization: 'Aguardando permissão', processing: 'Processando resultados',
+           testing: 'Executando teste', awaiting_authorization: 'Aguardando permissão', awaiting_input: 'Aguardando resposta', processing: 'Processando resultados',
           cancelling: 'Solicitando interrupção', reconnecting: 'Reconectando', completed: 'Última tarefa concluída',
           failed: 'Última tarefa falhou', interrupted: 'Última tarefa interrompida', cancelled: 'Última tarefa cancelada',
           idle: 'Sessão aberta · sem execução', unknown: 'Estado desconhecido',

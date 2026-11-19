@@ -1,6 +1,7 @@
 import { invoke } from '@tauri-apps/api/core';
 import { INSTRUCTION_STATUS_TIMEOUT_MS, parseInstructionContextStatus, withInstructionStatusTimeout } from './instruction-context';
-import type { ActivityDismissal, ActivityDismissalKind, ChatAttachment, InstructionAgentEvidence, LocalMirrorGenerationResult, LocalMirrorGeneratorStatus, LocalMirrorVisionRunResult, LocalMirrorVisionStatus, ManualTaskCompletion, MirrorAutonomyRun, MirrorGeneratedChoiceDraft, MirrorGeneratedImage, MirrorImageGeneratorCatalog, MirrorImagePreview, MirrorImageResult, MirrorObservationDraft, MirrorReadResult, OpenCodeHealth, OpenCodeRuntimeEvent, OpenCodeSession, ProjectAsset, ProjectAssetDeletionPlan, ProjectAssetDeletionResult, ProjectAssetExportResult, ProjectAssetFile, ProjectAssetImportResult, ProjectVisualAnalysis, ProjectVisualAssetSelection, ProjectWorktreeAssetInventory, ProjectWorktreeImageFile, StructuredPlanningSettings, TaskChangeRecord, VisualPreviewConversation, VisualPreviewRecord, VisualPreviewSessionReference } from '../types';
+import { parsePendingOpenCodeForms, type OpenCodeFormAnswer } from './opencode-forms';
+import type { ActivityDismissal, ActivityDismissalKind, ChatAttachment, InstructionAgentEvidence, LocalMirrorGenerationResult, LocalMirrorGeneratorStatus, LocalMirrorVisionRunResult, LocalMirrorVisionStatus, ManualTaskCompletion, MirrorAutonomyRun, MirrorGeneratedChoiceDraft, MirrorGeneratedImage, MirrorImageGeneratorCatalog, MirrorImagePreview, MirrorImageResult, MirrorObservationDraft, MirrorReadResult, OpenCodeHealth, OpenCodeRuntimeEvent, OpenCodeSession, ProjectAsset, ProjectAssetDeletionPlan, ProjectAssetDeletionResult, ProjectAssetExportResult, ProjectAssetFile, ProjectAssetImportResult, ProjectFileListing, ProjectVisualAnalysis, ProjectVisualAssetSelection, ProjectWorktreeAssetInventory, ProjectWorktreeImageFile, StructuredPlanningSettings, TaskChangeRecord, VisualPreviewConversation, VisualPreviewRecord, VisualPreviewSessionReference } from '../types';
 
 export const ACTIVITY_STREAM_RECONNECT_EVENT = 'normandy:activity-stream-reconnect';
 
@@ -101,6 +102,8 @@ export const openCode = {
     invoke<unknown[]>('opencode_auto_messages', { directory, sessionId }),
   activityHistory: (directory: string, sessionId: string) =>
     invoke<OpenCodeRuntimeEvent[]>('opencode_auto_activity_history', { directory, sessionId }),
+  cancelTaskOperation: (operationId: string, instanceId: string, requestId: string | null) =>
+    invoke<boolean>('opencode_task_operation_cancel', { operationId, instanceId, requestId }),
   activityDismissals: (directory: string, sessionId: string) => invoke<ActivityDismissal[]>('opencode_auto_activity_dismissals', { directory, sessionId }),
   dismissActivityRecord: (directory: string, sessionId: string, recordKind: ActivityDismissalKind, recordId: string) => invoke<ActivityDismissal>('opencode_auto_activity_dismiss', { directory, sessionId, recordKind, recordId }),
   taskChanges: (directory: string, sessionId: string, requestIds: string[]) =>
@@ -112,6 +115,13 @@ export const openCode = {
     invoke<void>('opencode_auto_watch_session', { directory, sessionId }),
   unwatchSession: (directory: string, sessionId: string) =>
     invoke<void>('opencode_auto_unwatch_session', { directory, sessionId }),
+  pendingForms: async (directory: string, sessionId: string) => parsePendingOpenCodeForms(
+    await invoke<unknown>('opencode_auto_pending_forms', { directory, sessionId }), sessionId, directory,
+  ),
+  replyToForm: (directory: string, sessionId: string, formId: string, answer: OpenCodeFormAnswer) =>
+    invoke<'answered'>('opencode_auto_form_reply', { directory, sessionId, formId, answer }),
+  cancelForm: (directory: string, sessionId: string, formId: string) =>
+    invoke<'cancelled'>('opencode_auto_form_cancel', { directory, sessionId, formId }),
   respondToPermission: (directory: string, sessionId: string, permissionId: string, response: 'once' | 'reject') =>
     invoke<boolean>('opencode_auto_permission_response', { directory, sessionId, permissionId, response }),
   abortSession: (directory: string, sessionId: string) =>
@@ -119,10 +129,10 @@ export const openCode = {
   sessionIsActive: (directory: string, sessionId: string) =>
     invoke<boolean>('opencode_auto_session_is_active', { directory, sessionId }),
   providerCatalog: (directory: string | null) => invoke<ProviderCatalogSnapshot>('opencode_auto_provider_catalog', { directory }),
-  send: (directory: string, sessionId: string | null, text: string, model?: ModelSelection | null, attachments: ChatAttachment[] = [], visualAnalysisId: string | null = null, assetDirectory = directory) =>
-    invoke<unknown>('opencode_auto_send', { directory, assetDirectory, sessionId, text, providerId: model?.providerID ?? null, modelId: model?.modelID ?? null, variant: model?.variant ?? null, attachments, visualAnalysisId }),
-  visualPreviewGenerate: (directory: string, contextSessionId: string, text: string, model?: ModelSelection | null, attachments: ChatAttachment[] = [], sourceSessionId: string | null = null, visualAnalysisId: string | null = null, submissionId = `visual-submit-${crypto.randomUUID()}`, assetDirectory = directory, projectAssetFile: ProjectVisualAssetSelection | null = null) =>
-    invoke<VisualPreviewRecord>('visual_preview_generate', { directory, assetDirectory, contextSessionId, sourceSessionId, submissionId, text, providerId: model?.providerID ?? null, modelId: model?.modelID ?? null, variant: model?.variant ?? null, attachments, visualAnalysisId, projectAssetFile }),
+  send: (directory: string, sessionId: string | null, text: string, model?: ModelSelection | null, attachments: ChatAttachment[] = [], visualAnalysisId: string | null = null, assetDirectory = directory, operationId: string | null = null, operationInstanceId: string | null = null) =>
+    invoke<unknown>('opencode_auto_send', { directory, assetDirectory, sessionId, text, providerId: model?.providerID ?? null, modelId: model?.modelID ?? null, variant: model?.variant ?? null, attachments, visualAnalysisId, operationId, operationInstanceId }),
+  visualPreviewGenerate: (directory: string, contextSessionId: string, text: string, model?: ModelSelection | null, attachments: ChatAttachment[] = [], sourceSessionId: string | null = null, visualAnalysisId: string | null = null, submissionId = `visual-submit-${crypto.randomUUID()}`, assetDirectory = directory, projectAssetFiles: ProjectVisualAssetSelection[] = []) =>
+    invoke<VisualPreviewRecord>('visual_preview_generate', { directory, assetDirectory, contextSessionId, sourceSessionId, submissionId, text, providerId: model?.providerID ?? null, modelId: model?.modelID ?? null, variant: model?.variant ?? null, attachments, visualAnalysisId, projectAssetFiles }),
   visualPreviewApply: (directory: string, previewId: string) =>
     invoke<VisualPreviewRecord>('visual_preview_apply', { directory, previewId }),
   visualPreviewRetryScreenshot: (directory: string, previewId: string, route: string, interactiveAuth: boolean) =>
@@ -141,6 +151,14 @@ export const openCode = {
     invoke<boolean>('visual_preview_abort_execution', { directory, previewId }),
   projectAssets: (directory: string) => invoke<ProjectAsset[]>('project_assets_list', { directory }),
   projectWorktrees: (directory: string) => invoke<unknown>('project_worktrees', { directory }),
+  projectFileEntries: (worktreeDirectory: string, relativeDirectory: string) =>
+    invoke<ProjectFileListing>('project_file_entries', { worktreeDirectory, relativeDirectory }),
+  projectPreviewsUiList: (worktreeDirectory: string) =>
+    invoke<unknown>('project_previews_ui_list', { worktreeDirectory }),
+  projectPreviewsUiImageRead: (worktreeDirectory: string, relativePath: string, expectedSize: number, expectedModifiedAt: number) =>
+    invoke<unknown>('project_previews_ui_image_read', { worktreeDirectory, relativePath, expectedSize, expectedModifiedAt }),
+  projectPreviewsUiOpenFolder: (worktreeDirectory: string) =>
+    invoke<void>('project_previews_ui_open_folder', { worktreeDirectory }),
   async projectScreenshots(directory: string): Promise<ProjectScreenshot[]> {
     const value: unknown = await invoke('project_screenshots_list', { directory });
     if (!Array.isArray(value) || value.length > 100) throw new Error('A lista de screenshots retornada pelo projeto está inválida.');
@@ -186,9 +204,10 @@ export const openCode = {
   importPersonalAsset: (attachment: ChatAttachment) => invoke<ProjectAsset>('personal_asset_import', { attachment }),
   readPersonalAsset: (assetId: string) => invoke<ProjectAssetFile>('personal_asset_read', { assetId }),
   removePersonalAsset: (assetId: string) => invoke<ProjectAsset>('personal_asset_remove', { assetId }),
+  runProjectVisualAnalysis: (directory: string, sessionId: string, analysisId: string, sourceKind: 'attachments' | 'screenshot', attachments: ChatAttachment[], model: ModelSelection | null) =>
+    invoke<ProjectVisualAnalysis>('project_visual_analysis_run', { directory, sessionId, analysisId, sourceKind, attachments, providerId: model?.providerID ?? null, modelId: model?.modelID ?? null, variant: model?.variant ?? null }),
+  deleteUnreferencedPersonalModelAsset: (assetId: string) => invoke<ProjectAsset>('personal_asset_delete_unreferenced_model', { assetId }),
   projectVisualAnalysisStatus: () => invoke<LocalMirrorVisionStatus>('project_visual_analysis_get_status'),
-  runProjectVisualAnalysis: (directory: string, sessionId: string, analysisId: string, sourceKind: 'attachments' | 'screenshot', attachments: ChatAttachment[]) =>
-    invoke<ProjectVisualAnalysis>('project_visual_analysis_run', { directory, sessionId, analysisId, sourceKind, attachments }),
   projectVisualAnalyses: (directory: string, sessionId: string) =>
     invoke<ProjectVisualAnalysis[]>('project_visual_analysis_list', { directory, sessionId }),
   projectVisualAnalysis: (directory: string, sessionId: string, analysisId: string) =>
@@ -199,6 +218,9 @@ export const openCode = {
   startOpenAIOAuth: (methodId: string, directory: string | null) => invoke<OAuthStart>('opencode_auto_openai_oauth_start', { methodId, directory }),
   completeOpenAIOAuth: (flow: OAuthStart, code?: string, directory?: string | null) => invoke<void>('opencode_auto_openai_oauth_complete', { integrationId: flow.integrationId, attemptId: flow.attemptId, code: code ?? null, directory: directory ?? null }),
   cancelOpenAIOAuth: (flow: OAuthStart, directory?: string | null) => invoke<void>('opencode_auto_openai_oauth_cancel', { integrationId: flow.integrationId, attemptId: flow.attemptId, directory: directory ?? null }),
+  startOpenCodeOAuth: (methodId: string, directory: string) => invoke<OAuthStart>('opencode_auto_provider_oauth_start', { providerId: 'opencode', methodId, directory }),
+  completeOpenCodeOAuth: (flow: OAuthStart, code: string | undefined, directory: string) => invoke<void>('opencode_auto_provider_oauth_complete', { providerId: 'opencode', integrationId: flow.integrationId, attemptId: flow.attemptId, code: code ?? null, directory }),
+  cancelOpenCodeOAuth: (flow: OAuthStart, directory: string) => invoke<void>('opencode_auto_provider_oauth_cancel', { providerId: 'opencode', integrationId: flow.integrationId, attemptId: flow.attemptId, directory }),
   personalHealth: () => invoke<OpenCodeHealth>('opencode_personal_health'),
   personalSessions: () => invoke<OpenCodeSession[]>('opencode_personal_sessions'),
   personalCreateSession: () => invoke<OpenCodeSession>('opencode_personal_create_session'),
@@ -217,7 +239,7 @@ export const openCode = {
   personalUnwatchSession: (sessionId: string) => invoke<void>('opencode_personal_unwatch_session', { sessionId }),
   personalAbortSession: (sessionId: string) => invoke<boolean>('opencode_personal_abort_session', { sessionId }),
   personalSessionIsActive: (sessionId: string) => invoke<boolean>('opencode_personal_session_is_active', { sessionId }),
-  personalSend: (sessionId: string | null, text: string, model?: ModelSelection | null, attachments: ChatAttachment[] = []) => invoke<unknown>('opencode_personal_send', { sessionId, text, providerId: model?.providerID ?? null, modelId: model?.modelID ?? null, variant: model?.variant ?? null, attachments }),
+  personalSend: (sessionId: string | null, text: string, model?: ModelSelection | null, attachments: ChatAttachment[] = [], operationId: string | null = null, operationInstanceId: string | null = null, includeMirrorContext = true) => invoke<unknown>('opencode_personal_send', { sessionId, text, providerId: model?.providerID ?? null, modelId: model?.modelID ?? null, variant: model?.variant ?? null, attachments, operationId, operationInstanceId, includeMirrorContext }),
   personalProviderCatalog: () => invoke<ProviderCatalogSnapshot>('opencode_personal_provider_catalog'),
   personalSetApiKey: (providerID: string, apiKey: string) => invoke<void>('opencode_personal_set_api_key', { providerId: providerID, apiKey }),
   personalSetNvidiaApiKey: (apiKey: string) => invoke<void>('opencode_personal_set_nvidia_api_key', { apiKey }),
@@ -270,7 +292,7 @@ export interface ProviderConfigResponse { providers: Provider[]; default?: Model
 export interface ProviderAuthMethod { type: 'api' | 'oauth'; label: string; methodId?: string; integrationId?: string; prompts?: Array<{ type: 'text' | 'select'; key: string; message: string; placeholder?: string; options?: Array<{ label: string; value: string }> }>; }
 export interface ProviderAccountStatus { status: 'needs_auth'; message: string; url?: string; }
 export interface ProviderAccount { id: string; integrationId: string; label: string; method: 'key' | 'oauth' | 'external'; active: boolean; status?: ProviderAccountStatus; }
-export interface OAuthStart { integrationId: string; attemptId: string; methodId: string; callbackMethod: 'auto' | 'code'; instructions: string; }
+export interface OAuthStart { integrationId: string; attemptId: string; methodId: string; callbackMethod: 'auto' | 'code'; instructions: string; directory?: string; }
 export interface ProviderCatalogSnapshot { catalog: ProviderResponse; configured: ProviderConfigResponse; authMethods: Record<string, ProviderAuthMethod[]>; accounts: Record<string, ProviderAccount[]>; }
 
 export function personalProvidersWithConfiguredModels(

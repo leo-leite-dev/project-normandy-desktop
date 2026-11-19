@@ -1,0 +1,378 @@
+import { invoke } from '@tauri-apps/api/core';
+import type { OpenCodeRuntimeEvent } from '../types';
+import { workspaceContextKey, workspaceStateStore, type OperationReference, type WorkspaceContext } from './workspace-state';
+
+interface NativeTaskOperationSnapshot {
+  activeOperation: OperationReference | null;
+  operations: OperationReference[];
+}
+
+const operationStatuses = new Set<OperationReference['status']>([
+  'preparing', 'running', 'unconfirmed', 'cancelling', 'completed', 'failed', 'interrupted', 'cancelled',
+]);
+
+function isRecord(value: unknown): value is Record<string, unknown> {
+  return typeof value === 'object' && value !== null && !Array.isArray(value);
+}
+
+function isNullableString(value: unknown): value is string | null {
+  return value === null || typeof value === 'string';
+}
+
+function isTaskProgressSnapshot(value: unknown): boolean {
+  if (!isRecord(value) || !Array.isArray(value.steps) || !Number.isSafeInteger(value.since)
+    || !(value.updatedAt === null || Number.isSafeInteger(value.updatedAt))) return false;
+  return value.steps.every((step) => isRecord(step) && typeof step.content === 'string'
+    && ['pending', 'executing', 'completed', 'failed', 'interrupted', 'cancelled', 'unconfirmed'].includes(String(step.status)));
+}
+
+function parseNativeOperation(value: unknown): OperationReference {
+  if (!isRecord(value) || typeof value.operationId !== 'string' || typeof value.instanceId !== 'string'
+    || !['chat', 'visual_preview'].includes(String(value.kind)) || !operationStatuses.has(value.status as OperationReference['status'])
+    || !['project', 'personal'].includes(String(value.instance)) || typeof value.directory !== 'string'
+    || typeof value.monitoringReady !== 'boolean' || !Number.isSafeInteger(value.startedAt)
+    || !(value.finishedAt === null || Number.isSafeInteger(value.finishedAt))
+    || !isNullableString(value.requestId) || !isNullableString(value.projectId) || !isNullableString(value.worktreeId)
+    || !isNullableString(value.sessionId) || !isNullableString(value.providerId) || !isNullableString(value.modelId)
+    || !isNullableString(value.variant) || !isNullableString(value.agentId) || !isNullableString(value.error)
+    || !(value.progress === null || isTaskProgressSnapshot(value.progress))
+    || !(value.result === null || (isRecord(value.result) && isNullableString(value.result.assistantMessageId)
+      && operationStatuses.has(value.result.outcome as OperationReference['status'])))
+    || (value.instance === 'project') !== (typeof value.projectId === 'string' && typeof value.worktreeId === 'string')) {
+    throw new Error('O snapshot de operação retornado pelo coordenador nativo é inválido.');
+  }
+  return value as unknown as OperationReference;
+}
+
+function parseNativeSnapshot(value: unknown): NativeTaskOperationSnapshot {
+  if (!isRecord(value) || !Array.isArray(value.operations)) {
+    throw new Error('O snapshot global de operações do coordenador nativo é inválido.');
+  }
+  const operations = value.operations.map(parseNativeOperation);
+  const operationIds = new Set(operations.map((operation) => operation.operationId));
+  if (operationIds.size !== operations.length) {
+    throw new Error('O snapshot contém OperationIds duplicados.');
+  }
+  const activeOperation = value.activeOperation === null ? null : parseNativeOperation(value.activeOperation);
+  if (activeOperation && (!operationIds.has(activeOperation.operationId)
+    || !['preparing', 'running', 'unconfirmed', 'cancelling'].includes(activeOperation.status))) {
+    throw new Error('A operação ativa não pertence ao snapshot do coordenador nativo.');
+  }
+  return { activeOperation, operations };
+}
+
+export interface BeginTaskOperation {
+  operationId: string;
+  requestId?: string | null;
+  sessionId: string | null;
+  kind: OperationReference['kind'];
+  providerId: string | null;
+  modelId: string | null;
+  variant: string | null;
+  agentId: string | null;
+}
+
+function normalizedDirectory(directory: string): string {
+  return directory.replaceAll('/', '\\').replace(/\\+$/, '').toLowerCase();
+}
+
+export class TaskCoordinator {
+  readonly instanceId = `normandy-${crypto.randomUUID()}`;
+  private readonly nativeOperationQueues = new Map<string, Promise<void>>();
+
+  private enqueueNativeOperation(operationId: string, action: () => Promise<void>): Promise<void> {
+    const previous = this.nativeOperationQueues.get(operationId) ?? Promise.resolve();
+    const next = previous.catch(() => undefined).then(action);
+    this.nativeOperationQueues.set(operationId, next);
+    void next.then(
+      () => { if (this.nativeOperationQueues.get(operationId) === next) this.nativeOperationQueues.delete(operationId); },
+      () => { if (this.nativeOperationQueues.get(operationId) === next) this.nativeOperationQueues.delete(operationId); },
+    );
+    return next;
+  }
+
+  begin(context: WorkspaceContext, input: BeginTaskOperation): OperationReference {
+    const active = this.getActiveOperation();
+    if (active) {
+      throw new Error(`A operação ${active.operationId} ainda está ${active.status}; aguarde sua conclusão ou cancelamento confirmado.`);
+    }
+    const operation = workspaceStateStore.beginOperation(context, {
+      ...input,
+      instanceId: this.instanceId,
+      requestId: input.requestId ?? null,
+      sessionId: input.sessionId,
+    });
+    return operation;
+  }
+
+  async beginNative(context: WorkspaceContext, input: BeginTaskOperation): Promise<OperationReference> {
+    const operation = parseNativeOperation(await invoke<unknown>('opencode_task_operation_begin', {
+      input: {
+        ...input,
+        instanceId: this.instanceId,
+        requestId: input.requestId ?? null,
+        sessionId: input.sessionId,
+        instance: context.instance,
+        projectId: context.projectId,
+        worktreeId: context.worktreeId,
+        directory: context.directory,
+      },
+    }));
+    this.mirrorNativeOperation(operation);
+    return operation;
+  }
+
+  async refreshNativeSnapshot(): Promise<void> {
+    const snapshot = parseNativeSnapshot(await invoke<unknown>('opencode_task_operation_snapshot'));
+    for (const operation of snapshot.operations) this.mirrorNativeOperation(operation);
+  }
+
+  mirrorNativeOperation(value: unknown): boolean {
+    let operation: OperationReference;
+    try {
+      operation = parseNativeOperation(value);
+    } catch {
+      return false;
+    }
+    const context: WorkspaceContext = {
+      instance: operation.instance,
+      projectId: operation.projectId,
+      worktreeId: operation.worktreeId,
+      directory: operation.directory,
+    };
+    const existing = workspaceStateStore.get(context).operations.find((item) => item.operationId === operation.operationId);
+    const terminalStatuses: OperationReference['status'][] = ['completed', 'failed', 'interrupted', 'cancelled'];
+    if (existing && terminalStatuses.includes(existing.status)) {
+      if (operation.status !== existing.status) return false;
+      return true;
+    }
+    workspaceStateStore.upsertOperation(context, operation);
+    return true;
+  }
+
+  private persistNativeStatus(operation: OperationReference, confirmedTerminal: boolean): void {
+    if (typeof window === 'undefined' || !('__TAURI_INTERNALS__' in window)) return;
+    void this.enqueueNativeOperation(operation.operationId, async () => {
+      const nativeOperation = parseNativeOperation(await invoke<unknown>('opencode_task_operation_update', {
+        operationId: operation.operationId,
+        instanceId: operation.instanceId,
+        requestId: operation.requestId,
+        status: operation.status,
+        error: operation.error,
+        assistantMessageId: operation.result?.assistantMessageId ?? null,
+        confirmedTerminal,
+        monitoringReady: operation.monitoringReady,
+      }));
+      this.mirrorNativeOperation(nativeOperation);
+    }).catch(() => undefined);
+  }
+
+  async attachSession(context: WorkspaceContext, operationId: string, sessionId: string): Promise<void> {
+    workspaceStateStore.attachOperationSession(context, operationId, sessionId);
+    const operation = workspaceStateStore.get(context).operations.find((item) => item.operationId === operationId);
+    if (operation && typeof window !== 'undefined' && '__TAURI_INTERNALS__' in window) {
+      await this.enqueueNativeOperation(operationId, async () => {
+        const nativeOperation = parseNativeOperation(await invoke<unknown>('opencode_task_operation_attach_session', {
+          operationId, instanceId: operation.instanceId, sessionId,
+        }));
+        this.mirrorNativeOperation(nativeOperation);
+      });
+    }
+  }
+
+  async associateRequest(context: WorkspaceContext, operationId: string, requestId: string): Promise<void> {
+    workspaceStateStore.associateRequest(context, operationId, requestId);
+    const operation = workspaceStateStore.get(context).operations.find((item) => item.operationId === operationId);
+    if (operation && typeof window !== 'undefined' && '__TAURI_INTERNALS__' in window) {
+      await this.enqueueNativeOperation(operationId, async () => {
+        const nativeOperation = parseNativeOperation(await invoke<unknown>('opencode_task_operation_associate_request', {
+          operationId, instanceId: operation.instanceId, requestId,
+        }));
+        this.mirrorNativeOperation(nativeOperation);
+      });
+    }
+  }
+
+  markMonitoringReady(context: WorkspaceContext, operationId: string, ready = true): void {
+    this.updateOperation(context, operationId, (operation) => ({
+      ...operation,
+      monitoringReady: ready,
+      status: ready && operation.status === 'preparing' ? 'running' : operation.status,
+    }));
+    const operation = workspaceStateStore.get(context).operations.find((item) => item.operationId === operationId);
+    if (operation) this.persistNativeStatus(operation, false);
+  }
+
+  markStatus(context: WorkspaceContext, operationId: string, status: OperationReference['status'], error: string | null = null, assistantMessageId: string | null = null): void {
+    const current = workspaceStateStore.get(context).operations.find((operation) => operation.operationId === operationId);
+    if (!current) return;
+    if (['completed', 'failed', 'interrupted', 'cancelled'].includes(current.status)) return;
+    this.updateOperation(context, operationId, (operation) => ({
+      ...operation,
+      status,
+      error,
+      result: ['completed', 'failed', 'interrupted', 'cancelled'].includes(status) ? { assistantMessageId, outcome: status } : null,
+      finishedAt: ['completed', 'failed', 'interrupted', 'cancelled'].includes(status) ? Date.now() : null,
+    }));
+    if (current.sessionId) {
+      const executionStatus = status === 'preparing' ? 'preparing'
+        : status === 'running' ? 'running'
+          : status === 'unconfirmed' ? 'reconnecting'
+            : status === 'cancelling' ? 'cancelling'
+              : status;
+      const terminal = ['completed', 'failed', 'interrupted', 'cancelled'].includes(status);
+      workspaceStateStore.patchSession(context, current.sessionId, {
+        executionStatus,
+        executionError: error,
+        ...(status === 'unconfirmed' ? { canCancel: true } : {}),
+        ...(terminal ? { sending: false, canCancel: false, cancelRequested: false } : {}),
+      });
+    }
+    const updated = workspaceStateStore.get(context).operations.find((operation) => operation.operationId === operationId);
+    if (updated && status !== 'cancelling') this.persistNativeStatus(updated, ['completed', 'failed', 'interrupted', 'cancelled'].includes(status));
+  }
+
+  requestCancel(context: WorkspaceContext, operationId: string): boolean {
+    const operation = workspaceStateStore.get(context).operations.find((item) => item.operationId === operationId);
+    if (!operation || !['preparing', 'running', 'unconfirmed'].includes(operation.status)) return false;
+    this.markStatus(context, operationId, 'cancelling');
+    if (operation.sessionId) workspaceStateStore.patchSession(context, operation.sessionId, { cancelRequested: true, canCancel: true });
+    return true;
+  }
+
+  observeRuntimeEvent(context: WorkspaceContext, event: OpenCodeRuntimeEvent): OperationReference | null {
+    if (context.instance === 'project' && event.directory
+      && normalizedDirectory(event.directory) !== normalizedDirectory(context.directory)) return null;
+    let operation = this.getOperationForSession(context, event.sessionId, event.requestId);
+    if (!operation && event.requestId && event.eventTimestamp !== undefined) {
+      const candidate = workspaceStateStore.get(context).operations.find((item) => item.sessionId === event.sessionId
+        && item.requestId === null && ['preparing', 'running'].includes(item.status) && event.eventTimestamp! >= item.startedAt);
+      if (candidate) {
+        this.associateRequest(context, candidate.operationId, event.requestId);
+        operation = { ...candidate, requestId: event.requestId };
+      }
+    }
+    workspaceStateStore.recordRuntimeEvent(context, event);
+    if (!operation) return null;
+    const taskProgress = workspaceStateStore.get(context).sessionStates[event.sessionId]?.taskProgress ?? null;
+    if (taskProgress) this.updateOperation(context, operation.operationId, (current) => ({ ...current, progress: taskProgress }));
+    if (event.eventType === 'transport.reconnecting') this.markMonitoringReady(context, operation.operationId, false);
+    else if (event.eventType === 'transport.connected') this.markMonitoringReady(context, operation.operationId, true);
+    if (event.eventType === 'session.error') {
+      if (!operation.requestId || event.requestId !== operation.requestId) {
+        this.markStatus(context, operation.operationId, 'unconfirmed', 'O erro da sessão não pôde ser correlacionado com o RequestId desta operação.');
+        return operation;
+      }
+      const status = event.activityStatus === 'cancelled' ? 'cancelled' : event.activityStatus === 'interrupted' ? 'interrupted' : 'failed';
+      this.markStatus(context, operation.operationId, status, status === 'cancelled' ? null : event.detail ?? 'O OpenCode informou uma falha nesta operação.');
+    } else if (operation.kind === 'chat' && (event.eventType === 'session.idle' || (event.eventType === 'session.status' && event.activityStatus === 'completed'))) {
+      this.markStatus(context, operation.operationId, 'unconfirmed', operation.requestId && event.requestId === operation.requestId
+        ? 'A sessão ficou inativa; a resposta final ainda está sendo reconciliada.'
+        : 'O evento terminal não confirma o RequestId/resposta final desta operação.');
+    }
+    return operation;
+  }
+
+  recordRuntimeEvent(context: WorkspaceContext, event: OpenCodeRuntimeEvent): OperationReference | null {
+    if (context.instance === 'project' && event.directory
+      && normalizedDirectory(event.directory) !== normalizedDirectory(context.directory)) return null;
+    workspaceStateStore.recordRuntimeEvent(context, event);
+    return this.getOperationForSession(context, event.sessionId, event.requestId)
+      ?? this.getOperationForSession(context, event.sessionId);
+  }
+
+  finishForRequest(context: WorkspaceContext, requestId: string, status: OperationReference['status'], error: string | null = null, assistantMessageId: string | null = null): void {
+    const operation = workspaceStateStore.get(context).operations.find((item) => item.requestId === requestId);
+    if (operation) this.markStatus(context, operation.operationId, status, error, assistantMessageId);
+  }
+
+  getActiveOperation(): OperationReference | null {
+    return workspaceStateStore.list().flatMap((workspace) => workspace.operations)
+      .filter((operation) => ['preparing', 'running', 'unconfirmed', 'cancelling'].includes(operation.status))
+      .sort((left, right) => right.startedAt - left.startedAt)[0] ?? null;
+  }
+
+  getOperation(context: WorkspaceContext, operationId: string): OperationReference | null {
+    return workspaceStateStore.get(context).operations.find((operation) => operation.operationId === operationId) ?? null;
+  }
+
+  snapshot(): { activeOperation: OperationReference | null; operations: OperationReference[] } {
+    const operations = workspaceStateStore.list().flatMap((workspace) => workspace.operations)
+      .sort((left, right) => left.startedAt - right.startedAt);
+    return {
+      activeOperation: this.getActiveOperation(),
+      operations,
+    };
+  }
+
+  getOperationForSession(context: WorkspaceContext, sessionId: string, requestId?: string): OperationReference | null {
+    const operations = workspaceStateStore.get(context).operations
+      .filter((operation) => operation.sessionId === sessionId)
+      .sort((left, right) => right.startedAt - left.startedAt);
+    if (requestId) {
+      const exact = operations.find((operation) => operation.requestId === requestId);
+      return exact ?? null;
+    }
+    return operations.find((operation) => operation.status === 'preparing' || operation.status === 'running' || operation.status === 'unconfirmed' || operation.status === 'cancelling') ?? null;
+  }
+
+  isActiveFor(context: WorkspaceContext): boolean {
+    const operation = this.getActiveOperation();
+    return Boolean(operation && workspaceContextKey({
+      instance: operation.instance,
+      projectId: operation.projectId,
+      worktreeId: operation.worktreeId,
+      directory: operation.directory,
+    }) === workspaceContextKey(context));
+  }
+
+  canNavigate(): boolean {
+    const active = this.getActiveOperation();
+    return !active || active.monitoringReady;
+  }
+
+  protectsWatcher(context: WorkspaceContext, sessionId: string): boolean {
+    const operation = this.getActiveOperation();
+    return Boolean(operation?.monitoringReady && operation.sessionId === sessionId
+      && workspaceContextKey({
+        instance: operation.instance,
+        projectId: operation.projectId,
+        worktreeId: operation.worktreeId,
+        directory: operation.directory,
+      }) === workspaceContextKey(context));
+  }
+
+  projectStatuses(projectIds: readonly string[]): Record<string, OperationReference['status']> {
+    const allowed = new Set(projectIds);
+    const latest = new Map<string, OperationReference>();
+    for (const workspace of workspaceStateStore.list()) {
+      if (!workspace.context.projectId || !allowed.has(workspace.context.projectId)) continue;
+      for (const operation of workspace.operations) {
+        const previous = latest.get(operation.projectId!);
+        if (!previous || operation.startedAt >= previous.startedAt) latest.set(operation.projectId!, operation);
+      }
+    }
+    return Object.fromEntries([...latest].map(([projectId, operation]) => [projectId, operation.status]));
+  }
+
+  private updateOperation(context: WorkspaceContext, operationId: string, update: (operation: OperationReference) => OperationReference): void {
+    const current = workspaceStateStore.get(context).operations.find((operation) => operation.operationId === operationId);
+    if (!current) return;
+    const status = update(current);
+    if (status.status === current.status && status.monitoringReady === current.monitoringReady && status.requestId === current.requestId) return;
+    // Store owns the snapshots; finishOperation keeps its status/error and timestamp contract.
+    workspaceStateStore.patchWorkspace(context, {
+      operations: workspaceStateStore.get(context).operations.map((operation) => operation.operationId === operationId ? status : operation),
+    });
+    for (const [sessionId, session] of Object.entries(workspaceStateStore.get(context).sessionStates)) {
+      if (session.operations.some((operation) => operation.operationId === operationId)) {
+        workspaceStateStore.patchSession(context, sessionId, {
+          operations: session.operations.map((operation) => operation.operationId === operationId ? status : operation),
+        });
+        break;
+      }
+    }
+  }
+}
+
+export const taskCoordinator = new TaskCoordinator();

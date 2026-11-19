@@ -1,3 +1,5 @@
+import type { OpenCodePendingForm } from './services/opencode-forms';
+
 export type ConnectionState = 'checking' | 'connected' | 'disconnected' | 'error' | 'web_preview';
 
 export interface OpenCodeHealth {
@@ -5,6 +7,7 @@ export interface OpenCodeHealth {
   version: string;
   endpoint: string;
   otherInstanceDetected: boolean;
+  formsSupported: boolean;
 }
 
 export interface StructuredPlanningSettings {
@@ -26,7 +29,7 @@ export interface OpenCodeSession {
   contextKey?: string;
 }
 
-export type OpenCodeSessionDisplayState = 'preparing' | 'checking_session' | 'running' | 'waiting_model' | 'running_tool' | 'testing' | 'awaiting_authorization' | 'processing' | 'cancelling' | 'reconnecting' | 'completed' | 'failed' | 'interrupted' | 'cancelled' | 'idle' | 'unknown';
+export type OpenCodeSessionDisplayState = 'preparing' | 'checking_session' | 'running' | 'waiting_model' | 'running_tool' | 'testing' | 'awaiting_authorization' | 'awaiting_input' | 'processing' | 'cancelling' | 'reconnecting' | 'completed' | 'failed' | 'interrupted' | 'cancelled' | 'idle' | 'unknown';
 
 export type InstructionContextState = 'confirmed' | 'unconfirmed' | 'error' | 'none';
 
@@ -117,11 +120,154 @@ export interface ProjectAsset {
   exports: ProjectAssetExport[];
 }
 
-/** View metadata keyed to an existing Asset ID; this is not persisted separately. */
 export type Studio3DItemType = 'character' | 'creature' | 'vehicle' | 'object' | 'environment' | 'other';
 export type Studio3DPurpose = 'static' | 'rigging' | 'animation' | 'concept';
 export type Studio3DPipelineStatus = 'awaiting_reference' | 'ready_to_generate' | 'generating' | 'generated' | 'failed' | 'needs_review';
-export type Studio3DReferenceView = 'front' | 'rear' | 'side' | 'three_quarter' | 'other';
+export type Studio3DReferenceView =
+  | 'front' | 'rear' | 'left_side' | 'right_side' | 'top' | 'bottom'
+  | 'front_left_diagonal' | 'front_right_diagonal' | 'rear_left_diagonal' | 'rear_right_diagonal'
+  | 'free_perspective' | 'component_detail'
+  | 'side' | 'three_quarter' | 'other';
+export type Studio3DReferencePurpose = 'geometry' | 'appearance' | 'geometry_and_appearance' | 'detail';
+export type Studio3DReferenceValidationState = 'unvalidated' | 'valid' | 'invalid' | 'duplicate' | 'incomplete';
+export type Studio3DBackendId = 'modelado_triposr' | 'trellis_cpp';
+export type Studio3DBackendMode = 'new_model' | 'geometry_only' | 'full';
+export type Studio3DMultiviewOperationState = 'prepared' | 'submitted' | 'completed' | 'failed';
+
+export interface Studio3DCameraMetadata {
+  projection?: 'orthographic' | 'perspective';
+  focalLengthMm?: number;
+  sensorWidthMm?: number;
+  orthographicScale?: number;
+  principalPoint?: [number, number];
+  cameraPosition?: [number, number, number];
+  cameraOrientationQuaternion?: [number, number, number, number];
+  calibrationConfidence?: number;
+}
+
+export interface Studio3DReferenceMetadata {
+  perspective: Studio3DReferenceView;
+  purpose: Studio3DReferencePurpose;
+  priority: number;
+  selectedForProcessing: boolean;
+  validationState: Studio3DReferenceValidationState;
+  camera?: Studio3DCameraMetadata;
+}
+
+export interface Studio3DBackendCapabilities {
+  backend: Studio3DBackendId;
+  mode: Studio3DBackendMode;
+  inputMode: 'single_image' | 'multi_image';
+  supportsMultipleImages: boolean;
+  maximumInputImages: number;
+  supportsCameraMetadata: boolean;
+  preservesExistingGeometry: boolean;
+  separatesComponents: boolean;
+  supportsPbrTextureOutput: boolean;
+  gpuBackend: string;
+  gpuTarget: string;
+  evidence: 'code_contract' | 'runtime_verified' | 'inference_verified';
+  note: string;
+}
+
+export interface Studio3DMultiviewInputReference {
+  assetId: string;
+  perspective: Studio3DReferenceView;
+  purpose: Studio3DReferencePurpose;
+  priority: number;
+  selectedForProcessing: true;
+  camera?: Studio3DCameraMetadata;
+}
+
+export interface Studio3DMultiviewInputRequest {
+  schemaVersion: 'normandy.studio3d.multiview-input.v1';
+  operationId: string;
+  projectId: string;
+  studio3DItemId: string;
+  projectAssociation: string | null;
+  primaryReferenceAssetId: string;
+  generationInputAssetId: string;
+  references: Studio3DMultiviewInputReference[];
+  backend: Studio3DBackendId;
+  mode: Studio3DBackendMode;
+  outputPreferences: Studio3DOutputPreferences;
+}
+
+export interface Studio3DOutputPreferences {
+  format: 'glb';
+  includeTextures: boolean;
+  includePbr: boolean;
+  preserveGeometry: boolean;
+}
+
+export interface Studio3DMultiviewPreflightResult {
+  operationId: string;
+  receivedReferenceAssetIds: string[];
+  acceptedReferenceAssetIds: string[];
+  engineInputReferenceAssetIds: string[];
+  capabilities: Studio3DBackendCapabilities;
+}
+
+export interface Studio3DMultiviewReferenceTrace {
+  assetId: string;
+  perspective: Studio3DReferenceView;
+  purpose: Studio3DReferencePurpose;
+  priority: number;
+  camera?: Studio3DCameraMetadata;
+  selectedForProcessing: boolean;
+  forwardedToOrchestrator: boolean;
+  receivedByNativeBackend: boolean;
+  passedToGenerationEngine: boolean;
+  consumedByEngine: boolean | null;
+  ignoredReason: string | null;
+}
+
+export interface Studio3DMultiviewTrace {
+  operationId: string;
+  createdAt: number;
+  state: Studio3DMultiviewOperationState;
+  projectId: string;
+  projectAssociation: string | null;
+  primaryReferenceAssetId: string;
+  generationInputAssetId: string;
+  backend: Studio3DBackendId;
+  mode: Studio3DBackendMode;
+  outputPreferences: Studio3DOutputPreferences;
+  capabilities: Studio3DBackendCapabilities;
+  expectedEngineInputReferenceAssetIds: string[];
+  references: Studio3DMultiviewReferenceTrace[];
+  errors: string[];
+}
+
+export type Studio3DComponentType =
+  | 'body' | 'wheel' | 'steering' | 'suspension' | 'aerodynamic' | 'exhaust' | 'mechanical'
+  | 'anatomical' | 'creature_part' | 'robotic' | 'structural' | 'object_part' | 'joint' | 'other';
+
+export interface Studio3DRiggingMetadata {
+  skeletonId: string | null;
+  boneName: string | null;
+  parentBoneId: string | null;
+  jointType: 'fixed' | 'hinge' | 'ball' | 'slider' | 'custom';
+  degreesOfFreedom: number;
+  motionLimits: { minimum: number; maximum: number; unit: 'radians' | 'degrees' | 'meters' | 'custom' } | null;
+  weightGroupNames: string[];
+}
+
+/** Future animation-ready structure only. It does not imply geometry or a rig exists. */
+export interface Studio3DComponentDefinition {
+  id: string;
+  name: string;
+  componentType: Studio3DComponentType;
+  parentComponentId: string | null;
+  geometryNodeIds: string[];
+  materialIds: string[];
+  position: [number, number, number];
+  orientationQuaternion: [number, number, number, number];
+  pivot: [number, number, number];
+  motionType: 'fixed' | 'rotation' | 'translation' | 'custom';
+  movementAxis: [number, number, number] | null;
+  rigging?: Studio3DRiggingMetadata;
+}
 export type Studio3DReferenceConcern = 'complex_background' | 'contains_text' | 'promotional_art' | 'highly_stylized' | 'partial_or_complex_object';
 export type Studio3DModelQualityStatus =
   | 'failed' | 'draft' | 'improved' | 'promising' | 'approved_for_retopology' | 'rejected_for_animation'
@@ -137,11 +283,23 @@ export interface Studio3DModelReview {
 
 export interface Studio3DModelFileLink {
   assetId: string;
-  source: 'imported' | 'generated';
+  source: 'imported' | 'generated' | 'refined';
   /** The one image actually sent to the single-image Modelado inference, when known. */
   primaryReferenceAssetId?: string;
   primaryReferenceSource?: 'original' | 'prepared';
   primaryReferenceOriginalAssetId?: string;
+  /** Chain of custody for an explicitly user-approved, geometry-only TRELLIS refinement. */
+  geometryRefinement?: Studio3DGeometryRefinementLink;
+}
+
+export interface Studio3DGeometryRefinementLink {
+  operationId: string;
+  sourceOperationId: string;
+  parentGlbSha256: string;
+  refinedSha256: string;
+  approvedAt: number;
+  approvalKind: 'visual_for_future_texturing';
+  topologyWarnings: string[];
 }
 
 export interface Studio3DPreparedReferenceLink {
@@ -152,6 +310,11 @@ export interface Studio3DPreparedReferenceLink {
   sourceHeight: number;
   backgroundRemoved: boolean;
   croppedAndCentered: boolean;
+}
+
+export interface Studio3DVisualHullSettings {
+  holdoutAssetId: string | null;
+  resolution: 32 | 48 | 64 | 96 | 128;
 }
 
 /** Studio index metadata; binary files stay in the existing private personal Assets store. */
@@ -166,8 +329,12 @@ export interface Studio3DLibraryItem {
   primaryReferenceAssetId?: string;
   /** Optional so records from the earlier 3D library version remain valid. */
   referenceViews?: Record<string, Studio3DReferenceView>;
+  referenceMetadata?: Record<string, Studio3DReferenceMetadata>;
   referenceConcerns?: Record<string, Studio3DReferenceConcern[]>;
+  multiviewTraces?: Studio3DMultiviewTrace[];
   preparedReferences?: Studio3DPreparedReferenceLink[];
+  /** Experimental Visual Hull controls belong to this item and survive app restarts. */
+  visualHullSettings?: Studio3DVisualHullSettings;
   modelFiles: Studio3DModelFileLink[];
   /** Reviews belong to the exact GLB Asset ID rather than to an item or source image. */
   modelReviews?: Record<string, Studio3DModelReview>;
@@ -276,6 +443,33 @@ export type ProjectAssetCategoryId = 'images' | 'audio' | 'video' | 'models' | '
 export interface ProjectWorktreeImageFile {
   image: ProjectWorktreeImage;
   dataUrl: string;
+}
+
+export type ProjectFileEntryKind = 'directory' | 'file' | 'symlink';
+export interface ProjectFileEntry {
+  name: string;
+  relativePath: string;
+  kind: ProjectFileEntryKind;
+  size: number;
+}
+export interface ProjectFileListing {
+  relativeDirectory: string;
+  entries: ProjectFileEntry[];
+}
+
+export interface ProjectPreviewImage {
+  filename: string;
+  relativePath: string;
+  mime: 'image/png' | 'image/jpeg' | 'image/webp';
+  size: number;
+  modifiedAt: number;
+}
+
+export interface ProjectPreviewImagesListing {
+  directory: string;
+  exists: boolean;
+  images: ProjectPreviewImage[];
+  warnings: string[];
 }
 
 export interface ProjectWorktree {
@@ -556,6 +750,9 @@ export interface ProjectVisualAnalysis {
   sources: ProjectVisualAnalysisSource[];
   response: string;
   modelId: string;
+  providerId?: string | null;
+  modelVariant?: string | null;
+  analysisSessionId?: string | null;
   elapsedMs: number;
   vulkanDevice: string;
   gpuLayers: string | null;
@@ -678,6 +875,8 @@ export interface SessionActivity {
   permissionId?: string;
   permission?: string;
   patterns?: string[];
+  formId?: string;
+  form?: OpenCodePendingForm;
 }
 
 export type ActivityDismissalKind = 'activity' | 'conclusion';
@@ -858,10 +1057,12 @@ export interface OpenCodeRuntimeEvent {
   permissionId?: string;
   permission?: string;
   patterns?: string[];
+  formId?: string;
+  form?: OpenCodePendingForm;
   taskProgress?: TaskProgressStep[];
   taskProgressMode?: TaskProgressMode;
   taskProgressRequestId?: string;
   taskProgressTimingSource?: 'opencode_user_message' | 'desktop_request_start';
 }
 
-export type SessionExecutionStatus = 'idle' | 'preparing' | 'checking_session' | 'waiting_model' | 'running' | 'running_tool' | 'testing' | 'awaiting_authorization' | 'processing' | 'cancelling' | 'completed' | 'failed' | 'cancelled' | 'interrupted' | 'reconnecting';
+export type SessionExecutionStatus = 'idle' | 'preparing' | 'checking_session' | 'waiting_model' | 'running' | 'running_tool' | 'testing' | 'awaiting_authorization' | 'awaiting_input' | 'processing' | 'cancelling' | 'completed' | 'failed' | 'cancelled' | 'interrupted' | 'reconnecting';

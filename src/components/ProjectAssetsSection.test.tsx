@@ -109,15 +109,38 @@ describe('Assets do Projeto', () => {
     expect(screen.getByText(/public\/sun-copy\.png/)).toBeTruthy();
     expect(screen.getAllByText('other.png')).toHaveLength(1);
     expect(screen.getByText(/public\/other-copy\.png/)).toBeTruthy();
+    expect(screen.queryByText('Arquivos já existentes na worktree ativa')).toBeNull();
+    expect(screen.getByText('Biblioteca · Worktree')).toBeTruthy();
+    expect(screen.getByText('Worktree · 2 locais')).toBeTruthy();
+    expect(document.querySelector('.project-assets__folder > summary')?.textContent).toContain('src/assets');
     expect(invokeMock).toHaveBeenCalledWith('project_worktree_images', { worktreeDirectory: 'C:/repo-worktrees/feature' });
 
     const reused = new Promise<Event>((resolve) => window.addEventListener(PROJECT_ASSET_REUSE_EVENT, resolve, { once: true }));
-    fireEvent.click(screen.getByRole('button', { name: 'Adicionar ao Assets e usar' }));
+    fireEvent.click(screen.getByRole('button', { name: 'Importar other.png para a biblioteca e usar' }));
     const event = await reused as CustomEvent;
     expect(invokeMock).toHaveBeenCalledWith('project_asset_import_from_worktree', {
       assetDirectory: 'C:/repo', worktreeDirectory: 'C:/repo-worktrees/feature', relativePath: 'src/assets/other.png', sha256: otherHash,
     });
     expect(event.detail).toMatchObject({ targetWorkMode: 'visual', attachment: { assetId: otherHash, assetProjectId: 'f'.repeat(64), dataUrl: 'data:image/png;base64,BBBB' } });
+  });
+
+  it('pesquisa o catálogo e usa o caminho original verificado sem importar para Assets', async () => {
+    const indexed = { path: 'C:/repo/sprites/hero.png', relativePath: 'sprites/hero.png', filename: 'hero.png', mime: 'image/png', category: 'images', size: 10, sha256: '9'.repeat(64) };
+    invokeMock.mockImplementation(async (command: string) => {
+      if (command === 'project_assets_list') return [];
+      if (command === 'project_worktree_images') return [indexed];
+      if (command === 'project_worktree_image_read') return { image: indexed, dataUrl: 'data:image/png;base64,AAAA' };
+      throw new Error(`unexpected command ${command}`);
+    });
+    render(<ProjectAssetsSection directory="C:/repo" personal={false} nativeAvailable worktreeDirectory="C:/repo" defaultExpanded />);
+    fireEvent.change(screen.getByRole('textbox', { name: 'Pesquisar assets do projeto' }), { target: { value: 'sprites/hero' } });
+    expect(await screen.findByText('hero.png')).toBeTruthy();
+    const pathUse = new Promise<Event>((resolve) => window.addEventListener(PROJECT_ASSET_PATH_USE_EVENT, resolve, { once: true }));
+    fireEvent.click(screen.getByRole('button', { name: 'Usar' }));
+    const event = await pathUse as CustomEvent;
+    expect(event.detail).toMatchObject({ absolutePath: indexed.path, relativePath: indexed.relativePath, sha256: indexed.sha256 });
+    expect(invokeMock).toHaveBeenCalledWith('project_worktree_image_read', { worktreeDirectory: 'C:/repo', relativePath: indexed.relativePath, sha256: indexed.sha256 });
+    expect(invokeMock).not.toHaveBeenCalledWith('project_asset_import_from_worktree', expect.anything());
   });
 
   it('importa e usa uma imagem e um WAV distintos somente da worktree ativa, por caminho e SHA-256', async () => {
@@ -156,17 +179,17 @@ describe('Assets do Projeto', () => {
 
     const imageRow = (await screen.findByText('logo.png')).closest('li')!;
     const imageReuse = new Promise<Event>((resolve) => window.addEventListener(PROJECT_ASSET_REUSE_EVENT, resolve, { once: true }));
-    fireEvent.click(within(imageRow).getByRole('button', { name: 'Adicionar ao Assets e usar' }));
+    fireEvent.click(within(imageRow).getByRole('button', { name: 'Importar logo.png para a biblioteca e usar' }));
     const imageEvent = await imageReuse as CustomEvent;
     expect(invokeMock).toHaveBeenCalledWith('project_asset_import_from_worktree', {
       assetDirectory: 'C:/repo', worktreeDirectory: 'C:/repo-worktrees/feature', relativePath: image.relativePath, sha256: imageHash,
     });
     expect(imageEvent.detail).toMatchObject({ targetWorkMode: 'visual', attachment: { assetId: imageHash, mime: 'image/png', role: 'reference', usage: 'visual_reference' } });
 
-    fireEvent.click(screen.getByText('Áudios'));
+    fireEvent.change(screen.getByRole('combobox', { name: 'Filtrar assets por tipo' }), { target: { value: 'audio' } });
     const audioRow = (await screen.findByText('track.wav')).closest('li')!;
     const audioReuse = new Promise<Event>((resolve) => window.addEventListener(PROJECT_ASSET_REUSE_EVENT, resolve, { once: true }));
-    fireEvent.click(within(audioRow).getByRole('button', { name: 'Adicionar ao Assets e usar' }));
+    fireEvent.click(within(audioRow).getByRole('button', { name: 'Importar track.wav para a biblioteca e usar' }));
     const audioEvent = await audioReuse as CustomEvent;
     expect(invokeMock).toHaveBeenCalledWith('project_asset_import_from_worktree', {
       assetDirectory: 'C:/repo', worktreeDirectory: 'C:/repo-worktrees/feature', relativePath: audio.relativePath, sha256: audioHash,
@@ -202,7 +225,7 @@ describe('Assets do Projeto', () => {
     const rows = await screen.findAllByText('logo.png');
     const worktreeRow = rows.map((item) => item.closest('li')).find((row) => row?.textContent?.includes('public/logo.png'))!;
     const reuse = new Promise<Event>((resolve) => window.addEventListener(PROJECT_ASSET_REUSE_EVENT, resolve, { once: true }));
-    fireEvent.click(within(worktreeRow).getByRole('button', { name: 'Adicionar ao Assets e usar' }));
+    fireEvent.click(within(worktreeRow).getByRole('button', { name: 'Importar logo.png para a biblioteca e usar' }));
     const event = await reuse as CustomEvent;
 
     expect(invokeMock).toHaveBeenCalledWith('project_asset_import_from_worktree', {
@@ -241,7 +264,7 @@ describe('Assets do Projeto', () => {
     });
     const view = render(<ProjectAssetsSection directory="C:/repo" personal={false} nativeAvailable />);
     fireEvent.click(document.querySelector('.project-assets__folder-toggle')!);
-    fireEvent.click(await screen.findByText('Áudios'));
+    fireEvent.change(screen.getByRole('combobox', { name: 'Filtrar assets por tipo' }), { target: { value: 'audio' } });
     const row = (await screen.findByText('track.wav')).closest('li')!;
     fireEvent.click(within(row).getByRole('button', { name: 'Informações de track.wav' }));
 

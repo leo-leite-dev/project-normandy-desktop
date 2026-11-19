@@ -8,6 +8,7 @@ interface Props {
   activeDirectory: string;
   nativeAvailable: boolean;
   finishStageBlocked?: boolean;
+  compact?: boolean;
   onRepositoryRootChanged: (activeDirectory: string, repositoryRoot: string) => void;
 }
 
@@ -73,7 +74,7 @@ function urlPort(value: string): string {
   } catch { return 'desconhecida'; }
 }
 
-export function ProjectEnvironmentSection({ activeDirectory, nativeAvailable, finishStageBlocked = false, onRepositoryRootChanged }: Props) {
+export function ProjectEnvironmentSection({ activeDirectory, nativeAvailable, finishStageBlocked = false, compact = false, onRepositoryRootChanged }: Props) {
   const [expanded, setExpanded] = useState(true);
   const [snapshot, setSnapshot] = useState<ProjectWorktreeSnapshot | null>(null);
   const [scripts, setScripts] = useState<ProjectDevScript[]>([]);
@@ -385,7 +386,7 @@ export function ProjectEnvironmentSection({ activeDirectory, nativeAvailable, fi
     }
   }
 
-  return <section className="project-environment" aria-label="Ambiente do Projeto">
+  return <section className={`project-environment${compact ? ' project-environment--compact' : ''}`} aria-label="Ambiente do Projeto">
     <header className="project-environment__header">
       <button type="button" className="project-environment__toggle" aria-expanded={expanded} onClick={() => setExpanded((value) => !value)}>
         <GitBranch size={14} /><strong>Ambiente do Projeto</strong><small>{activeWorktree ? (activeWorktree.branch ?? 'HEAD destacado') : 'worktrees / localhost'}</small><ChevronDown size={13} className={expanded ? 'project-environment__chevron project-environment__chevron--open' : 'project-environment__chevron'} />

@@ -1,5 +1,5 @@
 import { CheckCircle2, ChevronDown, ChevronRight, CircleDashed, CircleX, Clock3, FileText, ListTodo, LoaderCircle, MoreHorizontal, RefreshCw, ShieldAlert, Terminal, Trash2, X } from 'lucide-react';
-import { createContext, useContext, useEffect, useState } from 'react';
+import { createContext, useContext, useEffect, useLayoutEffect, useRef, useState, type PointerEvent as ReactPointerEvent, type KeyboardEvent as ReactKeyboardEvent } from 'react';
 import ReactMarkdown from 'react-markdown';
 import remarkGfm from 'remark-gfm';
 import type { ActivityDismissal, ConnectionState, ManualTaskCompletion, SessionActivity, SessionExecutionStatus, TaskConclusion, TaskConclusionStatus, TaskProgressSnapshot, TaskProgressStatus } from '../types';
@@ -7,6 +7,7 @@ import { activityDurationMs } from '../services/opencode-events';
 import { requestActivityStreamReconnect } from '../services/opencode';
 import { isProgrammingConclusion } from '../services/task-conclusions';
 import { TaskChangesDialog } from './TaskChangesDialog';
+import { WorkspaceSectionContext } from './WorkspaceSectionContext';
 
 interface Props {
   activities: SessionActivity[];
@@ -26,6 +27,106 @@ interface Props {
   onDismissConclusion?: (conclusion: TaskConclusion) => Promise<void>;
   onSaveManualCompletion?: (conclusion: TaskConclusion, stepIndex: number, observation: string, evidenceUrl: string) => Promise<void>;
   onRemoveManualCompletion?: (conclusion: TaskConclusion, completion: ManualTaskCompletion) => Promise<void>;
+}
+
+interface DashboardLogsResizeStart {
+  pointerId: number;
+  startY: number;
+  startHeight: number;
+}
+
+const DEFAULT_DASHBOARD_LOGS_HEIGHT = 320;
+const MIN_DASHBOARD_OPERATIONS_HEIGHT = 152;
+
+function cssPixels(value: string): number {
+  const parsed = Number.parseFloat(value);
+  return Number.isFinite(parsed) ? parsed : 0;
+}
+
+function blockHeight(element: HTMLElement): number {
+  const rect = element.getBoundingClientRect();
+  const style = getComputedStyle(element);
+  return rect.height + cssPixels(style.marginTop) + cssPixels(style.marginBottom);
+}
+
+function dashboardLogsMinimumHeight(panel: HTMLElement | null): number {
+  if (!panel) return 0;
+  const panelStyle = getComputedStyle(panel);
+  const fixedPanelHeight = [...panel.children]
+    .filter((element) => {
+      const style = getComputedStyle(element);
+      return style.display !== 'none'
+        && style.position !== 'absolute'
+        && style.position !== 'fixed'
+        && !element.classList.contains('activity-panel__expanded-content');
+    })
+    .reduce((sum, element) => sum + blockHeight(element as HTMLElement), 0);
+  const expandedContent = panel.querySelector<HTMLElement>('.activity-panel__expanded-content');
+  const body = expandedContent?.querySelector<HTMLElement>('.activity-panel__body');
+  const fixedContentHeight = expandedContent
+    ? [...expandedContent.children]
+      .filter((element) => element !== body && getComputedStyle(element).display !== 'none')
+      .reduce((sum, element) => sum + blockHeight(element as HTMLElement), 0)
+      + blockHeight(expandedContent) - expandedContent.getBoundingClientRect().height
+    : 0;
+  const bodyMargins = body ? blockHeight(body) - body.getBoundingClientRect().height : 0;
+  const padding = cssPixels(panelStyle.paddingTop) + cssPixels(panelStyle.paddingBottom);
+  const borders = cssPixels(panelStyle.borderTopWidth) + cssPixels(panelStyle.borderBottomWidth);
+  return Math.ceil(padding + borders + fixedPanelHeight + fixedContentHeight + bodyMargins + MIN_DASHBOARD_OPERATIONS_HEIGHT);
+}
+
+function dashboardLogsRowHeight(collapsed: boolean, expandedHeight: number | null): number | 'auto' | null {
+  if (collapsed) return 'auto';
+  return expandedHeight;
+}
+
+function dashboardLogsResizeBounds(workspace: HTMLElement | null): { min: number; max: number } {
+  const width = window.innerWidth;
+  if (width <= 760) {
+    const min = 110;
+    return { min, max: Math.max(min, Math.round(window.innerHeight * 0.62)) };
+  }
+  const viewportHeight = window.innerHeight;
+  const preview = workspace?.querySelector<HTMLElement>('.visual-preview');
+  const widthRangeMinimum = width <= 1100
+    ? preview
+      ? Math.min(270, viewportHeight * .3) + Math.min(140, viewportHeight * .2)
+      : Math.min(270, viewportHeight * .3) + Math.min(200, viewportHeight * .22)
+    : Math.min(330, Math.max(0, viewportHeight - 303));
+  const workspaceStyle = workspace ? getComputedStyle(workspace) : null;
+  const padding = workspaceStyle ? cssPixels(workspaceStyle.paddingTop) + cssPixels(workspaceStyle.paddingBottom) : 0;
+  const gap = workspaceStyle ? cssPixels(workspaceStyle.rowGap || workspaceStyle.gap) : 0;
+  const rowCount = width <= 1100 ? 4 : 3;
+  const workspaceHeight = workspace?.clientHeight || Math.max(0, viewportHeight - 68);
+  const securityNoteHeight = workspace?.querySelector<HTMLElement>('.security-note')?.getBoundingClientRect().height ?? 18;
+  const previewHeightMinimum = width <= 1100 ? Math.min(150, viewportHeight * .15) : Math.min(180, viewportHeight * .12);
+  const rowsBelowLogs = preview ? Math.max(securityNoteHeight, previewHeightMinimum) : securityNoteHeight;
+  const chat = workspace?.querySelector<HTMLElement>('.chat');
+  let minimumChatRemainder = 280;
+  if (chat) {
+    const chatStyle = getComputedStyle(chat);
+    const messages = chat.querySelector<HTMLElement>('.chat__messages');
+    const fixedChildren = [...chat.children].filter((child) => child !== messages)
+      .filter((child) => {
+        const style = getComputedStyle(child);
+        return style.display !== 'none' && style.position !== 'absolute' && style.position !== 'fixed';
+      })
+      .reduce((sum, child) => {
+        const rect = child.getBoundingClientRect();
+        const style = getComputedStyle(child);
+        return sum + rect.height + Number.parseFloat(style.marginTop || '0') + Number.parseFloat(style.marginBottom || '0');
+      }, 0);
+    const visibleChildren = [...chat.children].filter((child) => getComputedStyle(child).display !== 'none').length;
+    const rowGap = cssPixels(chatStyle.rowGap || chatStyle.gap);
+    minimumChatRemainder = fixedChildren + Math.max(0, visibleChildren - 1) * rowGap + 48;
+  }
+  const fallbackAvailable = workspaceHeight - padding - gap * (rowCount - 1) - widthRangeMinimum - rowsBelowLogs;
+  const availableForLogs = (chat?.getBoundingClientRect().height ?? fallbackAvailable) - (chat ? minimumChatRemainder : 0);
+  const max = Math.max(0, Math.min(Math.round(viewportHeight * .62), availableForLogs));
+  const requestedMin = width <= 1100 ? 140 : 150;
+  const panelMin = dashboardLogsMinimumHeight(workspace?.querySelector<HTMLElement>('.activity-panel--dashboard-logs') ?? null);
+  const min = Math.min(Math.max(requestedMin, panelMin), max);
+  return { min, max: Math.max(min, max) };
 }
 
 export const ActivityTaskLabelContext = createContext<string | null>(null);
@@ -49,6 +150,7 @@ const executionLabel: Record<SessionExecutionStatus, string> = {
   running_tool: 'Executando ferramenta',
   testing: 'Executando operações',
   awaiting_authorization: 'Aguardando autorização',
+  awaiting_input: 'Aguardando resposta no Chat',
   processing: 'Processando resultados',
   cancelling: 'Solicitando interrupção',
   completed: 'Tarefa concluída',
@@ -99,6 +201,14 @@ function ActivityStatusIcon({ status }: { status: SessionActivity['status'] }) {
 
 export function ActivityPanel({ activities, status, activeSessionId, permissionBusyId, onPermissionResponse, onSaveManualCompletion, onRemoveManualCompletion, onDismissActivity, onDismissConclusion, dismissals = [], connection, streamConnection, lastEvent, technicalError, conclusions, taskLabel, onReconnect }: Props) {
   const contextualTaskLabel = useContext(ActivityTaskLabelContext);
+  const dashboardLogsView = useContext(WorkspaceSectionContext)?.section === 'chat';
+  const panelRef = useRef<HTMLElement>(null);
+  const resizeStartRef = useRef<DashboardLogsResizeStart | null>(null);
+  const autoCollapsedQuestionRef = useRef<string | null>(null);
+  const [dashboardCollapsed, setDashboardCollapsed] = useState(false);
+  const [dashboardLogsHeight, setDashboardLogsHeight] = useState<number | null>(null);
+  const [dashboardAutomaticHeight, setDashboardAutomaticHeight] = useState(DEFAULT_DASHBOARD_LOGS_HEIGHT);
+  const [dashboardCollapsedChatHeight, setDashboardCollapsedChatHeight] = useState<number | null>(null);
   const [expanded, setExpanded] = useState<string | null>(() => activities.find((activity) => activity.tool === 'question'
     && (activity.status === 'running' || activity.status === 'waiting'))?.id ?? null);
   const [operationsOpen, setOperationsOpen] = useState(true);
@@ -125,6 +235,114 @@ export function ActivityPanel({ activities, status, activeSessionId, permissionB
   const activeQuestion = timelineActivities.find((activity) => activity.tool === 'question'
     && (activity.status === 'running' || activity.status === 'waiting'));
 
+  useLayoutEffect(() => {
+    if (!dashboardLogsView) return;
+    const workspace = panelRef.current?.closest<HTMLElement>('.workspace--dashboard');
+    if (!workspace) return;
+    const applyRowHeight = () => {
+      let height = dashboardLogsRowHeight(dashboardCollapsed, dashboardLogsHeight);
+      workspace.classList.toggle('workspace--dashboard-logs-collapsed', dashboardCollapsed);
+      workspace.style.removeProperty('--chat-dashboard-logs-chat-row-height');
+      workspace.style.removeProperty('--chat-dashboard-logs-reference-row-height');
+      if (height === null) {
+        workspace.classList.remove('workspace--dashboard-logs-resized');
+        workspace.style.removeProperty('--chat-dashboard-logs-row-height');
+        const { max } = dashboardLogsResizeBounds(workspace);
+        const preferredHeight = Math.min(520, Math.max(DEFAULT_DASHBOARD_LOGS_HEIGHT, Math.round(window.innerHeight * .38)));
+        const minimumHeight = dashboardLogsMinimumHeight(panelRef.current);
+        const defaultHeight = Math.min(max, Math.max(preferredHeight, minimumHeight));
+        workspace.style.setProperty('--chat-dashboard-logs-height', `${defaultHeight}px`);
+        setDashboardAutomaticHeight(defaultHeight);
+        return;
+      }
+      if (typeof height === 'number') {
+        const { min, max } = dashboardLogsResizeBounds(workspace);
+        height = Math.max(min, Math.min(max, height));
+      }
+      workspace.classList.add('workspace--dashboard-logs-resized');
+      workspace.style.setProperty('--chat-dashboard-logs-row-height', typeof height === 'number' ? `${height}px` : height);
+      workspace.style.setProperty('--chat-dashboard-logs-height', `${typeof height === 'number' ? height : 42}px`);
+      if (window.innerWidth <= 760 && dashboardCollapsed && dashboardCollapsedChatHeight !== null) {
+        workspace.style.setProperty('--chat-dashboard-logs-chat-row-height', `${dashboardCollapsedChatHeight}px`);
+      }
+    };
+    applyRowHeight();
+    window.addEventListener('resize', applyRowHeight);
+    return () => {
+      window.removeEventListener('resize', applyRowHeight);
+      workspace.classList.remove('workspace--dashboard-logs-resized');
+      workspace.classList.remove('workspace--dashboard-logs-collapsed');
+      workspace.style.removeProperty('--chat-dashboard-logs-row-height');
+      workspace.style.removeProperty('--chat-dashboard-logs-height');
+      workspace.style.removeProperty('--chat-dashboard-logs-chat-row-height');
+      workspace.style.removeProperty('--chat-dashboard-logs-reference-row-height');
+    };
+  }, [dashboardCollapsed, dashboardCollapsedChatHeight, dashboardLogsHeight, dashboardLogsView]);
+
+  useEffect(() => {
+    const onPointerMove = (event: PointerEvent) => {
+      const resize = resizeStartRef.current;
+      if (!resize || event.pointerId !== resize.pointerId) return;
+      const workspace = panelRef.current?.closest<HTMLElement>('.workspace--dashboard');
+      if (!workspace) return;
+      const { min, max } = dashboardLogsResizeBounds(workspace);
+      const height = Math.max(min, Math.min(max, resize.startHeight + resize.startY - event.clientY));
+      setDashboardLogsHeight(height);
+    };
+    const onPointerEnd = (event: PointerEvent) => {
+      if (resizeStartRef.current?.pointerId === event.pointerId) resizeStartRef.current = null;
+    };
+    window.addEventListener('pointermove', onPointerMove);
+    window.addEventListener('pointerup', onPointerEnd);
+    window.addEventListener('pointercancel', onPointerEnd);
+    return () => {
+      window.removeEventListener('pointermove', onPointerMove);
+      window.removeEventListener('pointerup', onPointerEnd);
+      window.removeEventListener('pointercancel', onPointerEnd);
+      resizeStartRef.current = null;
+    };
+  }, []);
+
+  function toggleDashboardCollapsed() {
+    if (dashboardCollapsed) {
+      setDashboardCollapsedChatHeight(null);
+      setDashboardCollapsed(false);
+      return;
+    }
+    const workspace = panelRef.current?.closest<HTMLElement>('.workspace--dashboard');
+    const chatHeight = workspace?.querySelector('.chat')?.getBoundingClientRect().height ?? 420;
+    const measuredLogsHeight = panelRef.current?.getBoundingClientRect().height ?? 0;
+    const logsHeight = measuredLogsHeight > 0 ? measuredLogsHeight : dashboardAutomaticHeight;
+    setDashboardCollapsedChatHeight(Math.max(420, Math.round(chatHeight + logsHeight - 42)));
+    setDashboardCollapsed(true);
+  }
+
+  function resizeDashboardWithKeyboard(event: ReactKeyboardEvent<HTMLButtonElement>) {
+    if (event.key !== 'ArrowUp' && event.key !== 'ArrowDown') return;
+    event.preventDefault();
+    const workspace = panelRef.current?.closest<HTMLElement>('.workspace--dashboard');
+    if (!workspace) return;
+    const { min, max } = dashboardLogsResizeBounds(workspace);
+    const measuredHeight = panelRef.current?.getBoundingClientRect().height ?? 0;
+    const current = dashboardLogsHeight ?? (measuredHeight > 0 ? measuredHeight : dashboardAutomaticHeight);
+    const height = Math.max(min, Math.min(max, current + (event.key === 'ArrowUp' ? 16 : -16)));
+    setDashboardLogsHeight(height);
+  }
+
+  function startDashboardResize(event: ReactPointerEvent<HTMLButtonElement>) {
+    if (!dashboardLogsView || dashboardCollapsed) return;
+    const workspace = panelRef.current?.closest<HTMLElement>('.workspace--dashboard');
+    if (!workspace) return;
+    event.preventDefault();
+    const measured = panelRef.current?.getBoundingClientRect().height ?? 0;
+    resizeStartRef.current = {
+      pointerId: event.pointerId,
+      startY: event.clientY,
+      startHeight: dashboardLogsHeight ?? (measured > 0 ? measured : dashboardAutomaticHeight),
+    };
+    try { event.currentTarget.setPointerCapture(event.pointerId); } catch { /* pointer capture é opcional no WebView. */ }
+  }
+
   async function reconnect() {
     if (!activeSessionId || !onReconnect || reconnecting) return;
     setReconnectError(null);
@@ -141,8 +359,16 @@ export function ActivityPanel({ activities, status, activeSessionId, permissionB
   }, [hasActiveActivities]);
 
   useEffect(() => {
-    if (activeQuestion) setExpanded(activeQuestion.id);
-  }, [activeQuestion?.id]);
+    if (!activeQuestion) {
+      autoCollapsedQuestionRef.current = null;
+      return;
+    }
+    setExpanded(activeQuestion.id);
+    if (dashboardLogsView && window.innerWidth <= 760 && autoCollapsedQuestionRef.current !== activeQuestion.id) {
+      autoCollapsedQuestionRef.current = activeQuestion.id;
+      if (!dashboardCollapsed) toggleDashboardCollapsed();
+    }
+  }, [activeQuestion?.id, dashboardLogsView]);
 
   async function respond(permissionId: string, response: 'once' | 'reject') {
     setPermissionError(null);
@@ -164,10 +390,22 @@ export function ActivityPanel({ activities, status, activeSessionId, permissionB
     catch (reason) { setDismissError(reason instanceof Error ? reason.message : 'Não foi possível remover a conclusão da lista.'); }
   }
 
+  const dashboardResizeBounds = dashboardLogsResizeBounds(panelRef.current?.closest<HTMLElement>('.workspace--dashboard') ?? null);
+  const measuredDashboardLogsHeight = panelRef.current?.getBoundingClientRect().height ?? 0;
+  const renderedDashboardLogsHeight = dashboardLogsHeight ?? (measuredDashboardLogsHeight > 0 ? measuredDashboardLogsHeight : dashboardAutomaticHeight);
 
   return (
-    <section className="panel activity-panel" aria-label="Atividades da sessão">
-      <div className="panel-heading"><div><h2><ListTodo size={16} /> Atividades</h2></div><span className={`activity-live activity-live--${status}`}>{status === 'running' || status === 'running_tool' || status === 'testing' || status === 'processing' ? <LoaderCircle size={11} className="spin" /> : <i />}{executionLabel[status]}</span></div>
+    <section ref={panelRef} className={`panel activity-panel${dashboardLogsView ? ' activity-panel--dashboard-logs' : ''}${dashboardCollapsed ? ' activity-panel--dashboard-logs-collapsed' : ''}`} aria-label={dashboardLogsView ? 'Logs e terminal da sessão' : 'Atividades da sessão'}>
+      {dashboardLogsView
+        ? <div className="panel-heading activity-panel__dashboard-heading">
+          <button type="button" className="activity-panel__collapse-toggle" aria-label={dashboardCollapsed ? 'Expandir Logs / Terminal' : 'Recolher Logs / Terminal'} aria-expanded={!dashboardCollapsed} aria-controls="activity-panel-expanded-content" onClick={toggleDashboardCollapsed}>
+            {dashboardCollapsed ? <ChevronRight size={14} /> : <ChevronDown size={14} />}<Terminal size={16} /><span>Logs / Terminal</span>
+          </button>
+          <span className={`activity-live activity-live--${status}`} role="status" aria-live="polite" title={executionLabel[status]}>{status === 'running' || status === 'running_tool' || status === 'testing' || status === 'processing' ? <LoaderCircle size={11} className="spin" /> : <i />}{executionLabel[status]}</span>
+        </div>
+        : <div className="panel-heading"><div><h2><ListTodo size={16} /> Atividades</h2></div><span className={`activity-live activity-live--${status}`}>{status === 'running' || status === 'running_tool' || status === 'testing' || status === 'processing' ? <LoaderCircle size={11} className="spin" /> : <i />}{executionLabel[status]}</span></div>}
+      {dashboardLogsView && !dashboardCollapsed && <button type="button" className="activity-panel__resize-handle" role="separator" aria-orientation="horizontal" aria-label="Redimensionar altura de Logs / Terminal" aria-valuemin={dashboardResizeBounds.min} aria-valuemax={dashboardResizeBounds.max} aria-valuenow={renderedDashboardLogsHeight} aria-valuetext={`${Math.round(renderedDashboardLogsHeight)} px`} onPointerDown={startDashboardResize} onKeyDown={resizeDashboardWithKeyboard} />}
+      <div id="activity-panel-expanded-content" className="activity-panel__expanded-content" hidden={dashboardCollapsed}>
       <div className="activity-connection"><span>{connectionLabel(connection)}</span><span className={`activity-connection__stream activity-connection__stream--${streamConnection}`} role="status">{streamConnection === 'connected' ? 'Eventos ao vivo conectados' : streamConnection === 'reconnecting' ? 'Reconectando eventos ao vivo' : 'Conexão dos eventos perdida ou não confirmada'}</span>{activeSessionId && connection !== 'web_preview' && streamConnection !== 'connected' && <button type="button" className="activity-reconnect" disabled={reconnecting} onClick={() => void reconnect()}><RefreshCw size={12} className={reconnecting ? 'spin' : undefined} />{reconnecting ? 'Conectando…' : 'Reconectar'}</button>}</div>
       {reconnectError && <p className="inline-error" role="alert">{reconnectError}</p>}
       {lastEvent && <p className="activity-last-event">Último evento: <code>{lastEvent.eventType}</code> · {new Date(lastEvent.timestamp).toLocaleTimeString('pt-BR', { hour: '2-digit', minute: '2-digit', second: '2-digit' })}</p>}
@@ -179,7 +417,7 @@ export function ActivityPanel({ activities, status, activeSessionId, permissionB
           : <p><CircleDashed size={12} /><span>{executionLabel[status]}</span></p>}
       </div>
       <div className="activity-panel__body">
-      <section className="activity-conclusions" aria-label="Conclusões das tarefas">
+       {!dashboardLogsView && <section className="activity-conclusions" aria-label="Conclusões das tarefas">
         <h3>Conclusões das tarefas <span>{visibleConclusions.length}</span></h3>
         {visibleConclusions.length === 0
           ? <p className="activity-conclusions__empty">{activeSessionId ? 'As conclusões aparecerão após o OpenCode registrar o fim da execução no histórico.' : 'Selecione uma sessão para consultar as conclusões registradas.'}</p>
@@ -207,7 +445,7 @@ export function ActivityPanel({ activities, status, activeSessionId, permissionB
               </div>}
             </li>;
           })}</ol>}
-      </section>
+       </section>}
         <details className="activity-technical-operations" open={operationsOpen} onToggle={(event) => setOperationsOpen(event.currentTarget.open)}>
           <summary>Operações OpenCode <span>{visibleActivities.length}</span></summary>
         {technicalError && <details className="activity-technical-error"><summary>Detalhes técnicos da falha</summary><pre>{technicalError}</pre></details>}
@@ -226,7 +464,9 @@ export function ActivityPanel({ activities, status, activeSessionId, permissionB
             {isExpanded && <div className="activity-item__details">
               {activity.tool === 'question' && <div className="activity-question-contract" role="note">
                 <strong>Pergunta do agente</strong>
-                <p>A versão instalada do OpenCode não publica API oficial para responder diretamente à ferramenta. A pergunta e as opções são exibidas no chat; você pode preparar uma resposta, cancelar esta execução e enviá-la como nova mensagem na mesma sessão. Se permanecer sem resposta por 2 minutos, a Normandy cancela a execução e preserva o histórico.</p>
+                <p>{activity.formId
+                  ? `Formulário ${activity.formId} vinculado a esta sessão. A resposta no Chat é entregue pelo protocolo Forms e retoma a execução atual.`
+                  : 'Esta chamada não possui um formulário Forms associado. A Normandy não enviará outra mensagem fingindo responder à execução pendente.'}</p>
               </div>}
               {activity.filePath && <p><span>Arquivo</span><code>{activity.filePath}</code></p>}
               {activity.command && <p><span>Comando</span><code>{activity.command}</code></p>}
@@ -245,6 +485,7 @@ export function ActivityPanel({ activities, status, activeSessionId, permissionB
       {permissionError && <p className="inline-error" role="alert">{permissionError}</p>}
       {dismissError && <p className="inline-error" role="alert">{dismissError}</p>}
       <div className="activity-footer"><Clock3 size={13} /><span>{activeSessionId ? `${visibleActivities.length} atividade(s) visível(is) desta sessão` : 'Eventos reais fornecidos pelo OpenCode'}</span></div>
+      </div>
       {currentChangesConclusion && <TaskChangesDialog conclusion={currentChangesConclusion} onClose={() => setChangesConclusion(null)} />}
     </section>
   );

@@ -4,7 +4,7 @@ import { afterEach, expect, it, vi } from 'vitest';
 const invokeMock = vi.hoisted(() => vi.fn());
 vi.mock('@tauri-apps/api/core', () => ({ invoke: invokeMock }));
 
-import { clearProjectLocalhostDraft, clearProjectLocalhostSelection, PROJECT_WORKTREE_SWITCH_LOCK_EVENT, PROJECT_WORKTREE_SELECT_EVENT, PROJECT_WORKTREE_SELECT_RESULT_EVENT, confirmWorktreeSwitch, parseFinishStagePlan, parseFinishStageProgress, parseProjectDevScripts, parseProjectWorktreeSnapshot, projectEnvironment, projectLocalhostDraftFor, projectLocalhostSelectionFor, projectLocalhostUrlFor, projectWorktreeSwitchIsLocked, publishProjectWorktreeSwitchLock, publishProjectWorktreeSwitchOperationLock, rememberProjectLocalhostDraft, rememberProjectLocalhostSelection, requestProjectWorktreeSelection } from './project-environment';
+import { clearProjectLocalhostDraft, clearProjectLocalhostSelection, PROJECT_WORKTREE_SWITCH_LOCK_EVENT, PROJECT_WORKTREE_SELECT_EVENT, PROJECT_WORKTREE_SELECT_RESULT_EVENT, confirmWorktreeSwitch, parseFinishStagePlan, parseFinishStageProgress, parseProjectDevScripts, parseProjectPreviewsUiListing, parseProjectWorktreeSnapshot, projectEnvironment, projectLocalhostDraftFor, projectLocalhostSelectionFor, projectLocalhostUrlFor, projectWorktreeSwitchIsLocked, publishProjectWorktreeSwitchLock, publishProjectWorktreeSwitchOperationLock, rememberProjectLocalhostDraft, rememberProjectLocalhostSelection, requestProjectWorktreeSelection } from './project-environment';
 
 afterEach(() => { invokeMock.mockReset(); publishProjectWorktreeSwitchOperationLock('test:asset-delete', false); publishProjectWorktreeSwitchLock(false); clearProjectLocalhostSelection('C:/repo'); clearProjectLocalhostDraft('C:/repo'); });
 
@@ -67,6 +67,33 @@ it('preserva o sinal de origem verificada ao consultar candidatos localhost', as
     { url: 'http://127.0.0.1:4173/', port: 4173, httpStatus: 200, verifiedForWorktree: false },
   ]);
   expect(invokeMock).toHaveBeenCalledWith('project_localhost_candidates', { directory: 'C:/repo', excludeUrl: null });
+});
+
+it('valida e ordena a lista da galeria previews-ui sem aceitar caminhos externos ou campos malformados', () => {
+  const oldImage = { filename: 'old.png', relativePath: 'previews-ui/old.png', mime: 'image/png', size: 32, modifiedAt: 1_700_000_000_000 };
+  const newImage = { filename: 'new.webp', relativePath: 'previews-ui/section/new.webp', mime: 'image/webp', size: 64, modifiedAt: 1_800_000_000_000 };
+  expect(parseProjectPreviewsUiListing({ directory: 'C:/repo/previews-ui', exists: true, images: [oldImage, newImage], warnings: [] }).images)
+    .toEqual([newImage, oldImage]);
+  expect(parseProjectPreviewsUiListing({ directory: 'C:/repo/previews-ui', exists: false, images: [], warnings: [] }))
+    .toMatchObject({ exists: false, images: [] });
+  expect(() => parseProjectPreviewsUiListing({ directory: 'C:/repo/previews-ui', exists: true, images: [{ ...oldImage, relativePath: 'C:/outside/old.png' }], warnings: [] })).toThrow(/screenshot/);
+  expect(() => parseProjectPreviewsUiListing({ directory: 'C:/repo/previews-ui', exists: true, images: [{ ...oldImage, filename: '../old.png' }], warnings: [] })).toThrow(/screenshot/);
+});
+
+it('encaminha listagem, leitura versionada e abertura da pasta da worktree ativa', async () => {
+  invokeMock.mockResolvedValue({ directory: 'C:/repo/previews-ui', exists: true, images: [], warnings: [] });
+  await projectEnvironment.previewsUiImages('C:/repo-worktrees/feature');
+  expect(invokeMock).toHaveBeenCalledWith('project_previews_ui_list', { worktreeDirectory: 'C:/repo-worktrees/feature' });
+
+  invokeMock.mockResolvedValue({ dataUrl: 'data:image/png;base64,aGVsbG8=' });
+  const image = { filename: 'screen.png', relativePath: 'previews-ui/screen.png', mime: 'image/png' as const, size: 5, modifiedAt: 42 };
+  await expect(projectEnvironment.readPreviewsUiImage('C:/repo-worktrees/feature', image)).resolves.toBe('data:image/png;base64,aGVsbG8=');
+  expect(invokeMock).toHaveBeenCalledWith('project_previews_ui_image_read', {
+    worktreeDirectory: 'C:/repo-worktrees/feature', relativePath: image.relativePath, expectedSize: 5, expectedModifiedAt: 42,
+  });
+
+  await projectEnvironment.openPreviewsUiFolder('C:/repo-worktrees/feature');
+  expect(invokeMock).toHaveBeenCalledWith('project_previews_ui_open_folder', { worktreeDirectory: 'C:/repo-worktrees/feature' });
 });
 
 it('valida worktrees reais, branch/status e diretório relativo do subprojeto', () => {

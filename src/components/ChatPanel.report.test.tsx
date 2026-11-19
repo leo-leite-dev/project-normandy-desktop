@@ -14,7 +14,9 @@ vi.mock('@tauri-apps/plugin-opener', () => ({ openUrl: openUrlMock }));
 vi.mock('@tauri-apps/plugin-clipboard-manager', () => ({ writeText: writeTextMock }));
 
 import { ChatPanel } from './ChatPanel';
+import { workspaceStateStore } from '../services/workspace-state';
 import type { ChatMessage, SessionActivity } from '../types';
+import type { OpenCodePendingForm } from '../services/opencode-forms';
 
 const testMessages: ChatMessage[] = [
   { id: 'assistant-test-1', role: 'assistant', text: 'Resposta fictícia usada somente no teste visual.', time: '12:00' },
@@ -30,12 +32,13 @@ describe('denúncia de resposta de IA', () => {
   });
 
   beforeEach(() => {
+    workspaceStateStore.reset();
     openUrlMock.mockReset().mockResolvedValue(undefined);
     writeTextMock.mockReset().mockResolvedValue(undefined);
     isTauriMock.mockReset().mockReturnValue(true);
   });
 
-  afterEach(() => cleanup());
+  afterEach(() => { cleanup(); workspaceStateStore.reset(); });
 
   it('abre e fecha por teclado sem remover ou alterar mensagens', async () => {
     const user = userEvent.setup();
@@ -176,5 +179,22 @@ describe('perguntas do agente no chat', () => {
     expect(onCancel).toHaveBeenCalledOnce();
     expect(screen.getByText(/resposta permanece no rascunho/)).toBeTruthy();
     expect((screen.getByRole('textbox', { name: /Mensagem/ }) as HTMLTextAreaElement).value).toContain('Compacta');
+  });
+
+  it('responde ao form pela ação dedicada sem reenviar mensagem ao chat', async () => {
+    const user = userEvent.setup();
+    const onSend = vi.fn();
+    const onReplyToQuestionForm = vi.fn().mockResolvedValue(undefined);
+    const pendingForm: OpenCodePendingForm = {
+      id: 'frm_chat_test', sessionID: 'ses_question_fixture', title: 'Escolha de navegação', state: 'pending',
+      fields: [{ key: 'layout', type: 'string', title: 'Qual layout?', required: true, options: [{ value: 'compact', label: 'Compacta' }, { value: 'wide', label: 'Ampla' }] }],
+    };
+    render(<ChatPanel {...panelProps} messages={[]} sending pendingQuestionForms={[pendingForm]} onSend={onSend} onReplyToQuestionForm={onReplyToQuestionForm} activeSessionId={pendingForm.sessionID} executionStatus="awaiting_input" />);
+
+    expect(screen.getByText('Escolha de navegação')).toBeTruthy();
+    await user.click(screen.getByRole('button', { name: 'Compacta' }));
+    await user.click(screen.getByRole('button', { name: 'Responder e continuar' }));
+    expect(onReplyToQuestionForm).toHaveBeenCalledWith(pendingForm, { layout: 'compact' });
+    expect(onSend).not.toHaveBeenCalled();
   });
 });

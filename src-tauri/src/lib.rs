@@ -26,11 +26,16 @@ mod opencode_v2;
 mod project_assets;
 mod project_environment;
 mod project_finish_stage;
+mod project_registry;
 mod project_visual_analysis;
 mod studio3d_generation;
+mod studio3d_multiview;
 mod studio3d_trellis;
 mod studio3d_trellis_generation;
+mod studio3d_trellis_refinement;
+mod studio3d_visual_hull;
 mod task_changes;
+mod task_coordinator;
 mod task_manual;
 mod visual_preview;
 mod visual_qa_capture;
@@ -40,6 +45,7 @@ mod visual_qa_capture;
 struct Health {
     healthy: bool,
     version: String,
+    forms_supported: bool,
     #[serde(default, skip_serializing_if = "Option::is_none")]
     endpoint: Option<String>,
     #[serde(default)]
@@ -88,12 +94,22 @@ struct PersonalRuntimeProfile {
     cache_dir: PathBuf,
     config_file: PathBuf,
     personality_file: PathBuf,
+    version: String,
     personal: bool,
 }
 
+#[cfg(test)]
 fn project_runtime_profile(
     root: PathBuf,
     workspace: PathBuf,
+) -> Result<PersonalRuntimeProfile, String> {
+    project_runtime_profile_for_version(root, workspace, OPENCODE_V2_VERSION)
+}
+
+fn project_runtime_profile_for_version(
+    root: PathBuf,
+    workspace: PathBuf,
+    version: &str,
 ) -> Result<PersonalRuntimeProfile, String> {
     let config_directory = root.join("config").join("opencode");
     let mut config_file = config_directory.join("opencode.json");
@@ -130,6 +146,7 @@ fn project_runtime_profile(
         cache_dir: root.join("cache"),
         config_file,
         personality_file: PathBuf::new(),
+        version: version.to_string(),
         personal: false,
         root,
     })
@@ -475,8 +492,8 @@ impl ManagedOpenCode {
         structured_planning_enabled: bool,
     ) -> Result<Self, String> {
         prepare_runtime_profile(profile)?;
-        let executable = discover_opencode_v2_executable()?;
-        let version = OPENCODE_V2_VERSION.to_string();
+        let executable = discover_opencode_v2_executable(&profile.version)?;
+        let version = profile.version.clone();
         let other_instance_detected =
             detect_existing_opencode_process() || default_port_is_occupied();
         let credentials = BasicCredentials {
@@ -608,7 +625,9 @@ impl Drop for ManagedOpenCode {
 struct OpenCodeService {
     process: Arc<Mutex<Option<ManagedOpenCode>>>,
     event_watchers: Arc<Mutex<HashMap<String, Arc<SessionEventWatch>>>>,
+    forms_support_cache: Arc<Mutex<HashMap<String, bool>>>,
     task_request_registry: TaskRequestRegistry,
+    task_coordinator: task_coordinator::TaskCoordinator,
     runtime_profile: Arc<Mutex<Option<PersonalRuntimeProfile>>>,
     structured_planning_enabled: Arc<AtomicBool>,
 }
@@ -624,6 +643,8 @@ struct PersonalOpenCodeService {
 
 struct SessionEventWatch {
     cancelled: AtomicBool,
+    connected: AtomicBool,
+    stop_when_idle: AtomicBool,
     notify: tokio::sync::Notify,
 }
 
@@ -759,6 +780,41 @@ fn opencode_structured_planning_set<R: tauri::Runtime>(
 }
 
 impl OpenCodeService {
+    fn cache_question_forms_support(
+        &self,
+        target: &ServerTarget,
+        supported: bool,
+    ) -> Result<(), String> {
+        self.forms_support_cache
+            .lock()
+            .map_err(|_| "O cache do contrato Forms está indisponível.".to_string())?
+            .insert(target.base_url.clone(), supported);
+        Ok(())
+    }
+
+    async fn question_forms_supported(&self, target: &ServerTarget) -> Result<bool, String> {
+        if target.version != OPENCODE_V2_2_7_VERSION {
+            return Ok(false);
+        }
+        if let Some(supported) = self
+            .forms_support_cache
+            .lock()
+            .map_err(|_| "O cache do contrato Forms está indisponível.".to_string())?
+            .get(&target.base_url)
+            .copied()
+        {
+            return Ok(supported);
+        }
+        let supported = opencode_v2::question_forms_supported(
+            &target.base_url,
+            &target.version,
+            &target.credentials,
+        )
+        .await?;
+        self.cache_question_forms_support(target, supported)?;
+        Ok(supported)
+    }
+
     fn configure_profile(&self, profile: PersonalRuntimeProfile) -> Result<(), String> {
         let mut current = self
             .runtime_profile
@@ -778,16 +834,19 @@ impl OpenCodeService {
         &self,
         app: &AppHandle<R>,
     ) -> Result<(), String> {
+        let version = configured_opencode_version()?;
         let profiles_root = app
             .path()
             .app_local_data_dir()
             .map_err(|_| {
                 "Não foi possível localizar o armazenamento local da Normandy.".to_string()
             })?
-            .join("opencode-v2.2.5");
+            .join(format!("opencode-v{version}"));
         let root = resolve_project_profile_root(&profiles_root.join("project"))?;
         let workspace = root.join("workspace");
-        self.configure_profile(project_runtime_profile(root, workspace)?)
+        self.configure_profile(project_runtime_profile_for_version(
+            root, workspace, &version,
+        )?)
     }
 
     fn target(&self, start_if_missing: bool) -> Result<ServerTarget, String> {
@@ -800,6 +859,9 @@ impl OpenCodeService {
                 return Ok(server.target.clone());
             }
             process.take();
+            if let Ok(mut cache) = self.forms_support_cache.lock() {
+                cache.clear();
+            }
             if !start_if_missing {
                 return Err("O processo OpenCode gerenciado foi encerrado.".into());
             }
@@ -831,6 +893,9 @@ impl OpenCodeService {
         if let Ok(mut process) = self.process.lock() {
             process.take();
         }
+        if let Ok(mut cache) = self.forms_support_cache.lock() {
+            cache.clear();
+        }
     }
 }
 
@@ -848,7 +913,10 @@ impl PersonalOpenCodeService {
             let app_local = app.path().app_local_data_dir().map_err(|_| {
                 "Não foi possível localizar o armazenamento local da Normandy.".to_string()
             })?;
-            let root = app_local.join("opencode-v2.2.5").join("personal");
+            let version = configured_opencode_version()?;
+            let root = app_local
+                .join(format!("opencode-v{version}"))
+                .join("personal");
             let profile = PersonalRuntimeProfile {
                 workspace: personal_workspace_directory(&app_local),
                 home: root.join("home"),
@@ -862,6 +930,7 @@ impl PersonalOpenCodeService {
                     .app_data_dir()
                     .map_err(|_| "Não foi possível localizar as instruções pessoais.".to_string())?
                     .join("PERSONALITY.md"),
+                version,
                 root,
                 personal: true,
             };
@@ -988,7 +1057,7 @@ fn prepare_runtime_profile(profile: &PersonalRuntimeProfile) -> Result<bool, Str
         )
         .map_err(|_| "O marcador do perfil OpenCode v2 está inválido.".to_string())?;
         if value["schemaVersion"].as_u64() != Some(1)
-            || value["openCodeVersion"].as_str() != Some(OPENCODE_V2_VERSION)
+            || value["openCodeVersion"].as_str() != Some(profile.version.as_str())
             || value["personal"].as_bool() != Some(profile.personal)
         {
             return Err("O perfil OpenCode v2 existente tem versão ou tipo incompatível; nenhum dado foi alterado.".into());
@@ -1036,7 +1105,7 @@ fn prepare_runtime_profile(profile: &PersonalRuntimeProfile) -> Result<bool, Str
     }
     let marker_value = serde_json::json!({
         "schemaVersion": 1,
-        "openCodeVersion": OPENCODE_V2_VERSION,
+        "openCodeVersion": profile.version,
         "personal": profile.personal,
         "migration": "clean-v2-profile",
     });
@@ -1083,7 +1152,10 @@ fn configure_v2_environment(
     credentials: &BasicCredentials,
     structured_planning_enabled: bool,
 ) -> Result<(), String> {
-    if profile.personal {
+    let isolated_validation = profile.version == OPENCODE_V2_2_7_VERSION
+        && std::env::var_os("NORMANDY_OPENCODE_V2_ISOLATED_TEST").as_deref()
+            == Some(std::ffi::OsStr::new("1"));
+    if profile.personal || isolated_validation {
         let path = std::env::var_os("PATH")
             .ok_or("O Windows não informou PATH para iniciar o OpenCode.")?;
         command.env_clear().env("PATH", path);
@@ -1112,9 +1184,10 @@ fn configure_v2_environment(
         .env_remove("OPENCODE_CONSOLE_TOKEN")
         .env_remove("NORMANDY_TAURI_TEST_SANDBOX_ROOT")
         .current_dir(&profile.workspace);
-    if profile.personal {
+    if profile.personal || isolated_validation {
         command.env("OPENCODE_CONFIG_PROJECT_DISABLE", "1");
-    } else if structured_planning_enabled {
+    }
+    if !profile.personal && !isolated_validation {
         let existing = std::env::var_os("OPENCODE_CONFIG_CONTENT")
             .map(|value| {
                 value.into_string().map_err(|_| {
@@ -1122,30 +1195,47 @@ fn configure_v2_environment(
                 })
             })
             .transpose()?;
-        let instruction_path = ensure_task_planning_instruction(profile)?;
-        command.env(
-            "OPENCODE_CONFIG_CONTENT",
-            opencode_config_content_with_task_planning(existing.as_deref(), &instruction_path)?,
-        );
+        let content = if structured_planning_enabled {
+            let instruction_path = ensure_task_planning_instruction(profile)?;
+            opencode_config_content_with_task_planning(
+                existing.as_deref(),
+                &instruction_path,
+                profile.version == OPENCODE_V2_VERSION,
+            )?
+        } else if profile.version == OPENCODE_V2_VERSION {
+            opencode_config_content_with_question_deny(existing.as_deref())?
+        } else {
+            if let Some(existing) = existing {
+                command.env("OPENCODE_CONFIG_CONTENT", existing);
+            }
+            return Ok(());
+        };
+        command.env("OPENCODE_CONFIG_CONTENT", content);
     }
     Ok(())
 }
 
 #[cfg(test)]
 fn opencode_config_content_with_todo(existing: Option<&str>) -> Result<String, String> {
-    opencode_config_content_with_task_planning_inner(existing, None)
+    opencode_config_content_with_task_planning_inner(existing, None, true)
 }
 
 fn opencode_config_content_with_task_planning(
     existing: Option<&str>,
     instruction_path: &Path,
+    deny_question: bool,
 ) -> Result<String, String> {
-    opencode_config_content_with_task_planning_inner(existing, Some(instruction_path))
+    opencode_config_content_with_task_planning_inner(
+        existing,
+        Some(instruction_path),
+        deny_question,
+    )
 }
 
 fn opencode_config_content_with_task_planning_inner(
     existing: Option<&str>,
     instruction_path: Option<&Path>,
+    deny_question: bool,
 ) -> Result<String, String> {
     let mut config = match existing {
         Some(value) if !value.trim().is_empty() => serde_json::from_str::<serde_json::Value>(value)
@@ -1165,6 +1255,9 @@ fn opencode_config_content_with_task_planning_inner(
         "A chave experimental de OPENCODE_CONFIG_CONTENT não é um objeto; planejamento não foi habilitado.".to_string()
     })?;
     experimental.insert("todo".into(), serde_json::Value::Bool(true));
+    if deny_question {
+        set_question_permission_deny(root)?;
+    }
     if let Some(instruction_path) = instruction_path {
         let instruction_path = instruction_path.to_string_lossy().into_owned();
         let instructions = root
@@ -1523,26 +1616,83 @@ fn generate_temporary_password() -> Result<String, String> {
 }
 
 const OPENCODE_V2_VERSION: &str = "2.2.5";
-const OPENCODE_V2_WINDOWS_X64_SHA256: &str =
+const OPENCODE_V2_2_5_WINDOWS_X64_SHA256: &str =
     "0c346fdaf519d2f23a31d3b6cb9d65e369a72d77cac6f027b5e0a06376ec3a43";
+const OPENCODE_V2_2_7_VERSION: &str = "2.2.7";
+const OPENCODE_V2_2_7_WINDOWS_X64_SHA256: &str =
+    "e06a04f8ec2cbaab32262e9af1474975228a5e8d9ae516da67ac4d1cf0bade8a";
 
-fn discover_opencode_v2_executable() -> Result<PathBuf, String> {
+fn supported_opencode_version(version: &str) -> bool {
+    matches!(version, OPENCODE_V2_VERSION | OPENCODE_V2_2_7_VERSION)
+}
+
+fn configured_opencode_version() -> Result<String, String> {
+    let Some(executable) = std::env::var_os("NORMANDY_OPENCODE_V2_EXECUTABLE") else {
+        return Ok(OPENCODE_V2_VERSION.to_string());
+    };
+    let executable = PathBuf::from(executable);
+    let metadata = std::fs::symlink_metadata(&executable)
+        .map_err(|_| "O executável OpenCode selecionado não pôde ser validado.".to_string())?;
+    if !metadata.is_file() || metadata.file_type().is_symlink() {
+        return Err("O executável OpenCode selecionado não é um arquivo regular.".into());
+    }
+    let executable = executable
+        .canonicalize()
+        .map_err(|_| "Não foi possível resolver o executável OpenCode selecionado.".to_string())?;
+    if !verify_opencode_signature(&executable) {
+        return Err(
+            "A assinatura Authenticode do executável OpenCode selecionado não foi validada.".into(),
+        );
+    }
+    let actual_digest = sha256_file(&executable)?;
+    let expected_version = if actual_digest.eq_ignore_ascii_case(OPENCODE_V2_2_5_WINDOWS_X64_SHA256)
+    {
+        OPENCODE_V2_VERSION
+    } else if actual_digest.eq_ignore_ascii_case(OPENCODE_V2_2_7_WINDOWS_X64_SHA256) {
+        OPENCODE_V2_2_7_VERSION
+    } else {
+        return Err(
+            "O SHA-256 do executável selecionado não corresponde a uma release oficial aprovada."
+                .into(),
+        );
+    };
+    let mut version_check = Command::new(&executable);
+    version_check.arg("--version");
+    configure_hidden_console(&mut version_check);
+    let output = version_check.output().map_err(|_| {
+        "Não foi possível consultar a versão do executável OpenCode selecionado.".to_string()
+    })?;
+    if !output.status.success()
+        || String::from_utf8_lossy(&output.stdout).trim() != format!("opencode v{expected_version}")
+    {
+        return Err(
+            "O executável selecionado não é uma versão OpenCode suportada pela Normandy.".into(),
+        );
+    }
+    Ok(expected_version.to_string())
+}
+
+fn discover_opencode_v2_executable(version: &str) -> Result<PathBuf, String> {
+    if !supported_opencode_version(version) {
+        return Err("A versão OpenCode solicitada não é suportada pela Normandy.".into());
+    }
+    let version_directory = format!(".opencode-v{version}");
     let mut candidates = Vec::new();
     if let Some(path) = std::env::var_os("NORMANDY_OPENCODE_V2_EXECUTABLE") {
         candidates.push(PathBuf::from(path));
     }
     if let Ok(current) = std::env::current_exe() {
         for ancestor in current.ancestors().take(6) {
-            candidates.push(ancestor.join(".opencode-v2.2.5").join("opencode.exe"));
+            candidates.push(ancestor.join(&version_directory).join("opencode.exe"));
             candidates.push(
                 ancestor
                     .join("resources")
-                    .join(".opencode-v2.2.5")
+                    .join(&version_directory)
                     .join("opencode.exe"),
             );
             candidates.push(
                 ancestor
-                    .join("opencode-v2.2.5")
+                    .join(version_directory.trim_start_matches('.'))
                     .join("opencode-windows-x64")
                     .join("opencode.exe"),
             );
@@ -1550,7 +1700,7 @@ fn discover_opencode_v2_executable() -> Result<PathBuf, String> {
     }
     if let Ok(current) = std::env::current_dir() {
         for ancestor in current.ancestors().take(6) {
-            candidates.push(ancestor.join(".opencode-v2.2.5").join("opencode.exe"));
+            candidates.push(ancestor.join(&version_directory).join("opencode.exe"));
         }
     }
     if let Some(local_app_data) = std::env::var_os("LOCALAPPDATA") {
@@ -1558,7 +1708,7 @@ fn discover_opencode_v2_executable() -> Result<PathBuf, String> {
             PathBuf::from(local_app_data)
                 .join("com.normandy.desktop")
                 .join("runtime")
-                .join("opencode-v2.2.5")
+                .join(version_directory.trim_start_matches('.'))
                 .join("opencode.exe"),
         );
     }
@@ -1566,25 +1716,31 @@ fn discover_opencode_v2_executable() -> Result<PathBuf, String> {
     let executable = candidates
         .into_iter()
         .find(|path| path.is_file())
-        .ok_or("O binário oficial OpenCode v2.2.5 não foi encontrado nos recursos do aplicativo, na pasta .opencode-v2.2.5 ou em NORMANDY_OPENCODE_V2_EXECUTABLE.")?;
+        .ok_or_else(|| format!("O binário oficial OpenCode v{version} não foi encontrado nos recursos do aplicativo ou em NORMANDY_OPENCODE_V2_EXECUTABLE."))?;
     let metadata = std::fs::symlink_metadata(&executable)
-        .map_err(|_| "Não foi possível validar o binário OpenCode v2.2.5.".to_string())?;
+        .map_err(|_| format!("Não foi possível validar o binário OpenCode v{version}."))?;
     if !metadata.is_file() || metadata.file_type().is_symlink() {
-        return Err("O binário OpenCode v2.2.5 não é um arquivo regular.".into());
+        return Err(format!(
+            "O binário OpenCode v{version} não é um arquivo regular."
+        ));
     }
     let executable = executable
         .canonicalize()
-        .map_err(|_| "Não foi possível resolver o binário OpenCode v2.2.5.".to_string())?;
+        .map_err(|_| format!("Não foi possível resolver o binário OpenCode v{version}."))?;
     if !verify_opencode_signature(&executable) {
-        return Err(
-            "A assinatura Authenticode do binário oficial OpenCode v2.2.5 não foi validada.".into(),
-        );
+        return Err(format!(
+            "A assinatura Authenticode do binário oficial OpenCode v{version} não foi validada."
+        ));
     }
     let actual_digest = sha256_file(&executable)?;
-    if !actual_digest.eq_ignore_ascii_case(OPENCODE_V2_WINDOWS_X64_SHA256) {
+    let expected_digest = match version {
+        OPENCODE_V2_VERSION => OPENCODE_V2_2_5_WINDOWS_X64_SHA256,
+        OPENCODE_V2_2_7_VERSION => OPENCODE_V2_2_7_WINDOWS_X64_SHA256,
+        _ => return Err("A versão OpenCode solicitada não possui hash oficial aprovado.".into()),
+    };
+    if !actual_digest.eq_ignore_ascii_case(expected_digest) {
         return Err(
-            "O SHA-256 do binário não corresponde à release oficial OpenCode v2.2.5 Windows x64."
-                .into(),
+            format!("O SHA-256 do binário não corresponde à release oficial OpenCode v{version} Windows x64."),
         );
     }
     let mut version_check = Command::new(&executable);
@@ -1594,9 +1750,11 @@ fn discover_opencode_v2_executable() -> Result<PathBuf, String> {
         .output()
         .map_err(|_| "Não foi possível confirmar a versão do executável OpenCode.".to_string())?;
     if !output.status.success()
-        || String::from_utf8_lossy(&output.stdout).trim() != "opencode v2.2.5"
+        || String::from_utf8_lossy(&output.stdout).trim() != format!("opencode v{version}")
     {
-        return Err("O executável validado não reportou OpenCode v2.2.5.".into());
+        return Err(format!(
+            "O executável validado não reportou OpenCode v{version}."
+        ));
     }
     Ok(executable)
 }
@@ -1847,6 +2005,9 @@ fn status_error(status: reqwest::StatusCode, has_credentials: bool) -> String {
         }
         reqwest::StatusCode::FORBIDDEN => {
             "O servidor OpenCode local negou acesso a esta operação.".into()
+        }
+        reqwest::StatusCode::TOO_MANY_REQUESTS => {
+            "O provedor ou servidor OpenCode atingiu um limite de requisições ou cota (HTTP 429). Tente novamente mais tarde ou verifique os limites do provedor.".into()
         }
         _ => format!("O servidor OpenCode respondeu com status HTTP {status}."),
     }
@@ -2738,17 +2899,17 @@ async fn opencode_auto_instruction_status(
     session_id: Option<String>,
     agent_evidence: Option<InstructionAgentEvidenceInput>,
     service: State<'_, OpenCodeService>,
-    app: AppHandle,
 ) -> Result<InstructionContextStatus, String> {
     validate_instruction_agent_evidence(&agent_evidence)?;
     let selected = project_catalog_directory(Some(directory))?;
     let selected_path = PathBuf::from(&selected);
-    let profile_root = app
-        .path()
-        .app_local_data_dir()
+    let profile_root = service
+        .runtime_profile
+        .lock()
         .map_err(|_| "O perfil OpenCode do Projeto não está disponível.".to_string())?
-        .join("opencode-v2.2.5")
-        .join("project");
+        .as_ref()
+        .map(|profile| profile.root.clone())
+        .ok_or("O perfil OpenCode do Projeto ainda não foi configurado.")?;
     let config_directory = profile_root.join("config");
     let mut working_directory = session_id.is_none().then(|| selected_path.clone());
     let mut problems = Vec::new();
@@ -2854,7 +3015,7 @@ async fn opencode_personal_instruction_status(
         .app_data_dir()
         .map_err(|_| "O caminho da personalidade pessoal não está disponível.".to_string())?
         .join("PERSONALITY.md");
-    let profile_root = app_local.join("opencode-v2.2.5").join("personal");
+    let profile_root = service.configure(&app)?.root;
     let config_directory = profile_root.join("config");
     let workspace = personal_workspace_directory(&app_local)
         .canonicalize()
@@ -3968,6 +4129,18 @@ fn append_personal_mirror_context(app: &AppHandle, text: &str) -> Result<String,
     Ok(format!("{text}{context}"))
 }
 
+fn personal_send_contextual_text(
+    text: String,
+    include_mirror_context: bool,
+    append_context: impl FnOnce(&str) -> Result<String, String>,
+) -> Result<String, String> {
+    if include_mirror_context {
+        append_context(&text)
+    } else {
+        Ok(text)
+    }
+}
+
 fn attach_personal_reflection(
     memory: &mut MirrorMemory,
     evaluation_id: &str,
@@ -4371,6 +4544,10 @@ struct OpenCodeRuntimeEvent {
     permission_id: Option<String>,
     #[serde(skip_serializing_if = "Option::is_none")]
     permission: Option<String>,
+    #[serde(skip_serializing_if = "Option::is_none")]
+    form_id: Option<String>,
+    #[serde(skip_serializing_if = "Option::is_none")]
+    form: Option<serde_json::Value>,
     #[serde(skip_serializing_if = "Vec::is_empty")]
     patterns: Vec<String>,
     #[serde(skip_serializing_if = "Option::is_none")]
@@ -4760,6 +4937,122 @@ fn safe_question_input(input: &serde_json::Value) -> Option<String> {
         .map(|text| bounded_text(&redact_command_secrets(&text), 8_000))
 }
 
+fn safe_pending_form(form: &serde_json::Value, session_id: &str) -> Option<serde_json::Value> {
+    let id = string_at(form, "id")?;
+    if !id.starts_with("frm_")
+        || !id.chars().all(|character| {
+            character.is_ascii_alphanumeric() || character == '_' || character == '-'
+        })
+        || string_at(form, "sessionID").as_deref() != Some(session_id)
+        || string_at(form, "title").is_none_or(|title| title.chars().count() > 300)
+        || form["fields"]
+            .as_array()
+            .is_none_or(|fields| fields.is_empty() || fields.len() > 16)
+    {
+        return None;
+    }
+    let mut fields = Vec::new();
+    for field in form["fields"].as_array()? {
+        let key = string_at(field, "key")?;
+        let field_type = string_at(field, "type")?;
+        if key.len() > 120
+            || !key.chars().all(|character| {
+                character.is_ascii_alphanumeric() || matches!(character, '_' | '-')
+            })
+            || !matches!(
+                field_type.as_str(),
+                "string" | "multiselect" | "number" | "integer" | "boolean"
+            )
+        {
+            return None;
+        }
+        let mut safe = serde_json::json!({ "key": key, "type": field_type });
+        for (source, target, max) in [
+            ("title", "title", 500),
+            ("description", "description", 1_000),
+            ("placeholder", "placeholder", 300),
+        ] {
+            if let Some(value) = string_at(field, source) {
+                if value.chars().count() > max {
+                    return None;
+                }
+                safe[target] = serde_json::Value::String(value);
+            }
+        }
+        for property in ["required", "custom"] {
+            if let Some(value) = field.get(property).and_then(serde_json::Value::as_bool) {
+                safe[property] = serde_json::Value::Bool(value);
+            }
+        }
+        for property in ["minItems", "maxItems", "minLength", "maxLength"] {
+            if let Some(value) = field.get(property).and_then(serde_json::Value::as_u64) {
+                if value > 10_000 {
+                    return None;
+                }
+                safe[property] = serde_json::json!(value);
+            }
+        }
+        for property in ["minimum", "maximum"] {
+            if let Some(value) = field.get(property).and_then(serde_json::Value::as_f64) {
+                if !value.is_finite() {
+                    return None;
+                }
+                safe[property] = serde_json::json!(value);
+            }
+        }
+        if let Some(default) = field.get("default") {
+            if default.as_str().is_some_and(|value| value.len() <= 1_000)
+                || default.as_bool().is_some()
+                || default.as_f64().is_some_and(f64::is_finite)
+                || default.as_array().is_some_and(|values| {
+                    values.len() <= 32
+                        && values
+                            .iter()
+                            .all(|value| value.as_str().is_some_and(|value| value.len() <= 500))
+                })
+            {
+                safe["default"] = default.clone();
+            }
+        }
+        if let Some(options) = field.get("options") {
+            let options = options.as_array()?;
+            if options.len() > 32 {
+                return None;
+            }
+            let mut safe_options = Vec::with_capacity(options.len());
+            for option in options {
+                let value = string_at(option, "value")?;
+                let label = string_at(option, "label")?;
+                let description = string_at(option, "description");
+                if value.len() > 500
+                    || label.len() > 300
+                    || description.as_ref().is_some_and(|value| value.len() > 500)
+                {
+                    return None;
+                }
+                safe_options.push(serde_json::json!({
+                    "value": value,
+                    "label": label,
+                    "description": description,
+                }));
+            }
+            safe["options"] = serde_json::Value::Array(safe_options);
+        }
+        fields.push(safe);
+    }
+    let sanitized = serde_json::json!({
+        "id": id,
+        "sessionID": session_id,
+        "title": string_at(form, "title")?,
+        "fields": fields,
+    });
+    let encoded = serde_json::to_vec(&sanitized).ok()?;
+    if encoded.len() > 32 * 1024 {
+        return None;
+    }
+    Some(sanitized)
+}
+
 fn activity_title(tool: &str, input: &serde_json::Value, command: Option<&str>) -> String {
     if let Some(description) = string_at(input, "description") {
         let description = redact_command_secrets(&description);
@@ -4857,6 +5150,8 @@ fn runtime_event_from_json(
         detail_delta: None,
         permission_id: None,
         permission: None,
+        form_id: string_at(properties, "formID"),
+        form: None,
         patterns: Vec::new(),
         task_progress,
         task_progress_mode: properties
@@ -5020,6 +5315,44 @@ fn runtime_event_from_json(
                     Some("Operação concluída.".into())
                 };
             }
+        }
+        "session.form.created" => {
+            let form = safe_pending_form(&properties["form"], &event.session_id)?;
+            let form_id = string_at(&form, "id")?;
+            event.form_id = Some(form_id.clone());
+            event.form = Some(form.clone());
+            event.activity_id = Some(format!("form:{form_id}"));
+            event.activity_kind = Some("tool".into());
+            event.activity_status = Some("waiting".into());
+            event.title = string_at(&form, "title").map(|title| bounded_text(&title, 180));
+            event.tool = Some("question".into());
+        }
+        "session.form.replied" | "session.form.cancelled" => {
+            let form_id = string_at(properties, "formID")?;
+            if !form_id.starts_with("frm_")
+                || !form_id.chars().all(|character| {
+                    character.is_ascii_alphanumeric() || character == '_' || character == '-'
+                })
+            {
+                return None;
+            }
+            event.form_id = Some(form_id.clone());
+            event.activity_id = Some(format!("form:{form_id}"));
+            event.activity_kind = Some("tool".into());
+            event.activity_status = Some(
+                if event_type.ends_with("replied") {
+                    "completed"
+                } else {
+                    "cancelled"
+                }
+                .into(),
+            );
+            event.title = Some(if event_type.ends_with("replied") {
+                "Pergunta respondida · execução retomada".into()
+            } else {
+                "Pergunta cancelada".into()
+            });
+            event.tool = Some("question".into());
         }
         "session.next.shell.started" | "session.next.shell.ended" => {
             let call_id = string_at(properties, "callID")?;
@@ -5352,6 +5685,8 @@ fn emit_request_timing_event(
             detail_delta: None,
             permission_id: None,
             permission: None,
+            form_id: None,
+            form: None,
             patterns: Vec::new(),
             task_progress: None,
             task_progress_mode: None,
@@ -5401,6 +5736,8 @@ fn emit_transport_state(
             detail_delta: None,
             permission_id: None,
             permission: None,
+            form_id: None,
+            form: None,
             patterns: Vec::new(),
             task_progress: None,
             task_progress_mode: None,
@@ -5466,6 +5803,8 @@ async fn emit_session_status_snapshot(
             detail_delta: None,
             permission_id: None,
             permission: None,
+            form_id: None,
+            form: None,
             patterns: Vec::new(),
             task_progress: None,
             task_progress_mode: None,
@@ -5473,6 +5812,47 @@ async fn emit_session_status_snapshot(
             task_progress_timing_source: None,
         },
     );
+}
+
+async fn emit_pending_forms_snapshot(
+    app: &AppHandle,
+    instance: &str,
+    target: &ServerTarget,
+    directory: &str,
+    session_id: &str,
+    forms_supported: bool,
+) {
+    if !forms_supported {
+        return;
+    }
+    let Ok(forms) =
+        opencode_v2::list_session_forms(&target.base_url, session_id, &target.credentials).await
+    else {
+        return;
+    };
+    for form in forms {
+        let Some(form_id) = form["id"].as_str() else {
+            continue;
+        };
+        let Some(mut event) = runtime_event_from_json(
+            &serde_json::json!({
+                "id": format!("form-recovered:{session_id}:{form_id}"),
+                "type": "session.form.created",
+                "properties": {
+                    "sessionID": session_id,
+                    "formID": form_id,
+                    "form": form,
+                    "timestamp": now_millis(),
+                }
+            }),
+            session_id,
+        ) else {
+            continue;
+        };
+        event.instance = instance.to_string();
+        event.directory = Some(directory.to_string());
+        emit_runtime_event(app, event);
+    }
 }
 
 async fn emit_activity_history_snapshot(
@@ -5483,8 +5863,14 @@ async fn emit_activity_history_snapshot(
     session_id: &str,
     expected_request_id: Option<&str>,
 ) -> bool {
-    let Ok(raw_messages) =
-        opencode_v2::messages(&target.base_url, session_id, &target.credentials).await
+    let Ok(raw_messages) = opencode_v2::messages_for_directory(
+        &target.base_url,
+        &target.version,
+        directory,
+        session_id,
+        &target.credentials,
+    )
+    .await
     else {
         return false;
     };
@@ -5583,6 +5969,29 @@ pub(crate) fn start_session_event_watch(
         return Err("Identificador de sessão inválido.".into());
     }
     let key = session_watch_key(&directory, &session_id);
+    let existing = service
+        .event_watchers
+        .lock()
+        .map_err(|_| "O controle do monitor de atividades está indisponível.".to_string())?
+        .get(&key)
+        .cloned();
+    if let Some(existing) = existing.filter(|watch| !watch.cancelled.load(Ordering::Relaxed)) {
+        existing.stop_when_idle.store(false, Ordering::Relaxed);
+        let (ready_sender, ready_receiver) = tokio::sync::oneshot::channel();
+        tauri::async_runtime::spawn(async move {
+            loop {
+                if existing.connected.load(Ordering::Relaxed) {
+                    let _ = ready_sender.send(());
+                    break;
+                }
+                if existing.cancelled.load(Ordering::Relaxed) {
+                    break;
+                }
+                tokio::time::sleep(Duration::from_millis(50)).await;
+            }
+        });
+        return Ok(ready_receiver);
+    }
     let instance = service
         .runtime_profile
         .lock()
@@ -5594,6 +6003,8 @@ pub(crate) fn start_session_event_watch(
         .to_string();
     let cancel = Arc::new(SessionEventWatch {
         cancelled: AtomicBool::new(false),
+        connected: AtomicBool::new(false),
+        stop_when_idle: AtomicBool::new(false),
         notify: tokio::sync::Notify::new(),
     });
     let (ready_sender, ready_receiver) = tokio::sync::oneshot::channel();
@@ -5678,6 +6089,7 @@ pub(crate) fn start_session_event_watch(
                 "connected",
                 "Fluxo de atividades conectado.",
             );
+            cancel.connected.store(true, Ordering::Relaxed);
             if let Some(sender) = ready_sender.take() {
                 let _ = sender.send(());
             }
@@ -5700,6 +6112,19 @@ pub(crate) fn start_session_event_watch(
                 });
             }
             emit_session_status_snapshot(&app, &instance, &target, &directory, &session_id).await;
+            let forms_supported = service
+                .question_forms_supported(&target)
+                .await
+                .unwrap_or(false);
+            emit_pending_forms_snapshot(
+                &app,
+                &instance,
+                &target,
+                &directory,
+                &session_id,
+                forms_supported,
+            )
+            .await;
             let mut response = response;
             let mut buffer = Vec::<u8>::new();
             while !cancel.cancelled.load(Ordering::Relaxed) {
@@ -5817,6 +6242,43 @@ pub(crate) fn start_session_event_watch(
                             .await;
                             correlate_live_task_request(&mut event, &service.task_request_registry);
                             event.instance = instance.clone();
+                            let observed_event_type = if event.event_type == "session.status"
+                                && event.activity_status.as_deref() == Some("completed")
+                            {
+                                "session.status.completed"
+                            } else {
+                                event.event_type.as_str()
+                            };
+                            let operation_progress = event.task_progress.as_ref().map(|steps| {
+                                let updated_at = event.event_timestamp.unwrap_or_else(task_coordinator::now_millis);
+                                serde_json::json!({
+                                    "steps": steps,
+                                    "since": updated_at,
+                                    "updatedAt": updated_at,
+                                    "taskProgressUpdatedAt": updated_at,
+                                    "activeToolSteps": {},
+                                    "requestId": event.task_progress_request_id.as_ref().or(event.request_id.as_ref()),
+                                })
+                            });
+                            if let Some(operation) = service.task_coordinator.observe_event(
+                                &directory,
+                                &session_id,
+                                event.request_id.as_deref(),
+                                observed_event_type,
+                                event.activity_status.as_deref(),
+                                event.event_timestamp,
+                                event.detail.clone(),
+                                operation_progress,
+                            ) {
+                                if operation.status.is_terminal() {
+                                    stop_deferred_session_event_watch(
+                                        &service,
+                                        &directory,
+                                        &session_id,
+                                    );
+                                }
+                                emit_task_operation(&app, operation);
+                            }
                             if !seen.insert(event.event_id.clone()) {
                                 continue;
                             }
@@ -5833,6 +6295,7 @@ pub(crate) fn start_session_event_watch(
                     Err(_) => break,
                 }
             }
+            cancel.connected.store(false, Ordering::Relaxed);
             if !cancel.cancelled.load(Ordering::Relaxed) {
                 emit_transport_state(
                     &app,
@@ -5866,11 +6329,44 @@ pub(crate) fn stop_session_event_watch(
     directory: &str,
     session_id: &str,
 ) {
+    if service
+        .task_coordinator
+        .has_active_operation(directory, session_id)
+    {
+        let key = session_watch_key(directory, session_id);
+        if let Ok(watchers) = service.event_watchers.lock() {
+            if let Some(watch) = watchers.get(&key) {
+                watch.stop_when_idle.store(true, Ordering::Relaxed);
+            }
+        }
+        return;
+    }
     let key = session_watch_key(directory, session_id);
     if let Ok(mut watchers) = service.event_watchers.lock() {
         if let Some(cancel) = watchers.remove(&key) {
             cancel.cancelled.store(true, Ordering::Relaxed);
             cancel.notify.notify_one();
+        }
+    }
+}
+
+fn stop_deferred_session_event_watch(service: &OpenCodeService, directory: &str, session_id: &str) {
+    if service
+        .task_coordinator
+        .has_active_operation(directory, session_id)
+    {
+        return;
+    }
+    let key = session_watch_key(directory, session_id);
+    if let Ok(mut watchers) = service.event_watchers.lock() {
+        if watchers
+            .get(&key)
+            .is_some_and(|watch| watch.stop_when_idle.load(Ordering::Relaxed))
+        {
+            if let Some(watch) = watchers.remove(&key) {
+                watch.cancelled.store(true, Ordering::Relaxed);
+                watch.notify.notify_one();
+            }
         }
     }
 }
@@ -5991,6 +6487,169 @@ async fn opencode_auto_provider_catalog(
 }
 
 #[tauri::command]
+async fn opencode_auto_provider_oauth_start<R: tauri::Runtime>(
+    provider_id: String,
+    method_id: String,
+    directory: Option<String>,
+    service: State<'_, OpenCodeService>,
+    app: AppHandle<R>,
+) -> Result<OAuthStart, String> {
+    if provider_id != "opencode" {
+        return Err("Este fluxo OAuth está restrito ao provedor OpenCode Console.".into());
+    }
+    let directory = project_catalog_directory(directory)?;
+    let target = service.target(true)?;
+    let snapshot =
+        opencode_v2::provider_snapshot(&target.base_url, &directory, &target.credentials).await?;
+    let integration_id = opencode_v2::provider_integration_id(&snapshot, &provider_id)?;
+    if integration_id != "opencode"
+        || !snapshot["authMethods"][provider_id.as_str()]
+            .as_array()
+            .is_some_and(|methods| {
+                methods.iter().any(|method| {
+                    method["type"].as_str() == Some("oauth")
+                        && method["methodId"].as_str() == Some(method_id.as_str())
+                })
+            })
+    {
+        return Err(
+            "O método OAuth OpenCode Console não está disponível nesta localização.".into(),
+        );
+    }
+    let attempt = opencode_v2::start_oauth(
+        &target.base_url,
+        &integration_id,
+        &method_id,
+        &directory,
+        &target.credentials,
+    )
+    .await?;
+    let attempt = opencode_v2::data(&attempt)?;
+    let attempt_id = attempt["attemptID"]
+        .as_str()
+        .ok_or("O OpenCode v2 não retornou o identificador da autorização OAuth.")?
+        .to_string();
+    let url = match attempt["url"].as_str() {
+        Some(raw) => match official_opencode_console_oauth_url(raw) {
+            Ok(url) => url,
+            Err(error) => {
+                let _ = opencode_v2::cancel_oauth(
+                    &target.base_url,
+                    &integration_id,
+                    &attempt_id,
+                    &directory,
+                    &target.credentials,
+                )
+                .await;
+                return Err(error);
+            }
+        },
+        None => {
+            let _ = opencode_v2::cancel_oauth(
+                &target.base_url,
+                &integration_id,
+                &attempt_id,
+                &directory,
+                &target.credentials,
+            )
+            .await;
+            return Err("O OpenCode v2 não retornou o endereço OAuth.".into());
+        }
+    };
+    let callback_method = match attempt["mode"].as_str() {
+        Some(mode @ ("auto" | "code")) => mode.to_string(),
+        _ => {
+            let _ = opencode_v2::cancel_oauth(
+                &target.base_url,
+                &integration_id,
+                &attempt_id,
+                &directory,
+                &target.credentials,
+            )
+            .await;
+            return Err("O OpenCode v2 retornou um modo OAuth não suportado.".into());
+        }
+    };
+    let flow = OAuthStart {
+        #[cfg(test)]
+        method_index: 0,
+        callback_method,
+        instructions: attempt["instructions"]
+            .as_str()
+            .unwrap_or("Conclua a autorização OpenCode Console no navegador.")
+            .to_string(),
+        integration_id,
+        attempt_id,
+        method_id,
+        directory: Some(directory.clone()),
+    };
+    if app
+        .opener()
+        .open_url(url.to_string(), None::<&str>)
+        .is_err()
+    {
+        let _ = opencode_v2::cancel_oauth(
+            &target.base_url,
+            &flow.integration_id,
+            &flow.attempt_id,
+            &directory,
+            &target.credentials,
+        )
+        .await;
+        return Err("Não foi possível abrir o navegador para autorizar OpenCode Console.".into());
+    }
+    Ok(flow)
+}
+
+#[tauri::command]
+async fn opencode_auto_provider_oauth_complete(
+    provider_id: String,
+    integration_id: String,
+    attempt_id: String,
+    code: Option<String>,
+    directory: Option<String>,
+    service: State<'_, OpenCodeService>,
+) -> Result<(), String> {
+    if provider_id != "opencode" || integration_id != "opencode" {
+        return Err("A tentativa OAuth não pertence ao provedor OpenCode Console.".into());
+    }
+    let directory = project_catalog_directory(directory)?;
+    let target = service.target(false)?;
+    opencode_v2::finish_oauth(
+        &target.base_url,
+        &integration_id,
+        &attempt_id,
+        code.as_deref(),
+        &directory,
+        &target.credentials,
+    )
+    .await
+}
+
+#[tauri::command]
+async fn opencode_auto_provider_oauth_cancel(
+    provider_id: String,
+    integration_id: String,
+    attempt_id: String,
+    directory: Option<String>,
+    service: State<'_, OpenCodeService>,
+) -> Result<(), String> {
+    if provider_id != "opencode" || integration_id != "opencode" {
+        return Err("A tentativa OAuth não pertence ao provedor OpenCode Console.".into());
+    }
+    let directory = project_catalog_directory(directory)?;
+    let target = service.target(false)?;
+    opencode_v2::cancel_oauth(
+        &target.base_url,
+        &integration_id,
+        &attempt_id,
+        &directory,
+        &target.credentials,
+    )
+    .await
+}
+
+#[tauri::command]
 async fn opencode_personal_provider_catalog(
     service: State<'_, PersonalOpenCodeService>,
     app: AppHandle,
@@ -6052,6 +6711,8 @@ struct OAuthStart {
     attempt_id: String,
     #[serde(default)]
     method_id: String,
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    directory: Option<String>,
 }
 
 #[cfg(test)]
@@ -6072,6 +6733,25 @@ fn official_openai_oauth_url(raw: &str) -> Result<Url, String> {
     {
         return Err(
             "O endereço de autorização não corresponde ao fluxo oficial do ChatGPT.".into(),
+        );
+    }
+    Ok(url)
+}
+
+fn official_opencode_console_oauth_url(raw: &str) -> Result<Url, String> {
+    let url = Url::parse(raw)
+        .map_err(|_| "O OpenCode retornou um endereço OAuth inválido.".to_string())?;
+    let host = url.host_str().unwrap_or_default();
+    let official_host = host == "opencode.ai" || host.ends_with(".opencode.ai");
+    if url.scheme() != "https"
+        || !official_host
+        || !url.username().is_empty()
+        || url.password().is_some()
+        || url.fragment().is_some()
+        || url.port_or_known_default() != Some(443)
+    {
+        return Err(
+            "O OpenCode retornou um endereço fora do domínio oficial OpenCode Console.".into(),
         );
     }
     Ok(url)
@@ -6140,6 +6820,7 @@ fn oauth_authorization_from_response(
             integration_id: "openai".into(),
             attempt_id: String::new(),
             method_id: "chatgpt-browser".into(),
+            directory: None,
         },
         url,
     })
@@ -6243,6 +6924,7 @@ async fn opencode_auto_openai_oauth_start(
         integration_id,
         attempt_id,
         method_id,
+        directory: Some(directory.clone()),
     };
     app.opener()
         .open_url(url.to_string(), None::<&str>)
@@ -6425,13 +7107,98 @@ async fn opencode_auto_health(
     service: State<'_, OpenCodeService>,
 ) -> Result<Health, String> {
     let target = service.target(start_if_missing)?;
-    opencode_v2::health(
+    let health = opencode_v2::health(
         &target.base_url,
         &target.credentials,
         &target.version,
         target.other_instance_detected,
     )
-    .await
+    .await?;
+    service.cache_question_forms_support(&target, health.forms_supported)?;
+    Ok(health)
+}
+
+fn opencode_config_content_with_question_deny(existing: Option<&str>) -> Result<String, String> {
+    let mut config = match existing {
+        Some(value) if !value.trim().is_empty() => serde_json::from_str::<serde_json::Value>(value)
+            .map_err(|_| {
+                "OPENCODE_CONFIG_CONTENT não contém uma configuração JSON válida.".to_string()
+            })?,
+        _ => serde_json::json!({}),
+    };
+    let root = config.as_object_mut().ok_or_else(|| {
+        "OPENCODE_CONFIG_CONTENT precisa ser um objeto JSON para preservar suas configurações."
+            .to_string()
+    })?;
+    set_question_permission_deny(root)?;
+    serde_json::to_string(&config)
+        .map_err(|_| "Não foi possível preparar a restrição da ferramenta question.".into())
+}
+
+fn set_question_permission_deny(
+    root: &mut serde_json::Map<String, serde_json::Value>,
+) -> Result<(), String> {
+    let permission = root
+        .entry("permission")
+        .or_insert_with(|| serde_json::json!({}));
+    let permission = permission.as_object_mut().ok_or_else(|| {
+        "A chave permission de OPENCODE_CONFIG_CONTENT não é um objeto; question não foi bloqueada.".to_string()
+    })?;
+    permission.insert("question".into(), serde_json::Value::String("deny".into()));
+    Ok(())
+}
+
+fn same_project_directory(left: &str, right: &str) -> bool {
+    #[cfg(windows)]
+    {
+        left.replace('/', "\\")
+            .eq_ignore_ascii_case(&right.replace('/', "\\"))
+    }
+    #[cfg(not(windows))]
+    {
+        Path::new(left) == Path::new(right)
+    }
+}
+
+fn validate_project_session_location(
+    selected_directory: &str,
+    session_directory: Option<&str>,
+) -> Result<(), String> {
+    let session_directory = session_directory
+        .ok_or("O OpenCode criou uma sessão sem informar o diretório de trabalho.")?;
+    let selected_directory = project_catalog_directory(Some(selected_directory.to_string()))?;
+    let session_directory = project_catalog_directory(Some(session_directory.to_string()))?;
+    if !same_project_directory(&selected_directory, &session_directory) {
+        return Err(
+            "O OpenCode associou a sessão a outro projeto ou worktree; ela não será usada.".into(),
+        );
+    }
+    Ok(())
+}
+
+async fn verified_project_session_directory(
+    base_url: &str,
+    selected_directory: String,
+    session_id: &str,
+    credentials: &BasicCredentials,
+) -> Result<String, String> {
+    if !valid_session_id(session_id) {
+        return Err("Identificador de sessão inválido.".into());
+    }
+    if selected_directory.trim().is_empty() {
+        return Err("Selecione um projeto ou worktree antes de acessar esta sessão.".into());
+    }
+    let selected_directory = project_catalog_directory(Some(selected_directory))?;
+    let session = opencode_v2::get_session_with_timeout(
+        base_url,
+        session_id,
+        credentials,
+        Duration::from_secs(8),
+    )
+    .await?;
+    validate_project_session_location(&selected_directory, session.directory.as_deref())
+        .map_err(|_| "A sessão pertence a outro projeto ou worktree; a operação foi bloqueada.")?;
+    Ok(selected_directory)
 }
 
 #[tauri::command]
@@ -6439,6 +7206,7 @@ async fn opencode_auto_sessions(
     directory: String,
     service: State<'_, OpenCodeService>,
 ) -> Result<Vec<Session>, String> {
+    let directory = project_catalog_directory(Some(directory))?;
     let target = service.target(false)?;
     let mut sessions =
         opencode_v2::list_sessions(&target.base_url, &directory, &target.credentials).await?;
@@ -6459,10 +7227,22 @@ async fn opencode_auto_messages(
     service: State<'_, OpenCodeService>,
 ) -> Result<Vec<serde_json::Value>, String> {
     let target = service.target(true)?;
-    let messages =
-        opencode_v2::messages(&target.base_url, &session_id, &target.credentials).await?;
+    let directory = verified_project_session_directory(
+        &target.base_url,
+        directory,
+        &session_id,
+        &target.credentials,
+    )
+    .await?;
+    let messages = opencode_v2::messages_for_directory(
+        &target.base_url,
+        &target.version,
+        &directory,
+        &session_id,
+        &target.credentials,
+    )
+    .await?;
     let normalized = opencode_v2::history(&serde_json::json!({ "data": messages }), &session_id)?;
-    let _ = directory;
     Ok(chat_history_for_frontend(normalized))
 }
 
@@ -6479,10 +7259,22 @@ async fn opencode_auto_activity_history(
     {
         return Err("Identificador de sessão inválido.".into());
     }
-    let directory = project_catalog_directory(Some(directory))?;
     let target = service.target(true)?;
-    let messages =
-        opencode_v2::messages(&target.base_url, &session_id, &target.credentials).await?;
+    let directory = verified_project_session_directory(
+        &target.base_url,
+        directory,
+        &session_id,
+        &target.credentials,
+    )
+    .await?;
+    let messages = opencode_v2::messages_for_directory(
+        &target.base_url,
+        &target.version,
+        &directory,
+        &session_id,
+        &target.credentials,
+    )
+    .await?;
     let normalized = opencode_v2::history(&serde_json::json!({ "data": messages }), &session_id)?;
     Ok(activity_history_for_session(
         normalized,
@@ -6912,8 +7704,12 @@ async fn opencode_auto_create_session(
     directory: String,
     service: State<'_, OpenCodeService>,
 ) -> Result<Session, String> {
+    let directory = project_catalog_directory(Some(directory))?;
     let target = service.target(true)?;
-    opencode_v2::create_session(&target.base_url, &directory, &target.credentials).await
+    let session =
+        opencode_v2::create_session(&target.base_url, &directory, &target.credentials).await?;
+    validate_project_session_location(&directory, session.directory.as_deref())?;
+    Ok(session)
 }
 
 #[tauri::command]
@@ -6924,7 +7720,13 @@ async fn opencode_auto_rename_session(
     service: State<'_, OpenCodeService>,
 ) -> Result<Session, String> {
     let target = service.target(true)?;
-    let _ = directory;
+    let _directory = verified_project_session_directory(
+        &target.base_url,
+        directory,
+        &session_id,
+        &target.credentials,
+    )
+    .await?;
     opencode_v2::rename_session(&target.base_url, &session_id, &title, &target.credentials).await
 }
 
@@ -6935,8 +7737,327 @@ async fn opencode_auto_delete_session(
     service: State<'_, OpenCodeService>,
 ) -> Result<bool, String> {
     let target = service.target(true)?;
-    let _ = directory;
+    let _directory = verified_project_session_directory(
+        &target.base_url,
+        directory,
+        &session_id,
+        &target.credentials,
+    )
+    .await?;
     opencode_v2::delete_session(&target.base_url, &session_id, &target.credentials).await
+}
+
+fn task_operation_status(value: &str) -> Result<task_coordinator::OperationStatus, String> {
+    use task_coordinator::OperationStatus;
+    match value {
+        "preparing" => Ok(OperationStatus::Preparing),
+        "running" => Ok(OperationStatus::Running),
+        "unconfirmed" => Ok(OperationStatus::Unconfirmed),
+        "cancelling" => Ok(OperationStatus::Cancelling),
+        "completed" => Ok(OperationStatus::Completed),
+        "failed" => Ok(OperationStatus::Failed),
+        "interrupted" => Ok(OperationStatus::Interrupted),
+        "cancelled" => Ok(OperationStatus::Cancelled),
+        _ => Err("O estado informado para a operação é inválido.".into()),
+    }
+}
+
+fn emit_task_operation<R: tauri::Runtime>(
+    app: &AppHandle<R>,
+    operation: task_coordinator::TaskOperation,
+) {
+    let _ = app.emit("normandy:task-operation-updated", operation);
+}
+
+fn record_task_send_response<R: tauri::Runtime>(
+    app: &AppHandle<R>,
+    coordinator: &task_coordinator::TaskCoordinator,
+    operation_id: Option<&str>,
+    instance_id: Option<&str>,
+    directory: &str,
+    fallback_session_id: Option<&str>,
+    response: &serde_json::Value,
+) -> Result<(), String> {
+    let (Some(operation_id), Some(instance_id)) = (operation_id, instance_id) else {
+        if operation_id.is_some() || instance_id.is_some() {
+            return Err("A operação nativa foi informada sem sua InstanceId.".into());
+        }
+        return Ok(());
+    };
+    let info = response.get("info");
+    let session_id = info
+        .and_then(|info| info.get("sessionID"))
+        .and_then(serde_json::Value::as_str)
+        .or(fallback_session_id);
+    let request_id = info
+        .and_then(|info| info.get("parentID"))
+        .and_then(serde_json::Value::as_str);
+    let operation = match (session_id, request_id) {
+        (Some(session_id), Some(request_id)) => coordinator.confirm_response(
+            operation_id,
+            instance_id,
+            directory,
+            session_id,
+            request_id,
+            info.and_then(|info| info.get("id"))
+                .and_then(serde_json::Value::as_str)
+                .map(str::to_string),
+        )?,
+        _ => coordinator.set_status(
+            operation_id,
+            instance_id,
+            None,
+            task_coordinator::OperationStatus::Unconfirmed,
+            Some("O OpenCode retornou dados sem correlação completa de sessão/RequestId.".into()),
+            None,
+            false,
+            None,
+        )?,
+    };
+    emit_task_operation(app, operation);
+    Ok(())
+}
+
+fn record_task_send_failure<R: tauri::Runtime>(
+    app: &AppHandle<R>,
+    coordinator: &task_coordinator::TaskCoordinator,
+    operation_id: Option<&str>,
+    instance_id: Option<&str>,
+    error: &str,
+) -> Result<(), String> {
+    let (Some(operation_id), Some(instance_id)) = (operation_id, instance_id) else {
+        return Ok(());
+    };
+    let operation = coordinator
+        .snapshot()?
+        .operations
+        .into_iter()
+        .find(|operation| {
+            operation.operation_id == operation_id && operation.instance_id == instance_id
+        });
+    let Some(operation) = operation else {
+        return Ok(());
+    };
+    if operation.status.is_terminal() {
+        return Ok(());
+    }
+    let accepted = error.starts_with("OPENCODE_PROMPT_ACCEPTED:");
+    let result = coordinator.set_status(
+        operation_id,
+        instance_id,
+        operation.request_id.as_deref(),
+        if accepted {
+            task_coordinator::OperationStatus::Unconfirmed
+        } else {
+            task_coordinator::OperationStatus::Failed
+        },
+        Some(
+            error
+                .trim_start_matches("OPENCODE_PROMPT_ACCEPTED:")
+                .to_string(),
+        ),
+        None,
+        !accepted,
+        None,
+    )?;
+    emit_task_operation(app, result);
+    Ok(())
+}
+
+#[tauri::command]
+async fn opencode_task_operation_begin<R: tauri::Runtime>(
+    input: task_coordinator::BeginOperationInput,
+    app: AppHandle<R>,
+    coordinator: State<'_, task_coordinator::TaskCoordinator>,
+    registry: State<'_, project_registry::ProjectRegistryService>,
+    personal: State<'_, PersonalOpenCodeService>,
+) -> Result<task_coordinator::TaskOperation, String> {
+    let directory = if input.instance == "project" {
+        registry.validate_task_directory(
+            &app,
+            input
+                .project_id
+                .as_deref()
+                .ok_or("A operação não identificou o projeto.")?,
+            input
+                .worktree_id
+                .as_deref()
+                .ok_or("A operação não identificou a worktree.")?,
+            &input.directory,
+        )?
+    } else if input.instance == "personal" {
+        let profile = personal.configure(&app)?;
+        let canonical = profile
+            .workspace
+            .canonicalize()
+            .map_err(|_| "O workspace pessoal não pôde ser normalizado.".to_string())?;
+        if !canonical.is_dir() {
+            return Err("O workspace pessoal não está disponível.".into());
+        }
+        canonical.to_string_lossy().into_owned()
+    } else {
+        return Err("O tipo de instância informado é inválido.".into());
+    };
+    let mut input = input;
+    input.directory = directory;
+    let operation = coordinator.begin(input)?;
+    emit_task_operation(&app, operation.clone());
+    Ok(operation)
+}
+
+#[tauri::command]
+fn opencode_task_operation_snapshot(
+    coordinator: State<'_, task_coordinator::TaskCoordinator>,
+) -> Result<task_coordinator::TaskOperationSnapshot, String> {
+    coordinator.snapshot()
+}
+
+#[tauri::command]
+fn opencode_task_operation_attach_session<R: tauri::Runtime>(
+    operation_id: String,
+    instance_id: String,
+    session_id: String,
+    app: AppHandle<R>,
+    coordinator: State<'_, task_coordinator::TaskCoordinator>,
+) -> Result<task_coordinator::TaskOperation, String> {
+    let operation = coordinator.attach_session(&operation_id, &instance_id, &session_id)?;
+    emit_task_operation(&app, operation.clone());
+    Ok(operation)
+}
+
+#[tauri::command]
+fn opencode_task_operation_associate_request<R: tauri::Runtime>(
+    operation_id: String,
+    instance_id: String,
+    request_id: String,
+    app: AppHandle<R>,
+    coordinator: State<'_, task_coordinator::TaskCoordinator>,
+) -> Result<task_coordinator::TaskOperation, String> {
+    let operation = coordinator.associate_request(&operation_id, &instance_id, &request_id)?;
+    emit_task_operation(&app, operation.clone());
+    Ok(operation)
+}
+
+#[tauri::command]
+fn opencode_task_operation_update<R: tauri::Runtime>(
+    operation_id: String,
+    instance_id: String,
+    request_id: Option<String>,
+    status: String,
+    error: Option<String>,
+    assistant_message_id: Option<String>,
+    confirmed_terminal: bool,
+    monitoring_ready: Option<bool>,
+    app: AppHandle<R>,
+    coordinator: State<'_, task_coordinator::TaskCoordinator>,
+    service: State<'_, OpenCodeService>,
+    personal: State<'_, PersonalOpenCodeService>,
+) -> Result<task_coordinator::TaskOperation, String> {
+    let status = task_operation_status(&status)?;
+    let operation = coordinator.set_status(
+        &operation_id,
+        &instance_id,
+        request_id.as_deref(),
+        status,
+        error,
+        assistant_message_id,
+        confirmed_terminal,
+        monitoring_ready,
+    )?;
+    if operation.status.is_terminal() {
+        if operation.instance == "personal" {
+            stop_session_event_watch(
+                &personal.service,
+                &operation.directory,
+                operation.session_id.as_deref().unwrap_or_default(),
+            );
+        } else {
+            stop_session_event_watch(
+                &service,
+                &operation.directory,
+                operation.session_id.as_deref().unwrap_or_default(),
+            );
+        }
+    }
+    emit_task_operation(&app, operation.clone());
+    Ok(operation)
+}
+
+#[tauri::command]
+async fn opencode_task_operation_cancel<R: tauri::Runtime>(
+    operation_id: String,
+    instance_id: String,
+    request_id: Option<String>,
+    app: AppHandle<R>,
+    coordinator: State<'_, task_coordinator::TaskCoordinator>,
+    service: State<'_, OpenCodeService>,
+    personal: State<'_, PersonalOpenCodeService>,
+) -> Result<bool, String> {
+    let operation = coordinator
+        .snapshot()?
+        .operations
+        .into_iter()
+        .find(|operation| operation.operation_id == operation_id)
+        .ok_or("A operação não existe no coordenador nativo.")?;
+    if operation.instance_id != instance_id
+        || request_id
+            .as_deref()
+            .is_some_and(|request| operation.request_id.as_deref() != Some(request))
+        || !operation.status.is_active()
+        || operation.status == task_coordinator::OperationStatus::Cancelling
+        || operation.kind != "chat"
+    {
+        return Err("O cancelamento não corresponde a uma operação ativa.".into());
+    }
+    let session_id = operation
+        .session_id
+        .as_deref()
+        .ok_or("A operação ainda não está vinculada a uma sessão cancelável.")?;
+    let cancelling = coordinator.set_status(
+        &operation_id,
+        &instance_id,
+        request_id.as_deref(),
+        task_coordinator::OperationStatus::Cancelling,
+        None,
+        None,
+        false,
+        None,
+    )?;
+    emit_task_operation(&app, cancelling);
+    let cancelled = if operation.instance == "personal" {
+        let target = personal.service.target(true)?;
+        opencode_v2::interrupt_session(&target.base_url, session_id, &target.credentials).await?
+    } else {
+        let target = service.target(true)?;
+        verified_project_session_directory(
+            &target.base_url,
+            operation.directory.clone(),
+            session_id,
+            &target.credentials,
+        )
+        .await?;
+        opencode_v2::interrupt_session(&target.base_url, session_id, &target.credentials).await?
+    };
+    let status = if cancelled {
+        task_coordinator::OperationStatus::Cancelled
+    } else {
+        task_coordinator::OperationStatus::Unconfirmed
+    };
+    let result = coordinator.set_status(
+        &operation_id,
+        &instance_id,
+        request_id.as_deref(),
+        status,
+        (!cancelled).then(|| {
+            "O OpenCode não confirmou o cancelamento; o resultado permanece não confirmado."
+                .to_string()
+        }),
+        None,
+        cancelled,
+        None,
+    )?;
+    emit_task_operation(&app, result);
+    Ok(cancelled)
 }
 
 #[tauri::command]
@@ -6946,8 +8067,14 @@ async fn opencode_auto_watch_session(
     service: State<'_, OpenCodeService>,
     app: AppHandle,
 ) -> Result<(), String> {
-    let directory = project_catalog_directory(Some(directory))?;
-    service.target(true)?;
+    let target = service.target(true)?;
+    let directory = verified_project_session_directory(
+        &target.base_url,
+        directory,
+        &session_id,
+        &target.credentials,
+    )
+    .await?;
     let ready = start_session_event_watch(&service, app, directory.clone(), session_id.clone())?;
     match tokio::time::timeout(Duration::from_secs(8), ready).await {
         Ok(Ok(())) => Ok(()),
@@ -7025,7 +8152,13 @@ async fn opencode_auto_permission_response(
     service: State<'_, OpenCodeService>,
 ) -> Result<bool, String> {
     let target = service.target(true)?;
-    let _ = directory;
+    let _directory = verified_project_session_directory(
+        &target.base_url,
+        directory,
+        &session_id,
+        &target.credentials,
+    )
+    .await?;
     opencode_v2::reply_permission(
         &target.base_url,
         &session_id,
@@ -7043,7 +8176,13 @@ async fn opencode_auto_abort_session(
     service: State<'_, OpenCodeService>,
 ) -> Result<bool, String> {
     let target = service.target(true)?;
-    let _ = directory;
+    let _directory = verified_project_session_directory(
+        &target.base_url,
+        directory,
+        &session_id,
+        &target.credentials,
+    )
+    .await?;
     opencode_v2::interrupt_session(&target.base_url, &session_id, &target.credentials).await
 }
 
@@ -7053,9 +8192,177 @@ async fn opencode_auto_session_is_active(
     session_id: String,
     service: State<'_, OpenCodeService>,
 ) -> Result<bool, String> {
-    let _directory = project_catalog_directory(Some(directory))?;
     let target = service.target(true)?;
+    let _directory = verified_project_session_directory(
+        &target.base_url,
+        directory,
+        &session_id,
+        &target.credentials,
+    )
+    .await?;
     opencode_v2::session_is_active(&target.base_url, &session_id, &target.credentials).await
+}
+
+#[tauri::command]
+async fn opencode_auto_pending_forms(
+    directory: String,
+    session_id: String,
+    service: State<'_, OpenCodeService>,
+) -> Result<Vec<serde_json::Value>, String> {
+    let target = service.target(true)?;
+    let _directory = verified_project_session_directory(
+        &target.base_url,
+        directory,
+        &session_id,
+        &target.credentials,
+    )
+    .await?;
+    if !service.question_forms_supported(&target).await? {
+        return Err(
+            "Esta instância OpenCode não oferece o protocolo Forms para responder question.".into(),
+        );
+    }
+    opencode_v2::list_session_forms(&target.base_url, &session_id, &target.credentials)
+        .await?
+        .iter()
+        .map(|form| {
+            safe_pending_form(form, &session_id).ok_or_else(|| {
+                "Um formulário pendente contém dados fora do contrato seguro.".to_string()
+            })
+        })
+        .collect()
+}
+
+#[tauri::command]
+async fn opencode_auto_form_reply(
+    directory: String,
+    session_id: String,
+    form_id: String,
+    answer: serde_json::Value,
+    service: State<'_, OpenCodeService>,
+) -> Result<String, String> {
+    let target = service.target(true)?;
+    let _directory = verified_project_session_directory(
+        &target.base_url,
+        directory,
+        &session_id,
+        &target.credentials,
+    )
+    .await?;
+    if !service.question_forms_supported(&target).await? {
+        return Err(
+            "Esta instância OpenCode não oferece o protocolo Forms para responder question.".into(),
+        );
+    }
+    let current =
+        opencode_v2::get_session_form(&target.base_url, &session_id, &form_id, &target.credentials)
+            .await?;
+    if let Some(result) = resolved_form_reply_result(&current, &answer)? {
+        return Ok(result.into());
+    }
+    match opencode_v2::reply_session_form(
+        &target.base_url,
+        &session_id,
+        &form_id,
+        &answer,
+        &target.credentials,
+    )
+    .await
+    {
+        Ok(()) => Ok("answered".into()),
+        Err(reply_error) => {
+            let latest = opencode_v2::get_session_form(
+                &target.base_url,
+                &session_id,
+                &form_id,
+                &target.credentials,
+            )
+            .await;
+            match latest {
+                Ok(form) => match resolved_form_reply_result(&form, &answer) {
+                    Ok(Some(result)) if result == "answered" => Ok(result.into()),
+                    Ok(Some(_)) => {
+                        Err("A pergunta foi cancelada antes de a resposta ser confirmada.".into())
+                    }
+                    Ok(None) => Err(reply_error),
+                    Err(error) => Err(error),
+                },
+                _ => Err(reply_error),
+            }
+        }
+    }
+}
+
+fn resolved_form_reply_result(
+    form: &serde_json::Value,
+    answer: &serde_json::Value,
+) -> Result<Option<&'static str>, String> {
+    match form["state"]["status"].as_str() {
+        Some("answered") if form["state"]["answer"] == *answer => Ok(Some("answered")),
+        Some("answered") => Err("Este formulário já foi respondido com outra resposta.".into()),
+        Some("cancelled") => Err("Esta pergunta já foi cancelada pelo OpenCode.".into()),
+        Some("pending") => Ok(None),
+        _ => Err("O OpenCode retornou um estado de formulário desconhecido.".into()),
+    }
+}
+
+#[tauri::command]
+async fn opencode_auto_form_cancel(
+    directory: String,
+    session_id: String,
+    form_id: String,
+    service: State<'_, OpenCodeService>,
+) -> Result<String, String> {
+    let target = service.target(true)?;
+    let _directory = verified_project_session_directory(
+        &target.base_url,
+        directory,
+        &session_id,
+        &target.credentials,
+    )
+    .await?;
+    if !service.question_forms_supported(&target).await? {
+        return Err(
+            "Esta instância OpenCode não oferece o protocolo Forms para cancelar question.".into(),
+        );
+    }
+    let current =
+        opencode_v2::get_session_form(&target.base_url, &session_id, &form_id, &target.credentials)
+            .await?;
+    match current["state"]["status"].as_str() {
+        Some("cancelled") => return Ok("cancelled".into()),
+        Some("answered") => {
+            return Err("A pergunta já foi respondida e não pode ser cancelada.".into())
+        }
+        Some("pending") => {}
+        _ => return Err("O OpenCode retornou um estado de formulário desconhecido.".into()),
+    }
+    match opencode_v2::cancel_session_form(
+        &target.base_url,
+        &session_id,
+        &form_id,
+        "Cancelado pelo usuário na Normandy Desktop.",
+        &target.credentials,
+    )
+    .await
+    {
+        Ok(()) => Ok("cancelled".into()),
+        Err(cancel_error) => {
+            let latest = opencode_v2::get_session_form(
+                &target.base_url,
+                &session_id,
+                &form_id,
+                &target.credentials,
+            )
+            .await;
+            match latest {
+                Ok(form) if form["state"]["status"].as_str() == Some("cancelled") => {
+                    Ok("cancelled".into())
+                }
+                _ => Err(cancel_error),
+            }
+        }
+    }
 }
 
 #[tauri::command]
@@ -7069,6 +8376,8 @@ async fn opencode_auto_send(
     variant: Option<String>,
     attachments: Vec<ChatAttachmentInput>,
     visual_analysis_id: Option<String>,
+    operation_id: Option<String>,
+    operation_instance_id: Option<String>,
     service: State<'_, OpenCodeService>,
     app: AppHandle,
 ) -> Result<serde_json::Value, String> {
@@ -7089,8 +8398,43 @@ async fn opencode_auto_send(
         outgoing_text.push_str(context);
     }
     let target = service.target(true)?;
-    let response = opencode_v2::send(
+    if let Some(session_id) = session_id.as_deref() {
+        verified_project_session_directory(
+            &target.base_url,
+            directory.clone(),
+            session_id,
+            &target.credentials,
+        )
+        .await?;
+    }
+    let forms_supported = service.question_forms_supported(&target).await?;
+    let accepted_operation_hook: Option<
+        Box<dyn Fn(&str, &str) -> Result<(), String> + Send + Sync>,
+    > = match (operation_id.as_deref(), operation_instance_id.as_deref()) {
+        (Some(operation_id), Some(instance_id)) => {
+            let coordinator = service.task_coordinator.clone();
+            let app = app.clone();
+            let operation_id = operation_id.to_string();
+            let instance_id = instance_id.to_string();
+            Some(Box::new(move |session_id, request_id| {
+                let _ = coordinator.attach_session(&operation_id, &instance_id, session_id)?;
+                let operation =
+                    coordinator.associate_request(&operation_id, &instance_id, request_id)?;
+                emit_task_operation(&app, operation);
+                Ok(())
+            }))
+        }
+        (None, None) => None,
+        _ => {
+            return Err("A operação nativa foi informada sem sua InstanceId correspondente.".into())
+        }
+    };
+    let response = match opencode_v2::send(
         &target.base_url,
+        &target.version,
+        true,
+        forms_supported,
+        None,
         &directory,
         session_id.as_deref(),
         &outgoing_text,
@@ -7103,10 +8447,32 @@ async fn opencode_auto_send(
         project_id.as_deref(),
         Some((&app, "project", service.task_request_registry.clone())),
         None,
-        None,
+        accepted_operation_hook.as_deref(),
         None,
     )
-    .await?;
+    .await
+    {
+        Ok(response) => response,
+        Err(error) => {
+            record_task_send_failure(
+                &app,
+                &service.task_coordinator,
+                operation_id.as_deref(),
+                operation_instance_id.as_deref(),
+                &error,
+            )?;
+            return Err(error);
+        }
+    };
+    record_task_send_response(
+        &app,
+        &service.task_coordinator,
+        operation_id.as_deref(),
+        operation_instance_id.as_deref(),
+        &directory,
+        session_id.as_deref(),
+        &response,
+    )?;
     if let Some((record, _)) = analysis {
         let message_id = response.get("info").and_then(|info| info.get("parentID")).and_then(serde_json::Value::as_str)
             .ok_or("O OpenCode concluiu o pedido, mas não retornou o ID da mensagem que recebeu a análise visual.")?;
@@ -7177,6 +8543,9 @@ async fn opencode_personal_health(
         false,
     )
     .await?;
+    service
+        .service
+        .cache_question_forms_support(&target, health.forms_supported)?;
     let profile = service.configure(&app)?;
     opencode_v2::verify_personal_configuration(
         &target.base_url,
@@ -7215,10 +8584,15 @@ async fn opencode_personal_messages(
     app: AppHandle,
 ) -> Result<Vec<serde_json::Value>, String> {
     let (target, directory) = personal_target_and_directory(&service, &app, true)?;
-    let messages =
-        opencode_v2::messages(&target.base_url, &session_id, &target.credentials).await?;
+    let messages = opencode_v2::messages_for_directory(
+        &target.base_url,
+        &target.version,
+        &directory,
+        &session_id,
+        &target.credentials,
+    )
+    .await?;
     let normalized = opencode_v2::history(&serde_json::json!({ "data": messages }), &session_id)?;
-    let _ = directory;
     Ok(strip_personal_mirror_context(chat_history_for_frontend(
         normalized,
     )))
@@ -7231,8 +8605,14 @@ async fn opencode_personal_activity_history(
     app: AppHandle,
 ) -> Result<Vec<OpenCodeRuntimeEvent>, String> {
     let (target, directory) = personal_target_and_directory(&service, &app, true)?;
-    let messages =
-        opencode_v2::messages(&target.base_url, &session_id, &target.credentials).await?;
+    let messages = opencode_v2::messages_for_directory(
+        &target.base_url,
+        &target.version,
+        &directory,
+        &session_id,
+        &target.credentials,
+    )
+    .await?;
     let normalized = opencode_v2::history(&serde_json::json!({ "data": messages }), &session_id)?;
     Ok(
         activity_history_for_session(normalized, &session_id, Some(&directory))
@@ -7251,7 +8631,10 @@ async fn opencode_personal_create_session(
     app: AppHandle,
 ) -> Result<Session, String> {
     let (target, directory) = personal_target_and_directory(&service, &app, true)?;
-    opencode_v2::create_session(&target.base_url, &directory, &target.credentials).await
+    let session =
+        opencode_v2::create_session(&target.base_url, &directory, &target.credentials).await?;
+    validate_project_session_location(&directory, session.directory.as_deref())?;
+    Ok(session)
 }
 
 #[tauri::command]
@@ -7353,17 +8736,28 @@ async fn opencode_personal_send(
     model_id: Option<String>,
     variant: Option<String>,
     attachments: Vec<ChatAttachmentInput>,
+    operation_id: Option<String>,
+    operation_instance_id: Option<String>,
+    include_mirror_context: Option<bool>,
     service: State<'_, PersonalOpenCodeService>,
     app: AppHandle,
 ) -> Result<serde_json::Value, String> {
     let profile = service.configure(&app)?;
     let target = service.service.target(true)?;
     let directory = profile.workspace.to_string_lossy().into_owned();
-    let contextual_text = append_personal_mirror_context(&app, &text)?;
+    let contextual_text = personal_send_contextual_text(
+        text,
+        include_mirror_context.unwrap_or(true),
+        |text| append_personal_mirror_context(&app, text),
+    )?;
     let capture_store = app.path().app_local_data_dir().ok();
     let project_id = task_changes::project_id(Path::new(&directory));
-    let response = opencode_v2::send(
+    let response = match opencode_v2::send(
         &target.base_url,
+        &target.version,
+        false,
+        false,
+        Some("normandy-personal"),
         &directory,
         session_id.as_deref(),
         &contextual_text,
@@ -7383,7 +8777,29 @@ async fn opencode_personal_send(
         None,
         None,
     )
-    .await?;
+    .await
+    {
+        Ok(response) => response,
+        Err(error) => {
+            record_task_send_failure(
+                &app,
+                &service.service.task_coordinator,
+                operation_id.as_deref(),
+                operation_instance_id.as_deref(),
+                &error,
+            )?;
+            return Err(error);
+        }
+    };
+    record_task_send_response(
+        &app,
+        &service.service.task_coordinator,
+        operation_id.as_deref(),
+        operation_instance_id.as_deref(),
+        &directory,
+        session_id.as_deref(),
+        &response,
+    )?;
     if let (Some(session_id), Some(request_id)) = (
         response
             .get("info")
@@ -7608,6 +9024,7 @@ async fn opencode_personal_openai_oauth_start(
         integration_id,
         attempt_id,
         method_id,
+        directory: Some(directory.clone()),
     };
     app.opener()
         .open_url(url.to_string(), None::<&str>)
@@ -8055,51 +9472,6 @@ async fn personal_mirror_local_vision_evaluate(
     })
 }
 
-fn project_visual_analysis_config_path(app: &AppHandle) -> Result<PathBuf, String> {
-    Ok(app
-        .path()
-        .app_local_data_dir()
-        .map_err(|_| "O armazenamento local do Normandy não está disponível.".to_string())?
-        .join("personal")
-        .join("mirror")
-        .join("local-vision-model.json"))
-}
-
-fn project_visual_analysis_status(app: AppHandle) -> local_vision_model::Status {
-    match project_visual_analysis_config_path(&app) {
-        Ok(path) => local_vision_model::status(&path),
-        Err(error) => local_vision_model::Status {
-            configured: false,
-            executable_path: None,
-            message: error,
-        },
-    }
-}
-
-#[tauri::command]
-fn project_visual_analysis_get_status(app: AppHandle) -> local_vision_model::Status {
-    project_visual_analysis_status(app)
-}
-
-fn write_visual_analysis_temp(path: &Path, bytes: &[u8]) -> Result<(), String> {
-    let mut file = std::fs::OpenOptions::new()
-        .write(true)
-        .create_new(true)
-        .open(path)
-        .map_err(|_| {
-            "Não foi possível criar o arquivo temporário privado da análise visual.".to_string()
-        })?;
-    if let Err(error) = file.write_all(bytes) {
-        drop(file);
-        let _ = std::fs::remove_file(path);
-        return Err(format!(
-            "Não foi possível preparar a imagem para o Qwen local: {error}"
-        ));
-    }
-    file.sync_all()
-        .map_err(|_| "Não foi possível confirmar o arquivo temporário da análise visual.".into())
-}
-
 fn project_visual_analysis_temp_directory(
     app: &AppHandle,
     analysis_id: &str,
@@ -8139,6 +9511,14 @@ fn project_visual_analysis_temp_directory(
     Ok(operation)
 }
 
+struct ProjectVisualAnalysisAttemptLock(PathBuf);
+
+impl Drop for ProjectVisualAnalysisAttemptLock {
+    fn drop(&mut self) {
+        let _ = std::fs::remove_dir_all(&self.0);
+    }
+}
+
 #[tauri::command]
 async fn project_visual_analysis_run(
     directory: String,
@@ -8146,7 +9526,10 @@ async fn project_visual_analysis_run(
     analysis_id: String,
     source_kind: String,
     attachments: Vec<ChatAttachmentInput>,
-    service: State<'_, PersonalOpenCodeService>,
+    provider_id: Option<String>,
+    model_id: Option<String>,
+    variant: Option<String>,
+    service: State<'_, OpenCodeService>,
     app: AppHandle,
 ) -> Result<project_visual_analysis::ProjectVisualAnalysis, String> {
     if !project_visual_analysis::is_valid_analysis_id(&analysis_id) {
@@ -8161,22 +9544,45 @@ async fn project_visual_analysis_run(
         return Err("A análise visual exige uma sessão de projeto válida e selecionada.".into());
     }
     if attachments.is_empty() || attachments.len() > 5 {
-        return Err("A análise local aceita de uma a cinco imagens por requisição.".into());
+        return Err("A interpretação visual aceita de uma a cinco imagens por requisição.".into());
     }
-    let inference_permit = service.mirror_image_generation_lock.clone().try_lock_owned()
-        .map_err(|_| "Outro modelo de imagem está usando a GPU. Aguarde-o terminar antes da análise visual local.".to_string())?;
     let directory = project_catalog_directory(Some(directory))?;
+    let target = service.target(true)?;
+    let directory = verified_project_session_directory(
+        &target.base_url,
+        directory,
+        &session_id,
+        &target.credentials,
+    )
+    .await?;
+    if opencode_v2::session_is_active(&target.base_url, &session_id, &target.credentials).await? {
+        return Err("A sessão do Chat ainda está executando; aguarde-a terminar antes da interpretação visual.".into());
+    }
     let project_path = Path::new(&directory);
     let project_id = task_changes::project_id(project_path)
         .ok_or("Não foi possível identificar o projeto da análise visual.")?;
+    let (Some(provider_id), Some(model_id)) = (provider_id, model_id) else {
+        return Err(
+            "Selecione o provedor e o modelo ativos antes de interpretar as imagens.".into(),
+        );
+    };
+    let provider_snapshot =
+        opencode_v2::provider_snapshot(&target.base_url, &directory, &target.credentials).await?;
+    project_visual_analysis::validate_selected_model(
+        &provider_snapshot,
+        &provider_id,
+        &model_id,
+        variant.as_deref(),
+    )?;
     let mut sources = Vec::with_capacity(attachments.len());
-    let mut image_paths = Vec::with_capacity(attachments.len());
     let mut total_bytes = 0usize;
-    let mut validated_attachments = Vec::with_capacity(attachments.len());
-    for attachment in attachments {
-        let validated = validate_attachment(attachment)?;
-        if !validated.mime.starts_with("image/") {
-            return Err("A análise visual local aceita somente imagens PNG, JPEG ou WebP.".into());
+    for attachment in &attachments {
+        let validated = validate_attachment(attachment.clone())?;
+        if !matches!(
+            validated.mime.as_str(),
+            "image/png" | "image/jpeg" | "image/webp"
+        ) {
+            return Err("A interpretação visual aceita somente imagens PNG, JPEG ou WebP.".into());
         }
         let comma = validated
             .data_url
@@ -8187,7 +9593,7 @@ async fn project_visual_analysis_run(
             .map_err(|_| "Os bytes da imagem não estão em Base64 válido.".to_string())?;
         total_bytes = total_bytes.saturating_add(bytes.len());
         if total_bytes > MAX_ATTACHMENT_TOTAL_BYTES {
-            return Err("O total de imagens para análise deve ser de até 8 MiB.".into());
+            return Err("O total de imagens para interpretação deve ser de até 8 MiB.".into());
         }
         sources.push(project_visual_analysis::VisualAnalysisSource {
             filename: validated.filename.clone(),
@@ -8196,71 +9602,73 @@ async fn project_visual_analysis_run(
             sha256: sha256_bytes(&bytes),
             role: validated.role.clone(),
         });
-        validated_attachments.push((validated, bytes));
     }
     project_visual_analysis::validate_source_kind(&source_kind, &sources)?;
     let prompt = project_visual_analysis::prompt(&source_kind, &sources)?;
-    let config_path = project_visual_analysis_config_path(&app)?;
-    let config = local_vision_model::load_config(&config_path)?.ok_or(
-        "Configure o Qwen3-VL 2B local no Espelho Vivo antes de analisar imagens do projeto.",
-    )?;
-    let bundle = local_vision_model::bundle(&config)?;
-    let temporary_directory = project_visual_analysis_temp_directory(&app, &analysis_id)?;
-    let prompt_path = temporary_directory.join("prompt.txt");
-    if let Err(error) = write_visual_analysis_temp(&prompt_path, prompt.as_bytes()) {
-        let _ = std::fs::remove_dir_all(&temporary_directory);
-        return Err(error);
+    let _attempt_lock = ProjectVisualAnalysisAttemptLock(project_visual_analysis_temp_directory(
+        &app,
+        &analysis_id,
+    )?);
+    let analysis_title = format!(
+        "Interpretação visual · {}",
+        analysis_id.trim_start_matches("visual-")
+    );
+    let analysis_session = opencode_v2::create_session_with_title(
+        &target.base_url,
+        &directory,
+        &analysis_title,
+        &target.credentials,
+    )
+    .await?;
+    validate_project_session_location(&directory, analysis_session.directory.as_deref())?;
+    let started_at = Instant::now();
+    let response = opencode_v2::send(
+        &target.base_url,
+        &target.version,
+        false,
+        false,
+        Some("plan"),
+        &directory,
+        Some(&analysis_session.id),
+        &prompt,
+        Some(&provider_id),
+        Some(&model_id),
+        variant.as_deref(),
+        &attachments,
+        &target.credentials,
+        None,
+        None,
+        None,
+        None,
+        None,
+        None,
+    )
+    .await
+    .map_err(|error| {
+        format!(
+            "A interpretação visual falhou com {provider_id}/{model_id} na sessão dedicada: {error}"
+        )
+    })?;
+    let response_text = response["parts"]
+        .as_array()
+        .into_iter()
+        .flatten()
+        .filter(|part| part["type"].as_str() == Some("text"))
+        .filter_map(|part| part["text"].as_str())
+        .collect::<Vec<_>>()
+        .join("\n")
+        .trim()
+        .to_string();
+    if response_text.is_empty() {
+        return Err("O modelo selecionado concluiu sem produzir uma resposta textual de interpretação visual.".into());
     }
-    for (index, (attachment, bytes)) in validated_attachments.iter().enumerate() {
-        let extension = match attachment.mime.as_str() {
-            "image/png" => "png",
-            "image/jpeg" => "jpg",
-            "image/webp" => "webp",
-            _ => {
-                let _ = std::fs::remove_dir_all(&temporary_directory);
-                return Err("A imagem não está em um formato suportado pelo Qwen.".into());
-            }
-        };
-        let path = temporary_directory.join(format!("image-{index}.{extension}"));
-        if let Err(error) = write_visual_analysis_temp(&path, bytes) {
-            let _ = std::fs::remove_dir_all(&temporary_directory);
-            return Err(error);
-        }
-        image_paths.push(path);
+    project_visual_analysis::validate_response(&response_text)?;
+    let response_provider = response["info"]["model"]["providerID"].as_str();
+    let response_model = response["info"]["model"]["modelID"].as_str();
+    if response_provider != Some(provider_id.as_str()) || response_model != Some(model_id.as_str())
+    {
+        return Err("O OpenCode respondeu com um modelo diferente do selecionado; a interpretação não foi salva.".into());
     }
-    let app_for_worker = app.clone();
-    let operation_for_worker = analysis_id.clone();
-    let prompt_for_worker = prompt_path.clone();
-    let images_for_worker = image_paths.clone();
-    let temporary_for_worker = temporary_directory.clone();
-    let worker_result = tokio::task::spawn_blocking(move || {
-        let _permit = inference_permit;
-        let result = local_vision_model::run(
-            &bundle,
-            &images_for_worker,
-            &prompt_for_worker,
-            None,
-            &operation_for_worker,
-            |progress| {
-                let _ = app_for_worker.emit("project-visual-analysis-progress", progress);
-            },
-        );
-        let _ = std::fs::remove_dir_all(&temporary_for_worker);
-        result
-    })
-    .await;
-    let worker = match worker_result {
-        Ok(Ok(result)) => result,
-        Ok(Err(error)) => {
-            let _ = std::fs::remove_dir_all(&temporary_directory);
-            return Err(error);
-        }
-        Err(_) => {
-            let _ = std::fs::remove_dir_all(&temporary_directory);
-            return Err("A tarefa Qwen3-VL local terminou inesperadamente.".into());
-        }
-    };
-    project_visual_analysis::validate_response(&worker.response)?;
     let mut record = project_visual_analysis::ProjectVisualAnalysis {
         schema_version: 1,
         analysis_id: analysis_id.clone(),
@@ -8269,14 +9677,17 @@ async fn project_visual_analysis_run(
         request_id: analysis_id,
         source_kind,
         sources,
-        response: worker.response,
-        model_id: "Qwen3-VL-2B-Instruct-Q4_K_M".into(),
-        elapsed_ms: worker.elapsed.as_millis().min(u64::MAX as u128) as u64,
-        vulkan_device: worker.vulkan_device,
-        gpu_layers: worker.gpu_layers,
-        model_memory: worker.model_memory,
-        warnings: worker.template_warning.into_iter().collect(),
-        vision_evidence: worker.vision_evidence,
+        response: response_text,
+        model_id,
+        provider_id: Some(provider_id),
+        model_variant: variant,
+        analysis_session_id: Some(analysis_session.id),
+        elapsed_ms: started_at.elapsed().as_millis().min(u64::MAX as u128) as u64,
+        vulkan_device: "OpenCode".into(),
+        gpu_layers: None,
+        model_memory: None,
+        warnings: Vec::new(),
+        vision_evidence: None,
         created_at: now_millis(),
         prompt_sha256: String::new(),
         delivery_message_ids: Vec::new(),
@@ -8336,7 +9747,7 @@ fn project_visual_analysis_context_for_send(
         return Ok(None);
     };
     let session_id =
-        session_id.ok_or("A análise Qwen precisa ser vinculada a uma sessão OpenCode ativa.")?;
+        session_id.ok_or("A análise visual precisa ser vinculada à sessão OpenCode de origem.")?;
     let storage_root = app
         .path()
         .app_local_data_dir()
@@ -9163,9 +10574,15 @@ async fn personal_mirror_save_local_reflection(
         return Err("A reflexão pessoal está vazia ou excede o limite de 4 KiB.".into());
     }
     validate_session_id(&session_id)?;
-    let (target, _) = personal_target_and_directory(&service, &app, false)?;
-    let raw_messages =
-        opencode_v2::messages(&target.base_url, &session_id, &target.credentials).await?;
+    let (target, workspace) = personal_target_and_directory(&service, &app, false)?;
+    let raw_messages = opencode_v2::messages_for_directory(
+        &target.base_url,
+        &target.version,
+        &workspace,
+        &session_id,
+        &target.credentials,
+    )
+    .await?;
     let messages = opencode_v2::history(&serde_json::json!({ "data": raw_messages }), &session_id)?;
     verify_personal_reflection_source(
         &messages,
@@ -9236,10 +10653,16 @@ async fn personal_mirror_save_observation(
         return Err("A reflexão do modelo está vazia, excede o limite ou contém trechos que não vieram da resposta real.".into());
     }
     let (_filename, mime, bytes) = validated_mirror_image(image)?;
-    service.configure(&app)?;
+    let profile = service.configure(&app)?;
     let target = service.service.target(false)?;
-    let raw_messages =
-        opencode_v2::messages(&target.base_url, &draft.session_id, &target.credentials).await?;
+    let raw_messages = opencode_v2::messages_for_directory(
+        &target.base_url,
+        &target.version,
+        &profile.workspace.to_string_lossy(),
+        &draft.session_id,
+        &target.credentials,
+    )
+    .await?;
     let messages = opencode_v2::history(
         &serde_json::json!({ "data": raw_messages }),
         &draft.session_id,
@@ -9536,8 +10959,10 @@ async fn personal_mirror_apply_generated_portrait(
     if generated_sha256 != draft.generation_sha256 || current_sha256 != expected_input_sha256 {
         return Err("A entrada ou saída do gerador mudou após a chamada V2; o retrato atual foi preservado.".into());
     }
-    let raw_comparison_messages = opencode_v2::messages(
+    let raw_comparison_messages = opencode_v2::messages_for_directory(
         &target.base_url,
+        &target.version,
+        &workspace,
         &draft.comparison_session_id,
         &target.credentials,
     )
@@ -9674,14 +11099,29 @@ fn personal_mirror_observation_image(
 
 #[cfg_attr(mobile, tauri::mobile_entry_point)]
 pub fn run() {
+    let task_coordinator = task_coordinator::TaskCoordinator::default();
+    let project_service = OpenCodeService {
+        task_coordinator: task_coordinator.clone(),
+        ..OpenCodeService::default()
+    };
+    let personal_service = PersonalOpenCodeService {
+        service: OpenCodeService {
+            task_coordinator: task_coordinator.clone(),
+            ..OpenCodeService::default()
+        },
+        ..PersonalOpenCodeService::default()
+    };
     let app = tauri::Builder::default()
-        .manage(OpenCodeService::default())
-        .manage(PersonalOpenCodeService::default())
+        .manage(task_coordinator)
+        .manage(project_service)
+        .manage(personal_service)
         .manage(project_environment::ProjectEnvironmentService::default())
         .manage(project_finish_stage::ProjectFinishStageService::default())
+        .manage(project_registry::ProjectRegistryService::default())
         .manage(studio3d_generation::GenerationState::default())
         .manage(studio3d_trellis_generation::TrellisGenerationState::default())
         .manage(visual_qa_capture::VisualQaCaptureState::default())
+        .manage(studio3d_trellis_refinement::TrellisRefinementState::default())
         .plugin(tauri_plugin_dialog::init())
         .plugin(tauri_plugin_opener::init())
         .plugin(tauri_plugin_clipboard_manager::init())
@@ -9698,6 +11138,13 @@ pub fn run() {
             Ok(())
         })
         .invoke_handler(tauri::generate_handler![
+            project_registry::project_registry_get,
+            project_registry::project_registry_register,
+            project_registry::project_registry_open,
+            project_registry::project_registry_select,
+            project_registry::project_registry_close,
+            project_registry::project_registry_set_session,
+            project_registry::project_registry_reassociate,
             opencode_structured_planning_get,
             opencode_structured_planning_set,
             opencode_auto_health,
@@ -9721,6 +11168,10 @@ pub fn run() {
             project_assets::project_asset_deletion_plan,
             project_assets::project_asset_delete_everywhere,
             project_environment::project_worktrees,
+            project_environment::project_file_entries,
+            project_environment::project_previews_ui_list,
+            project_environment::project_previews_ui_image_read,
+            project_environment::project_previews_ui_open_folder,
             project_environment::project_screenshots_list,
             project_environment::project_screenshot_capture,
             project_environment::project_screenshot_compare,
@@ -9741,14 +11192,27 @@ pub fn run() {
             project_assets::personal_asset_import,
             project_assets::personal_asset_read,
             project_assets::personal_asset_remove,
+            project_assets::personal_asset_delete_unreferenced_model,
             studio3d_generation::studio3d_generation_start,
             studio3d_generation::studio3d_generation_cancel,
             studio3d_generation::studio3d_generation_status,
+            studio3d_multiview::studio3d_multiview_preflight,
+            studio3d_visual_hull::studio3d_visual_hull_generate,
             studio3d_trellis::studio3d_trellis_status,
             studio3d_trellis::studio3d_trellis_configure,
             studio3d_trellis_generation::studio3d_trellis_generation_start,
             studio3d_trellis_generation::studio3d_trellis_generation_cancel,
             studio3d_trellis_generation::studio3d_trellis_generation_status,
+            studio3d_trellis_refinement::studio3d_trellis_refinement_sources,
+            studio3d_trellis_refinement::studio3d_trellis_refinement_start,
+            studio3d_trellis_refinement::studio3d_trellis_refinement_cancel,
+            studio3d_trellis_refinement::studio3d_trellis_refinement_status,
+            studio3d_trellis_refinement::studio3d_trellis_refinement_read_result,
+            studio3d_trellis_refinement::studio3d_trellis_refinement_reviews,
+            studio3d_trellis_refinement::studio3d_trellis_refinement_review,
+            studio3d_trellis_refinement::studio3d_trellis_refinement_read_source,
+            studio3d_trellis_refinement::studio3d_trellis_refinement_read_approved,
+            studio3d_trellis_refinement::studio3d_trellis_refinement_mark_registered,
             opencode_auto_activity_dismissals,
             opencode_auto_activity_dismiss,
             opencode_auto_manual_task_completions,
@@ -9758,11 +11222,20 @@ pub fn run() {
             opencode_auto_create_session,
             opencode_auto_rename_session,
             opencode_auto_delete_session,
+            opencode_task_operation_begin,
+            opencode_task_operation_snapshot,
+            opencode_task_operation_attach_session,
+            opencode_task_operation_associate_request,
+            opencode_task_operation_update,
+            opencode_task_operation_cancel,
             opencode_auto_watch_session,
             opencode_auto_unwatch_session,
             opencode_auto_permission_response,
             opencode_auto_abort_session,
             opencode_auto_session_is_active,
+            opencode_auto_pending_forms,
+            opencode_auto_form_reply,
+            opencode_auto_form_cancel,
             opencode_auto_send,
             visual_preview::visual_preview_generate,
             visual_preview::visual_preview_retry_screenshot,
@@ -9774,6 +11247,9 @@ pub fn run() {
             visual_preview::visual_preview_unwatch_execution,
             visual_preview::visual_preview_abort_execution,
             opencode_auto_provider_catalog,
+            opencode_auto_provider_oauth_start,
+            opencode_auto_provider_oauth_complete,
+            opencode_auto_provider_oauth_cancel,
             opencode_auto_set_api_key,
             opencode_auto_activate_account,
             opencode_auto_remove_account,
@@ -9815,7 +11291,6 @@ pub fn run() {
             personal_mirror_local_vision_status,
             personal_mirror_set_local_vision_model,
             personal_mirror_local_vision_evaluate,
-            project_visual_analysis_get_status,
             project_visual_analysis_run,
             project_visual_analysis_list,
             project_visual_analysis_get,
@@ -9855,23 +11330,27 @@ mod tests {
         activity_history_for_session, applicable_instruction_files, apply_basic_auth,
         apply_local_choice_to_memory, attach_personal_reflection, attach_todowrite_progress,
         attach_todowrite_proposal, basic_credentials, build_message_parts,
-        chat_history_for_frontend, configured_model_supports_mimes, correlate_live_task_progress,
-        correlate_live_task_request, default_mirror_memory, default_port_is_occupied,
-        delete_session, detect_existing_opencode_process, ensure_task_planning_instruction,
-        event_stream_client, get_json, history_contains_committed_todowrite, http_client,
-        instruction_context_status, instruction_path_is_within, instruction_status_files,
-        load_mirror_memory, local_url, local_vision_prompt, mirror_autonomy_cooldown_remaining,
-        mirror_context, mirror_read_result, mirror_snapshot_path, new_personal_provider_error,
-        now_millis, official_openai_oauth_url, openai_oauth_authorize, openai_oauth_callback,
-        opencode_abort_session, opencode_config_content_with_task_planning,
-        opencode_config_content_with_todo, opencode_health, opencode_messages,
-        opencode_permission_response, opencode_send, opencode_sessions, opencode_v2,
-        parse_loopback_port, parse_sse_frame, personal_log_cursor,
+        chat_history_for_frontend, configured_model_supports_mimes, configured_opencode_version,
+        correlate_live_task_progress, correlate_live_task_request, default_mirror_memory,
+        default_port_is_occupied, delete_session, detect_existing_opencode_process,
+        ensure_task_planning_instruction, event_stream_client, get_json,
+        history_contains_committed_todowrite, http_client, instruction_context_status,
+        instruction_path_is_within, instruction_status_files, load_mirror_memory, local_url,
+        local_vision_prompt, mirror_autonomy_cooldown_remaining, mirror_context,
+        mirror_read_result, mirror_snapshot_path, new_personal_provider_error, now_millis,
+        official_openai_oauth_url, official_opencode_console_oauth_url, openai_oauth_authorize,
+        openai_oauth_callback, opencode_abort_session, opencode_config_content_with_question_deny,
+        opencode_config_content_with_task_planning,
+        opencode_config_content_with_task_planning_inner, opencode_config_content_with_todo,
+        opencode_health, opencode_messages, opencode_permission_response, opencode_send,
+        opencode_sessions, opencode_v2, parse_loopback_port, parse_sse_frame, personal_log_cursor,
+        personal_send_contextual_text,
         personal_provider_error_from_log_line, personal_workspace_directory,
         prepare_personal_profile, prepare_runtime_profile, project_catalog_directory,
         project_instructions_read, project_instructions_save, project_runtime_profile,
-        qwen_local_comparison_allows_candidate, read_mirror_portrait_bytes, remember_tool_name,
-        remove_provider_auth, rename_session, resolve_project_profile_root,
+        project_runtime_profile_for_version, qwen_local_comparison_allows_candidate,
+        read_mirror_portrait_bytes, remember_tool_name, remove_provider_auth, rename_session,
+        resolve_project_profile_root, resolved_form_reply_result,
         restore_mirror_portrait_in_memory, runtime_event_from_json, save_mirror_memory,
         save_mirror_snapshot, selected_instruction_file_read, set_provider_api_key,
         should_lookup_todowrite_history, stamp_live_task_progress, strip_personal_mirror_context,
@@ -9885,7 +11364,8 @@ mod tests {
         OpenCodeService, PersonalOpenCodeService, PersonalRuntimeProfile, Session,
         TaskRequestRegistry, LEGACY_TASK_PLANNING_INSTRUCTION, MIRROR_AUTONOMY_COOLDOWN_MS,
         MIRROR_OFFICIAL_PORTRAIT_VERSION, MIRROR_PERSONAL_REFLECTION_REQUEST_PREFIX,
-        OPENCODE_V2_VERSION, PERSONAL_MIRROR_CONTEXT_MARKER, TASK_PLANNING_INSTRUCTION,
+        OPENCODE_V2_2_7_VERSION, OPENCODE_V2_VERSION, PERSONAL_MIRROR_CONTEXT_MARKER,
+        TASK_PLANNING_INSTRUCTION,
     };
     #[cfg(feature = "tauri-test-host")]
     use super::{project_environment, project_finish_stage};
@@ -10252,7 +11732,11 @@ mod tests {
             .await
             .expect("health of isolated Tauri-managed v2 process");
             assert!(health.healthy);
-            assert_eq!(health.version, OPENCODE_V2_VERSION);
+            assert_eq!(health.version, target.version);
+            assert_eq!(
+                health.forms_supported,
+                target.version == OPENCODE_V2_2_7_VERSION
+            );
         }
 
         let question_contract: serde_json::Value = get_json(
@@ -10276,13 +11760,32 @@ mod tests {
             .map(|line| line.trim().to_string())
             .take(32)
             .collect::<Vec<_>>();
-        eprintln!("installed OpenCode v2.2.5 question paths: {question_paths:?}");
-        eprintln!("installed OpenCode v2.2.5 question SSE schema: {question_event_fragments:?}");
-        assert!(question_paths.is_empty(), "OpenCode 2.2.5 does not publish a question list/reply endpoint; implement only from a future documented /doc contract");
-        assert!(
-            question_event_fragments.is_empty(),
-            "OpenCode 2.2.5 does not publish question-specific SSE events"
+        eprintln!(
+            "OpenCode v{} question paths: {question_paths:?}",
+            project_target.version
         );
+        eprintln!(
+            "OpenCode v{} question-related schema fragments: {question_event_fragments:?}",
+            project_target.version
+        );
+        assert!(
+            question_paths.is_empty(),
+            "question replies are exposed through session Forms, not question-named routes"
+        );
+        if project_target.version == OPENCODE_V2_2_7_VERSION {
+            assert!(opencode_v2::question_forms_supported(
+                &project_target.base_url,
+                &project_target.version,
+                &project_target.credentials,
+            )
+            .await
+            .expect("probe the actual 2.2.7 Forms contract"));
+        } else {
+            assert!(
+                question_event_fragments.is_empty(),
+                "OpenCode 2.2.5 has no question-specific event schema"
+            );
+        }
 
         let project_directory = workspace.to_string_lossy().into_owned();
         let project_session = opencode_v2::create_session(
@@ -10341,6 +11844,220 @@ mod tests {
         std::fs::remove_dir_all(&app_data_root).expect("remove temporary Tauri app data");
     }
 
+    #[tokio::test]
+    #[ignore = "requires NORMANDY_OPENCODE_V2_EXECUTABLE pointing to the verified isolated 2.2.7 binary"]
+    async fn isolated_v227_forms_contract_lists_answers_and_cancels_without_inference() {
+        let _lock = NETWORK_TEST_LOCK.lock().unwrap();
+        assert_eq!(
+            configured_opencode_version().expect("read selected isolated executable version"),
+            OPENCODE_V2_2_7_VERSION
+        );
+        let root = std::env::temp_dir().join(format!(
+            "normandy-opencode-v227-forms-{}-{}",
+            std::process::id(),
+            std::time::SystemTime::now()
+                .duration_since(std::time::UNIX_EPOCH)
+                .expect("system clock")
+                .as_nanos()
+        ));
+        let workspace = root.join("workspace");
+        let profile = project_runtime_profile_for_version(
+            root.clone(),
+            workspace.clone(),
+            OPENCODE_V2_2_7_VERSION,
+        )
+        .expect("create isolated 2.2.7 runtime profile");
+        let server = ManagedOpenCode::start(&profile, false)
+            .expect("start the verified 2.2.7 executable with isolated profile paths");
+        let target = server.target.clone();
+        let health = opencode_v2::health(
+            &target.base_url,
+            &target.credentials,
+            &target.version,
+            false,
+        )
+        .await
+        .expect("isolated server health and Forms capability probe");
+        assert_eq!(health.version, OPENCODE_V2_2_7_VERSION);
+        assert!(
+            health.forms_supported,
+            "the real 2.2.7 OpenAPI must expose Forms routes and events"
+        );
+        let directory = workspace.to_string_lossy().into_owned();
+        let session =
+            opencode_v2::create_session(&target.base_url, &directory, &target.credentials)
+                .await
+                .expect("create isolated session without a model prompt");
+        let catalog =
+            opencode_v2::provider_snapshot(&target.base_url, &directory, &target.credentials)
+                .await
+                .expect("read provider and model metadata without inference");
+        assert!(catalog["configured"]["providers"]
+            .as_array()
+            .is_some_and(|providers| {
+                providers.iter().any(|provider| {
+                    provider["id"] == "opencode" && provider["models"].get("big-pickle").is_some()
+                })
+            }));
+        opencode_v2::set_session_model(
+            &target.base_url,
+            &session.id,
+            "opencode",
+            "big-pickle",
+            None,
+            &target.credentials,
+        )
+        .await
+        .expect("select a catalog model without sending a prompt");
+        let agent = opencode_v2::set_development_agent_for_test(
+            &target.base_url,
+            OPENCODE_V2_2_7_VERSION,
+            &directory,
+            &session.id,
+            &target.credentials,
+        )
+        .await
+        .expect("set the primary agent without sending a prompt");
+        assert!(!agent.is_empty());
+        opencode_v2::set_session_agent_for_test(
+            &target.base_url,
+            OPENCODE_V2_2_7_VERSION,
+            &session.id,
+            "plan",
+            &target.credentials,
+        )
+        .await
+        .expect("set the read-only plan agent for visual-analysis sessions without a prompt");
+        let pre_prompt_messages = opencode_v2::messages_for_directory(
+            &target.base_url,
+            OPENCODE_V2_2_7_VERSION,
+            &directory,
+            &session.id,
+            &target.credentials,
+        )
+        .await
+        .expect("read pre-prompt history without sending a prompt");
+        assert!(pre_prompt_messages.len() < 100);
+        assert!(!opencode_v2::session_is_active(
+            &target.base_url,
+            &session.id,
+            &target.credentials,
+        )
+        .await
+        .expect("confirm isolated session is idle"));
+        println!(
+            "OpenCode 2.2.7 pre-prompt history read: {} metadata messages; no prompt sent",
+            pre_prompt_messages.len()
+        );
+        let create_form = |title: &'static str| {
+            let url = local_url(
+                &target.base_url,
+                &format!("/api/session/{}/form", session.id),
+            )
+            .expect("session form URL");
+            let request = http_client()
+                .expect("HTTP client")
+                .post(url)
+                .json(&serde_json::json!({
+                    "title": title,
+                    "fields": [{
+                        "key": "layout",
+                        "type": "string",
+                        "title": "Qual layout?",
+                        "required": true,
+                        "options": [
+                            { "value": "compact", "label": "Compacta" },
+                            { "value": "wide", "label": "Ampla" }
+                        ]
+                    }]
+                }))
+                .timeout(Duration::from_secs(12));
+            apply_basic_auth(request, Some(&target.credentials)).send()
+        };
+        let created_response = create_form("Pergunta fixture de integração")
+            .await
+            .expect("create pending form through the real 2.2.7 server")
+            .error_for_status()
+            .expect("form creation HTTP status")
+            .json::<serde_json::Value>()
+            .await
+            .expect("form creation response JSON");
+        let form_id = created_response["data"]["id"]
+            .as_str()
+            .expect("created form id");
+        let pending =
+            opencode_v2::list_session_forms(&target.base_url, &session.id, &target.credentials)
+                .await
+                .expect("list pending forms for the exact session");
+        assert!(pending.iter().any(|form| form["id"] == form_id));
+        assert_eq!(
+            opencode_v2::get_session_form(
+                &target.base_url,
+                &session.id,
+                form_id,
+                &target.credentials,
+            )
+            .await
+            .expect("get pending form")["state"]["status"],
+            "pending"
+        );
+        opencode_v2::reply_session_form(
+            &target.base_url,
+            &session.id,
+            form_id,
+            &serde_json::json!({ "layout": "compact" }),
+            &target.credentials,
+        )
+        .await
+        .expect("submit answer to the matching form id");
+        let answered = opencode_v2::get_session_form(
+            &target.base_url,
+            &session.id,
+            form_id,
+            &target.credentials,
+        )
+        .await
+        .expect("read answered form state");
+        assert_eq!(answered["state"]["status"], "answered");
+        assert_eq!(answered["state"]["answer"]["layout"], "compact");
+
+        let cancelled_response = create_form("Pergunta fixture para cancelar")
+            .await
+            .expect("create second pending form")
+            .error_for_status()
+            .expect("second form creation status")
+            .json::<serde_json::Value>()
+            .await
+            .expect("second form response JSON");
+        let cancelled_id = cancelled_response["data"]["id"]
+            .as_str()
+            .expect("second form id");
+        opencode_v2::cancel_session_form(
+            &target.base_url,
+            &session.id,
+            cancelled_id,
+            "cancel test",
+            &target.credentials,
+        )
+        .await
+        .expect("cancel the exact pending form");
+        assert_eq!(
+            opencode_v2::get_session_form(
+                &target.base_url,
+                &session.id,
+                cancelled_id,
+                &target.credentials,
+            )
+            .await
+            .expect("read cancelled form state")["state"]["status"],
+            "cancelled"
+        );
+
+        drop(server);
+        std::fs::remove_dir_all(&root)
+            .expect("remove only the isolated temporary 2.2.7 test profile");
+    }
+
     fn test_personal_profile(label: &str) -> PersonalRuntimeProfile {
         static NEXT_PROFILE: std::sync::atomic::AtomicU64 = std::sync::atomic::AtomicU64::new(0);
         let root = std::env::temp_dir().join(format!(
@@ -10357,6 +12074,7 @@ mod tests {
             cache_dir: root.join("cache"),
             config_file: root.join("config").join("opencode").join("opencode.json"),
             personality_file: root.join("PERSONALITY.md"),
+            version: OPENCODE_V2_VERSION.into(),
             personal: true,
             root,
         }
@@ -10385,6 +12103,7 @@ mod tests {
         assert_eq!(parsed["experimental"]["todo"], true);
         assert_eq!(parsed["experimental"]["background_compaction"], true);
         assert_eq!(parsed["permission"]["bash"], "ask");
+        assert_eq!(parsed["permission"]["question"], "deny");
         assert_eq!(
             serde_json::from_str::<serde_json::Value>(
                 &opencode_config_content_with_todo(None).expect("empty runtime override")
@@ -10412,6 +12131,7 @@ mod tests {
         let config = opencode_config_content_with_task_planning(
             Some(r#"{"instructions":["existing-user-rules.md"],"model":"preserved/model"}"#),
             &prompt_path,
+            true,
         )
         .expect("merge official instruction path without replacing existing settings");
         let config: serde_json::Value = serde_json::from_str(&config).expect("valid merged config");
@@ -10432,6 +12152,49 @@ mod tests {
         assert!(existing.contains("todowrite imediatamente"));
         assert!(existing.contains("não acumule várias conclusões"));
         std::fs::remove_dir_all(profile.root).unwrap();
+    }
+
+    #[test]
+    fn forms_capable_runtime_preserves_existing_question_permission_without_forcing_a_deny() {
+        let overlay = opencode_config_content_with_task_planning_inner(
+            Some(r#"{"permission":{"question":"ask","edit":"ask"},"model":"provider/model"}"#),
+            None,
+            false,
+        )
+        .expect("merge planning without applying the legacy question denial");
+        let parsed: serde_json::Value =
+            serde_json::from_str(&overlay).expect("valid config overlay");
+        assert_eq!(parsed["permission"]["question"], "ask");
+        assert_eq!(parsed["permission"]["edit"], "ask");
+        assert_eq!(parsed["model"], "provider/model");
+    }
+
+    #[test]
+    fn duplicate_form_replies_are_idempotent_only_for_the_same_answer() {
+        let answer = serde_json::json!({ "layout": "compact" });
+        let answered = serde_json::json!({ "state": { "status": "answered", "answer": answer } });
+        assert_eq!(
+            resolved_form_reply_result(&answered, &serde_json::json!({ "layout": "compact" }))
+                .unwrap(),
+            Some("answered")
+        );
+        assert!(
+            resolved_form_reply_result(&answered, &serde_json::json!({ "layout": "wide" }))
+                .is_err()
+        );
+        assert!(resolved_form_reply_result(
+            &serde_json::json!({ "state": { "status": "cancelled" } }),
+            &answer
+        )
+        .is_err());
+        assert_eq!(
+            resolved_form_reply_result(
+                &serde_json::json!({ "state": { "status": "pending" } }),
+                &answer
+            )
+            .unwrap(),
+            None
+        );
     }
 
     #[test]
@@ -10687,6 +12450,7 @@ mod tests {
 
     #[test]
     fn sandbox_catalog_guard_rejects_project_paths_outside_temporary_root() {
+        let _lock = NETWORK_TEST_LOCK.lock().unwrap();
         let profile = test_project_profile("catalog-sandbox-guard");
         let outside = profile.root.with_extension("outside-project");
         std::fs::create_dir_all(&profile.workspace).expect("create sandbox project workspace");
@@ -11587,6 +13351,16 @@ mod tests {
         )
         .await
         .expect("create personal session");
+        super::validate_project_session_location(
+            &project_directory,
+            project_session.directory.as_deref(),
+        )
+        .expect("project session uses the selected project workspace");
+        super::validate_project_session_location(
+            &personal_directory,
+            personal_session.directory.as_deref(),
+        )
+        .expect("personal session remains in its isolated workspace");
         opencode_v2::set_session_model(
             &project_target.base_url,
             &project_session.id,
@@ -11598,15 +13372,19 @@ mod tests {
         .await
         .expect("select catalog model and variant without inference");
 
-        let project_history = opencode_v2::messages(
+        let project_history = opencode_v2::messages_for_directory(
             &project_target.base_url,
+            &project_target.version,
+            &project_directory,
             &project_session.id,
             &project_target.credentials,
         )
         .await
         .expect("read empty project history");
-        let personal_history = opencode_v2::messages(
+        let personal_history = opencode_v2::messages_for_directory(
             &personal_target.base_url,
+            &personal_target.version,
+            &personal_directory,
             &personal_session.id,
             &personal_target.credentials,
         )
@@ -11776,6 +13554,114 @@ mod tests {
         String::from_utf8_lossy(&request[..expected_length]).into_owned()
     }
 
+    #[test]
+    fn managed_question_denial_overrides_only_question_and_preserves_other_permissions() {
+        let overlay = opencode_config_content_with_question_deny(Some(
+            r#"{"permission":{"question":"allow","edit":"ask","bash":"ask"},"model":"provider/model"}"#,
+        ))
+        .expect("merge mandatory question denial");
+        let parsed: serde_json::Value = serde_json::from_str(&overlay).expect("valid overlay");
+        assert_eq!(parsed["permission"]["question"], "deny");
+        assert_eq!(parsed["permission"]["edit"], "ask");
+        assert_eq!(parsed["permission"]["bash"], "ask");
+        assert_eq!(parsed["model"], "provider/model");
+        assert!(
+            opencode_config_content_with_question_deny(Some(r#"{"permission":true}"#)).is_err()
+        );
+    }
+
+    #[tokio::test]
+    async fn project_session_access_requires_an_exact_selected_project_or_worktree_match() {
+        let _lock = NETWORK_TEST_LOCK.lock().unwrap();
+        let fixture_root = std::env::temp_dir().join(format!(
+            "normandy-session-scope-{}-{}",
+            std::process::id(),
+            now_millis()
+        ));
+        let first_project = fixture_root.join("first-project");
+        let other_project = fixture_root.join("other-project");
+        std::fs::create_dir_all(&first_project).expect("create first project fixture");
+        std::fs::create_dir_all(&other_project).expect("create second project fixture");
+        let first_directory = first_project.to_string_lossy().into_owned();
+        let other_directory = other_project.to_string_lossy().into_owned();
+        let session = serde_json::json!({
+            "data": {
+                "id": "ses_isolated_fixture",
+                "title": "Fixture",
+                "location": { "directory": first_directory.clone() },
+                "time": { "created": 1 }
+            }
+        });
+        let (address, requests, server) = serve_many(vec![
+            response("200 OK", &session.to_string(), ""),
+            response("200 OK", &session.to_string(), ""),
+        ]);
+        let credentials = BasicCredentials {
+            username: "fixture".into(),
+            password: "fixture-only".into(),
+        };
+        let base_url = format!("http://{address}");
+
+        let verified = super::verified_project_session_directory(
+            &base_url,
+            first_directory.clone(),
+            "ses_isolated_fixture",
+            &credentials,
+        )
+        .await
+        .expect("same project session is accepted");
+        let canonical_first = project_catalog_directory(Some(first_directory.clone()))
+            .expect("canonicalize first project fixture");
+        assert!(super::same_project_directory(&verified, &canonical_first));
+
+        let error = super::verified_project_session_directory(
+            &base_url,
+            other_directory,
+            "ses_isolated_fixture",
+            &credentials,
+        )
+        .await
+        .expect_err("a different project cannot access this session");
+        assert!(error.contains("outro projeto ou worktree"));
+        server.join().expect("session fixture server finished");
+        for request in requests.try_iter() {
+            assert!(request.starts_with("GET /api/session/ses_isolated_fixture "));
+        }
+        std::fs::remove_dir_all(&fixture_root).expect("remove temporary project fixtures");
+    }
+
+    #[tokio::test]
+    async fn project_message_history_request_is_scoped_to_the_selected_directory() {
+        let project = std::env::temp_dir().join(format!(
+            "normandy-session-history-{}-{}",
+            std::process::id(),
+            now_millis()
+        ));
+        std::fs::create_dir_all(&project).expect("create project fixture");
+        let directory = project.to_string_lossy().into_owned();
+        let (address, requests, server) =
+            serve_once(response("200 OK", r#"{"data":[],"cursor":{}}"#, ""));
+        let credentials = BasicCredentials {
+            username: "fixture".into(),
+            password: "fixture-only".into(),
+        };
+        let messages = opencode_v2::messages_for_directory(
+            &format!("http://{address}"),
+            "2.2.5",
+            &directory,
+            "ses_fixture",
+            &credentials,
+        )
+        .await
+        .expect("read scoped fixture history");
+        assert!(messages.is_empty());
+        server.join().expect("history fixture server finished");
+        let request = requests.recv().expect("capture scoped history request");
+        assert!(request.starts_with("GET /api/session/ses_fixture/message?directory="));
+        assert!(request.contains("limit=100"));
+        std::fs::remove_dir_all(project).expect("remove temporary project fixture");
+    }
+
     fn authorization_matches(request: &str, expected: &str) -> bool {
         let Some((expected_name, expected_value)) = expected.split_once(':') else {
             return false;
@@ -11798,7 +13684,11 @@ mod tests {
             let request = read_request(&mut stream);
             let authenticated = authorization_matches(&request, expected_authorization);
             let response = if authenticated {
-                response("200 OK", r#"{"healthy":true,"version":"1.19.4"}"#, "")
+                response(
+                    "200 OK",
+                    r#"{"healthy":true,"version":"1.19.4","formsSupported":false}"#,
+                    "",
+                )
             } else {
                 response(
                     "401 Unauthorized",
@@ -11889,7 +13779,7 @@ mod tests {
         let _lock = NETWORK_TEST_LOCK.lock().unwrap();
         let (address, received, server) = serve_once(response(
             "200 OK",
-            r#"{"healthy":true,"version":"1.19.4"}"#,
+            r#"{"healthy":true,"version":"1.19.4","formsSupported":false}"#,
             "",
         ));
         let health = opencode_health(format!("http://{address}"), None, None)
@@ -12565,6 +14455,30 @@ mod tests {
     }
 
     #[test]
+    fn personal_send_can_skip_mirror_memory_for_isolated_text_experiments() {
+        let mut context_loader_called = false;
+        let isolated = personal_send_contextual_text(
+            "pedido isolado".into(),
+            false,
+            |_| {
+                context_loader_called = true;
+                Ok("pedido com contexto".into())
+            },
+        )
+        .expect("isolated send text");
+        assert_eq!(isolated, "pedido isolado");
+        assert!(!context_loader_called);
+
+        let normal = personal_send_contextual_text(
+            "pedido normal".into(),
+            true,
+            |text| Ok(format!("{text} · contexto")),
+        )
+        .expect("normal send text");
+        assert_eq!(normal, "pedido normal · contexto");
+    }
+
+    #[test]
     fn personal_provider_error_parser_matches_session_and_redacts_credentials() {
         let session = "ses_personal_fixture";
         let error = format!("timestamp=2026-11-02T00:00:00Z level=ERROR session.id={session} error.error=\"AI_APICallError: Free usage limit reached. Free models work in OpenCode\"");
@@ -13002,6 +14916,57 @@ mod tests {
     }
 
     #[test]
+    fn form_protocol_events_are_scoped_to_the_session_and_reconcile_pending_question_state() {
+        let created = opencode_v2::normalized_runtime_event(&serde_json::json!({
+            "id":"evt_form_created",
+            "type":"form.created",
+            "data":{"form":{
+                "id":"frm_question_fixture",
+                "sessionID":"ses_question_fixture",
+                "title":"Preferência visual",
+                "fields":[{"key":"layout","type":"string","title":"Qual layout?","required":true,"options":[{"value":"compact","label":"Compacta"},{"value":"wide","label":"Ampla"}]}]
+            }}
+        })).expect("normalize official form-created event");
+        let pending = runtime_event_from_json(&created, "ses_question_fixture")
+            .expect("created form belongs to the watched session");
+        assert_eq!(pending.event_type, "session.form.created");
+        assert_eq!(
+            pending.activity_id.as_deref(),
+            Some("form:frm_question_fixture")
+        );
+        assert_eq!(pending.activity_status.as_deref(), Some("waiting"));
+        assert_eq!(pending.form_id.as_deref(), Some("frm_question_fixture"));
+        assert_eq!(
+            pending.form.as_ref().unwrap()["fields"][0]["options"][1]["value"],
+            "wide"
+        );
+        assert!(runtime_event_from_json(&created, "ses_other").is_none());
+
+        let replied = opencode_v2::normalized_runtime_event(&serde_json::json!({
+            "id":"evt_form_replied",
+            "type":"form.replied",
+            "data":{"id":"frm_question_fixture","sessionID":"ses_question_fixture","answer":{"layout":"compact"}}
+        })).expect("normalize official form-replied event");
+        let completed = runtime_event_from_json(&replied, "ses_question_fixture")
+            .expect("reply event closes the exact pending form");
+        assert_eq!(
+            completed.activity_id.as_deref(),
+            Some("form:frm_question_fixture")
+        );
+        assert_eq!(completed.activity_status.as_deref(), Some("completed"));
+
+        let cancelled = opencode_v2::normalized_runtime_event(&serde_json::json!({
+            "id":"evt_form_cancelled",
+            "type":"form.cancelled",
+            "data":{"id":"frm_question_fixture","sessionID":"ses_question_fixture"}
+        }))
+        .expect("normalize official form-cancelled event");
+        let cancelled = runtime_event_from_json(&cancelled, "ses_question_fixture")
+            .expect("cancel event closes the exact pending form");
+        assert_eq!(cancelled.activity_status.as_deref(), Some("cancelled"));
+    }
+
+    #[test]
     fn activity_history_and_chat_history_keep_tool_status_without_forwarding_tool_secrets() {
         let history = vec![serde_json::json!({
             "info":{"id":"msg_fake_1","sessionID":"ses_fake_1","parentID":"user_turn_1","role":"assistant","time":{"created":1234},"model":{"providerID":"opencode-go","modelID":"fake-model"},"private":"not forwarded"},
@@ -13435,6 +15400,29 @@ mod tests {
         assert!(official_openai_oauth_url("https://auth.openai.com/api/accounts/other").is_err());
     }
 
+    #[test]
+    fn accepts_only_https_urls_on_the_official_opencode_console_domain() {
+        assert_eq!(
+            official_opencode_console_oauth_url("https://opencode.ai/activate?code=fixture")
+                .unwrap()
+                .host_str(),
+            Some("opencode.ai")
+        );
+        assert_eq!(
+            official_opencode_console_oauth_url("https://auth.opencode.ai/device")
+                .unwrap()
+                .host_str(),
+            Some("auth.opencode.ai")
+        );
+        assert!(official_opencode_console_oauth_url("http://opencode.ai/activate").is_err());
+        assert!(
+            official_opencode_console_oauth_url("https://opencode.ai.example.invalid/").is_err()
+        );
+        assert!(official_opencode_console_oauth_url("https://example.invalid/").is_err());
+        assert!(official_opencode_console_oauth_url("https://user@opencode.ai/activate").is_err());
+        assert!(official_opencode_console_oauth_url("https://opencode.ai:444/activate").is_err());
+    }
+
     #[tokio::test]
     async fn starts_only_the_documented_browser_oauth_method_and_keeps_url_native() {
         let _lock = NETWORK_TEST_LOCK.lock().unwrap();
@@ -13568,7 +15556,7 @@ mod tests {
 
         let (address, received, server) = serve_once(response(
             "200 OK",
-            r#"{"healthy":true,"version":"1.19.4"}"#,
+            r#"{"healthy":true,"version":"1.19.4","formsSupported":false}"#,
             "",
         ));
         let health = opencode_health(format!("http://{address}"), None, None)
@@ -13714,6 +15702,18 @@ mod tests {
             .await
             .expect("read OpenAPI JSON body");
         let paths = doc["paths"].as_object().unwrap();
+        let session_execution_routes = paths
+            .iter()
+            .filter(|(path, _)| path.starts_with("/session/") && path.contains("{sessionID}"))
+            .map(|(path, methods)| {
+                let methods = methods
+                    .as_object()
+                    .map(|operations| operations.keys().cloned().collect::<Vec<_>>())
+                    .unwrap_or_default();
+                (path.clone(), methods)
+            })
+            .collect::<Vec<_>>();
+        eprintln!("OpenCode session execution API routes: {session_execution_routes:?}");
         let question_paths = paths
             .keys()
             .filter(|path| path.to_ascii_lowercase().contains("question"))

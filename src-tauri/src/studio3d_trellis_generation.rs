@@ -21,14 +21,112 @@ const MIN_TIMEOUT_SECONDS: u64 = 60;
 const MAX_TIMEOUT_SECONDS: u64 = 6 * 60 * 60;
 const MAX_REFERENCE_BYTES: usize = 5 * 1024 * 1024;
 const MAX_GLB_BYTES: u64 = 128 * 1024 * 1024;
+const MAX_REFINEMENT_PLY_BYTES: u64 = 256 * 1024 * 1024;
+const MAX_REFINEMENT_SOURCE_DIRECTORIES: usize = 1_000;
+const MAX_REFINEMENT_SOURCE_RESULTS: usize = 50;
 const MAX_LOG_BYTES: u64 = 16 * 1024 * 1024;
 const MAX_LOG_LINE_BYTES: usize = 16 * 1024;
 const POLL_INTERVAL: Duration = Duration::from_millis(100);
 const TERMINAL_LIMIT: usize = 20;
 
+#[derive(Debug, Clone, Copy, Default, PartialEq, Eq, Serialize, Deserialize)]
+#[serde(rename_all = "snake_case")]
+pub(super) enum GenerationMode {
+    #[default]
+    Full,
+    GeometryOnly,
+}
+
+fn parse_generation_mode(value: Option<&str>) -> Result<GenerationMode, String> {
+    match value {
+        None | Some("full") => Ok(GenerationMode::Full),
+        Some("geometry_only") => Ok(GenerationMode::GeometryOnly),
+        Some(_) => Err("O modo de geração TRELLIS precisa ser full ou geometry_only.".into()),
+    }
+}
+
+#[derive(Debug, Clone, Serialize, Deserialize, PartialEq, Eq)]
+#[serde(rename_all = "camelCase", deny_unknown_fields)]
+pub(super) struct GenerationParameters {
+    resolution: u32,
+    seed: u32,
+    steps: u32,
+    gpu_index: u32,
+    require_gpu: bool,
+    cpu_fallback_allowed: bool,
+    texture_format: String,
+    texture_enabled: bool,
+}
+
+impl GenerationParameters {
+    fn from_runtime(
+        configuration: &super::studio3d_trellis::ValidatedGenerationConfig,
+        generation_mode: GenerationMode,
+    ) -> Self {
+        Self {
+            resolution: configuration.resolution,
+            seed: configuration.seed,
+            steps: configuration.steps,
+            gpu_index: configuration.gpu_index,
+            require_gpu: configuration.require_gpu,
+            cpu_fallback_allowed: configuration.cpu_fallback_allowed,
+            texture_format: configuration.texture_format.clone(),
+            texture_enabled: generation_mode == GenerationMode::Full,
+        }
+    }
+
+    fn matches_mode(&self, generation_mode: GenerationMode) -> bool {
+        self.resolution == 512
+            && self.seed == 42
+            && self.steps == 12
+            && self.gpu_index == 0
+            && self.require_gpu
+            && !self.cpu_fallback_allowed
+            && self.texture_format == "WebP"
+            && self.texture_enabled == (generation_mode == GenerationMode::Full)
+    }
+}
+
+#[derive(Debug, Clone, Serialize, Deserialize, PartialEq, Eq)]
+#[serde(rename_all = "camelCase", deny_unknown_fields)]
+pub(super) struct GenerationProvenance {
+    engine: String,
+    runtime_version: String,
+    backend: String,
+    gpu: String,
+    generation_mode: GenerationMode,
+    reference_asset_id: String,
+    reference_sha256: String,
+    reference_filename: String,
+    reference_mime: String,
+    parameters: GenerationParameters,
+    result_origin: String,
+}
+
+impl GenerationProvenance {
+    fn matches_record(&self, record: &OperationRecord) -> bool {
+        self.engine == "trellis.cpp"
+            && self.runtime_version == "trellis.cpp v0.8.1"
+            && self.backend == "Vulkan"
+            && self.gpu == GPU_TARGET
+            && self.generation_mode == record.generation_mode
+            && self.reference_asset_id == record.reference_asset_id
+            && self.reference_sha256 == record.reference_asset_id
+            && !self.reference_filename.is_empty()
+            && self.reference_filename.len() <= 180
+            && !self
+                .reference_filename
+                .chars()
+                .any(|character| character.is_control() || matches!(character, '/' | '\\'))
+            && input_extension(&self.reference_mime).is_ok()
+            && self.parameters.matches_mode(record.generation_mode)
+            && self.result_origin == "local_staging"
+    }
+}
+
 #[derive(Debug, Clone, PartialEq, Eq, Serialize, Deserialize)]
 #[serde(rename_all = "snake_case")]
-enum FailureKind {
+pub(super) enum FailureKind {
     InvalidRuntime,
     InvalidInput,
     GpuUnavailable,
@@ -51,6 +149,8 @@ pub(super) struct ProgressEvent {
     completed: Option<u32>,
     total: Option<u32>,
     logs_directory: String,
+    #[serde(default)]
+    generation_mode: GenerationMode,
 }
 
 #[derive(Debug, Clone, Serialize, Deserialize)]
@@ -67,6 +167,12 @@ pub(super) struct CompletedEvent {
     vertices: u64,
     triangles: u64,
     elapsed_seconds: u64,
+    #[serde(default)]
+    generation_mode: GenerationMode,
+    #[serde(default)]
+    result_label: String,
+    #[serde(default)]
+    provenance: Option<GenerationProvenance>,
 }
 
 #[derive(Debug, Clone, Serialize, Deserialize)]
@@ -96,13 +202,43 @@ struct OperationRecord {
     operation_id: String,
     reference_asset_id: String,
     timeout_seconds: u64,
+    #[serde(default)]
+    generation_mode: GenerationMode,
+    #[serde(default)]
+    provenance: Option<GenerationProvenance>,
     snapshot: GenerationSnapshot,
+}
+
+#[derive(Debug, Clone, Serialize)]
+#[serde(rename_all = "camelCase")]
+pub(super) struct GeometryRefinementSourceSummary {
+    pub(super) source_operation_id: String,
+    pub(super) reference_asset_id: String,
+    pub(super) reference_filename: String,
+    pub(super) generation_mode: GenerationMode,
+    pub(super) generation_resolution: u32,
+    pub(super) source_glb_sha256: String,
+    pub(super) source_glb_bytes: u64,
+    pub(super) source_vertices: u64,
+    pub(super) source_triangles: u64,
+    pub(super) source_ply_bytes: u64,
+    pub(super) completed_at: u64,
+}
+
+#[derive(Debug, Clone)]
+pub(super) struct ResolvedGeometryRefinementSource {
+    pub(super) summary: GeometryRefinementSourceSummary,
+    pub(super) generation_directory: PathBuf,
+    pub(super) glb_path: PathBuf,
+    pub(super) ply_path: PathBuf,
+    pub(super) provenance: serde_json::Value,
 }
 
 struct ActiveGeneration {
     operation_id: String,
     cancelled: Arc<AtomicBool>,
     progress: Arc<Mutex<ProgressEvent>>,
+    generation_mode: GenerationMode,
 }
 
 #[derive(Default, Clone)]
@@ -112,34 +248,38 @@ pub(super) struct TrellisGenerationState {
 }
 
 #[derive(Debug, Clone, Copy, PartialEq, Eq)]
-enum OutputStream {
+pub(super) enum OutputStream {
     Stdout,
     Stderr,
 }
 
 #[derive(Debug)]
-enum ProcessMessage {
+pub(super) enum ProcessMessage {
     Line(OutputStream, String),
     LogFailure(String),
 }
 
 #[derive(Debug)]
-struct ProcessFailure {
-    kind: FailureKind,
-    message: String,
-    cancelled: bool,
-    timed_out: bool,
+pub(super) struct ProcessFailure {
+    pub(super) kind: FailureKind,
+    pub(super) message: String,
+    pub(super) cancelled: bool,
+    pub(super) timed_out: bool,
 }
 
-struct ManagedChild {
-    child: Child,
+pub(super) struct ManagedChild {
+    pub(super) child: Child,
     job_handle: isize,
     finished: bool,
 }
 
 impl ManagedChild {
     fn attach(child: Child) -> Result<Self, (Child, String)> {
-        match super::assign_kill_on_close_job(&child, "TRELLIS.2") {
+        Self::attach_named(child, "TRELLIS.2")
+    }
+
+    pub(super) fn attach_named(child: Child, process_name: &str) -> Result<Self, (Child, String)> {
+        match super::assign_kill_on_close_job(&child, process_name) {
             Ok(job_handle) => Ok(Self {
                 child,
                 job_handle,
@@ -149,11 +289,11 @@ impl ManagedChild {
         }
     }
 
-    fn try_wait(&mut self) -> std::io::Result<Option<ExitStatus>> {
+    pub(super) fn try_wait(&mut self) -> std::io::Result<Option<ExitStatus>> {
         self.child.try_wait()
     }
 
-    fn terminate_and_wait(&mut self) {
+    pub(super) fn terminate_and_wait(&mut self) {
         if self.finished {
             return;
         }
@@ -166,7 +306,7 @@ impl ManagedChild {
         self.finished = true;
     }
 
-    fn finish(&mut self) {
+    pub(super) fn finish(&mut self) {
         if self.job_handle != 0 {
             super::close_job_handle(&mut self.job_handle);
         }
@@ -187,7 +327,7 @@ struct RuntimeLogState {
     tail: Vec<String>,
 }
 
-fn safe_operation_id(value: &str) -> bool {
+pub(super) fn safe_operation_id(value: &str) -> bool {
     value.len() == 36
         && value.bytes().enumerate().all(|(index, byte)| {
             matches!(index, 8 | 13 | 18 | 23) && byte == b'-'
@@ -209,6 +349,7 @@ fn reserve_generation(
     state: &TrellisGenerationState,
     operation_id: &str,
     cancelled: Arc<AtomicBool>,
+    generation_mode: GenerationMode,
 ) -> Result<(), String> {
     let mut active = state
         .active
@@ -227,7 +368,9 @@ fn reserve_generation(
             completed: None,
             total: None,
             logs_directory: String::new(),
+            generation_mode,
         })),
+        generation_mode,
     });
     Ok(())
 }
@@ -239,6 +382,37 @@ fn staging_root(app_local_data: &Path) -> Result<PathBuf, String> {
     let engine = studio.join("trellis");
     ensure_directory(&engine)?;
     let staging = engine.join("generation-staging");
+    ensure_directory(&staging)?;
+    Ok(staging)
+}
+
+fn staging_source_roots(app_local_data: &Path) -> Result<Vec<PathBuf>, String> {
+    let mut roots = vec![staging_root(app_local_data)?];
+    if app_local_data.file_name().and_then(|name| name.to_str()) == Some("com.normandy.desktop") {
+        if let Some(local_data_parent) = app_local_data.parent() {
+            let legacy_root = local_data_parent
+                .join("com.normandy.desktop.3d")
+                .join("studio3d")
+                .join("trellis")
+                .join("generation-staging");
+            if let Ok(metadata) = fs::symlink_metadata(&legacy_root) {
+                if metadata.is_dir() && !metadata.file_type().is_symlink() {
+                    super::studio3d_trellis::validate_directory_chain(&legacy_root)?;
+                    roots.push(legacy_root);
+                }
+            }
+        }
+    }
+    Ok(roots)
+}
+
+pub(super) fn refinement_staging_root(app_local_data: &Path) -> Result<PathBuf, String> {
+    super::studio3d_trellis::validate_directory_chain(app_local_data)?;
+    let studio = app_local_data.join("studio3d");
+    ensure_directory(&studio)?;
+    let engine = studio.join("trellis");
+    ensure_directory(&engine)?;
+    let staging = engine.join("refinement-staging");
     ensure_directory(&staging)?;
     Ok(staging)
 }
@@ -320,6 +494,7 @@ fn build_cli_command(
     input: &Path,
     output: &Path,
     staging: &Path,
+    generation_mode: GenerationMode,
 ) -> Command {
     let config = &runtime.configuration;
     let mut command = Command::new(&runtime.executable);
@@ -335,6 +510,11 @@ fn build_cli_command(
         .args(["--steps"])
         .arg(config.steps.to_string())
         .arg("--require-gpu")
+        .args(if generation_mode == GenerationMode::GeometryOnly {
+            &["--no-texture"][..]
+        } else {
+            &[][..]
+        })
         .arg("--verbose")
         .current_dir(staging)
         .envs(&config.process_environment)
@@ -345,7 +525,7 @@ fn build_cli_command(
     command
 }
 
-fn create_log_file(path: &Path) -> Result<File, String> {
+pub(super) fn create_log_file(path: &Path) -> Result<File, String> {
     OpenOptions::new()
         .write(true)
         .create_new(true)
@@ -385,7 +565,7 @@ fn log_line(
     }
 }
 
-fn capture_output<R: Read + Send + 'static>(
+pub(super) fn capture_output<R: Read + Send + 'static>(
     stream: R,
     stream_name: OutputStream,
     mut log: File,
@@ -669,6 +849,17 @@ fn emit_progress<R: tauri::Runtime>(
     completed: Option<u32>,
     total: Option<u32>,
 ) -> ProgressEvent {
+    let generation_mode = state
+        .active
+        .lock()
+        .ok()
+        .and_then(|active| {
+            active
+                .as_ref()
+                .filter(|current| current.operation_id == operation_id)
+                .map(|current| current.generation_mode)
+        })
+        .unwrap_or_default();
     let progress = ProgressEvent {
         operation_id: operation_id.into(),
         stage: stage.into(),
@@ -676,6 +867,7 @@ fn emit_progress<R: tauri::Runtime>(
         completed,
         total,
         logs_directory: logs_directory.display().to_string(),
+        generation_mode,
     };
     if let Ok(active) = state.active.lock() {
         if let Some(current) = active
@@ -784,7 +976,7 @@ fn inspect_process_line(
     Ok(None)
 }
 
-fn monitor_child<F>(
+pub(super) fn monitor_child<F>(
     child: &mut ManagedChild,
     cancelled: &AtomicBool,
     timeout: Duration,
@@ -970,6 +1162,13 @@ fn process_failure_snapshot(
     })
 }
 
+fn result_label(generation_mode: GenerationMode) -> &'static str {
+    match generation_mode {
+        GenerationMode::Full => "Modelo completo gerado — aguardando revisão",
+        GenerationMode::GeometryOnly => "Geometria gerada — aguardando revisão",
+    }
+}
+
 fn run_trellis<R: tauri::Runtime>(
     app: &AppHandle<R>,
     state: &TrellisGenerationState,
@@ -979,6 +1178,7 @@ fn run_trellis<R: tauri::Runtime>(
     reference: &super::project_assets::ProjectAssetSummary,
     reference_bytes: &[u8],
     timeout_seconds: u64,
+    generation_mode: GenerationMode,
     cancelled: &AtomicBool,
 ) -> GenerationSnapshot {
     let logs_directory = directory.to_path_buf();
@@ -989,12 +1189,15 @@ fn run_trellis<R: tauri::Runtime>(
         completed: None,
         total: None,
         logs_directory: logs_directory.display().to_string(),
+        generation_mode,
     };
     let mut record = OperationRecord {
         schema_version: 1,
         operation_id: operation_id.into(),
         reference_asset_id: reference_asset_id.into(),
         timeout_seconds,
+        generation_mode,
+        provenance: None,
         snapshot: GenerationSnapshot::Running(initial_progress.clone()),
     };
     if let Err(error) = write_operation_record(directory, &record) {
@@ -1077,6 +1280,35 @@ fn run_trellis<R: tauri::Runtime>(
             return snapshot;
         }
     };
+    let provenance = GenerationProvenance {
+        engine: "trellis.cpp".into(),
+        runtime_version: runtime.version.clone(),
+        backend: "Vulkan".into(),
+        gpu: GPU_TARGET.into(),
+        generation_mode,
+        reference_asset_id: reference_asset_id.into(),
+        reference_sha256: reference_asset_id.into(),
+        reference_filename: reference.filename.clone(),
+        reference_mime: reference.mime.clone(),
+        parameters: GenerationParameters::from_runtime(&runtime.configuration, generation_mode),
+        result_origin: "local_staging".into(),
+    };
+    record.provenance = Some(provenance.clone());
+    if let Err(error) = write_operation_record(directory, &record) {
+        let snapshot = process_failure_snapshot(
+            operation_id,
+            reference_asset_id,
+            &logs_directory,
+            ProcessFailure {
+                kind: FailureKind::Internal,
+                message: error,
+                cancelled: false,
+                timed_out: false,
+            },
+        );
+        let _ = persist_snapshot(app, state, directory, &mut record, snapshot.clone());
+        return snapshot;
+    }
     let extension = match input_extension(&reference.mime) {
         Ok(extension) if reference_bytes.len() <= MAX_REFERENCE_BYTES => extension,
         Ok(_) => {
@@ -1177,7 +1409,13 @@ fn run_trellis<R: tauri::Runtime>(
             return snapshot;
         }
     };
-    let mut command = build_cli_command(&runtime, &input_path, &output_path, &directory);
+    let mut command = build_cli_command(
+        &runtime,
+        &input_path,
+        &output_path,
+        &directory,
+        generation_mode,
+    );
     let child = match command.spawn() {
         Ok(child) => child,
         Err(error) => {
@@ -1380,6 +1618,9 @@ fn run_trellis<R: tauri::Runtime>(
         vertices: geometry.vertices,
         triangles: geometry.triangles,
         elapsed_seconds: process_started.elapsed().as_secs(),
+        generation_mode,
+        result_label: result_label(generation_mode).into(),
+        provenance: Some(provenance),
     })
 }
 
@@ -1390,6 +1631,7 @@ fn execute<R: tauri::Runtime>(
     reference: super::project_assets::ProjectAssetSummary,
     bytes: Vec<u8>,
     timeout_seconds: u64,
+    generation_mode: GenerationMode,
     cancelled: Arc<AtomicBool>,
 ) {
     let directory = match stage_directory_for_app(&app, &operation_id) {
@@ -1421,6 +1663,7 @@ fn execute<R: tauri::Runtime>(
             &reference,
             &bytes,
             timeout_seconds,
+            generation_mode,
             &cancelled,
         )
     }));
@@ -1470,7 +1713,153 @@ fn read_operation_record(directory: &Path) -> Result<OperationRecord, String> {
     {
         return Err("O registro da operação TRELLIS usa uma versão ou ID inválido.".into());
     }
+    if record
+        .provenance
+        .as_ref()
+        .is_some_and(|provenance| !provenance.matches_record(&record))
+    {
+        return Err(
+            "A proveniência da operação TRELLIS não corresponde ao perfil local fixado.".into(),
+        );
+    }
     Ok(record)
+}
+
+fn resolve_refinement_source(
+    directory: &Path,
+    operation_id: &str,
+    verify_glb_hash: bool,
+) -> Result<ResolvedGeometryRefinementSource, String> {
+    if !safe_operation_id(operation_id) || directory.file_name().and_then(|name| name.to_str()) != Some(operation_id) {
+        return Err("O identificador ou diretório da geração TRELLIS é inválido.".into());
+    }
+    super::studio3d_trellis::validate_directory_chain(directory)?;
+    let record = read_operation_record(directory)?;
+    if record.operation_id != operation_id {
+        return Err("O registro de staging pertence a outra operação TRELLIS.".into());
+    }
+    let GenerationSnapshot::Completed(completed) = &record.snapshot else {
+        return Err("Só é possível refinar uma geração TRELLIS concluída.".into());
+    };
+    let provenance = record
+        .provenance
+        .as_ref()
+        .filter(|provenance| provenance.matches_record(&record))
+        .ok_or("A origem não tem proveniência TRELLIS v0.8.1 íntegra.")?;
+    if completed.operation_id != operation_id
+        || completed.reference_asset_id != record.reference_asset_id
+        || completed.generation_mode != record.generation_mode
+        || completed.provenance.as_ref() != Some(provenance)
+        || completed.result_label != result_label(record.generation_mode)
+    {
+        return Err("O resultado concluído não corresponde ao registro TRELLIS preservado.".into());
+    }
+    let expected_glb = directory.join("generated.glb");
+    if PathBuf::from(&completed.output_path) != expected_glb {
+        return Err("O GLB da geração não está no arquivo gerado.glb esperado.".into());
+    }
+    let glb_metadata = fs::symlink_metadata(&expected_glb)
+        .map_err(|_| "O GLB original da geração não está disponível no staging.".to_string())?;
+    if !glb_metadata.is_file() || glb_metadata.file_type().is_symlink()
+        || glb_metadata.len() < 20 || glb_metadata.len() > MAX_GLB_BYTES
+        || !completed.sha256.bytes().all(|byte| byte.is_ascii_hexdigit())
+    {
+        return Err("O GLB original do staging não passou na validação de arquivo, tamanho ou hash.".into());
+    }
+    let ply_path = directory.join("generated.ply");
+    let ply_metadata = fs::symlink_metadata(&ply_path)
+        .map_err(|_| "O PLY geométrico preservado não está disponível no staging.".to_string())?;
+    if !ply_metadata.is_file() || ply_metadata.file_type().is_symlink()
+        || ply_metadata.len() < 64 || ply_metadata.len() > MAX_REFINEMENT_PLY_BYTES
+    {
+        return Err("O PLY geométrico preservado não passou na validação de arquivo ou tamanho.".into());
+    }
+    let completed_at = ply_metadata.modified().ok()
+        .and_then(|time| time.duration_since(std::time::UNIX_EPOCH).ok())
+        .map_or(0, |duration| duration.as_secs());
+    let source_glb_sha256 = completed.sha256.clone();
+    if verify_glb_hash && glb_sha256(&expected_glb)? != source_glb_sha256 {
+        return Err("O hash do GLB original não corresponde ao registro concluído; a origem foi preservada sem alteração.".into());
+    }
+    let provenance_value = serde_json::to_value(provenance)
+        .map_err(|_| "Não foi possível preservar a proveniência da geração TRELLIS.".to_string())?;
+    Ok(ResolvedGeometryRefinementSource {
+        summary: GeometryRefinementSourceSummary {
+            source_operation_id: operation_id.into(),
+            reference_asset_id: record.reference_asset_id,
+            reference_filename: provenance.reference_filename.clone(),
+            generation_mode: record.generation_mode,
+            generation_resolution: provenance.parameters.resolution,
+            source_glb_sha256,
+            source_glb_bytes: glb_metadata.len(),
+            source_vertices: completed.vertices,
+            source_triangles: completed.triangles,
+            source_ply_bytes: ply_metadata.len(),
+            completed_at,
+        },
+        generation_directory: directory.to_path_buf(),
+        glb_path: expected_glb,
+        ply_path,
+        provenance: provenance_value,
+    })
+}
+
+pub(super) fn list_geometry_refinement_sources<R: tauri::Runtime>(
+    app: &AppHandle<R>,
+) -> Result<Vec<GeometryRefinementSourceSummary>, String> {
+    let app_local = app.path().app_local_data_dir()
+        .map_err(|_| "Não foi possível localizar o staging TRELLIS.".to_string())?;
+    let mut directories = Vec::new();
+    for root in staging_source_roots(&app_local)? {
+        let entries = fs::read_dir(&root)
+            .map_err(|_| "Não foi possível listar as gerações TRELLIS em staging.".to_string())?;
+        for entry in entries {
+            if directories.len() >= MAX_REFINEMENT_SOURCE_DIRECTORIES {
+                break;
+            }
+            let entry = match entry { Ok(entry) => entry, Err(_) => continue };
+            let path = entry.path();
+            let metadata = match fs::symlink_metadata(&path) { Ok(metadata) => metadata, Err(_) => continue };
+            if metadata.is_dir() && !metadata.file_type().is_symlink() {
+                directories.push((metadata.modified().ok(), path));
+            }
+        }
+    }
+    directories.sort_by(|left, right| right.0.cmp(&left.0));
+    let mut results = Vec::new();
+    for (_, directory) in directories {
+        let operation_id = match directory.file_name().and_then(|name| name.to_str()) {
+            Some(value) if safe_operation_id(value) => value,
+            _ => continue,
+        };
+        if let Ok(source) = resolve_refinement_source(&directory, operation_id, false) {
+            results.push(source.summary);
+            if results.len() >= MAX_REFINEMENT_SOURCE_RESULTS {
+                break;
+            }
+        }
+    }
+    Ok(results)
+}
+
+pub(super) fn resolve_geometry_refinement_source<R: tauri::Runtime>(
+    app: &AppHandle<R>,
+    operation_id: &str,
+) -> Result<ResolvedGeometryRefinementSource, String> {
+    let app_local = app.path().app_local_data_dir()
+        .map_err(|_| "Não foi possível localizar o staging TRELLIS.".to_string())?;
+    let roots = staging_source_roots(&app_local)?;
+    let matching_roots = roots.iter()
+        .filter(|root| root.join(operation_id).is_dir())
+        .collect::<Vec<_>>();
+    if matching_roots.len() != 1 {
+        return Err(if matching_roots.is_empty() {
+            "A geração de origem não foi encontrada nos stagings TRELLIS autorizados.".into()
+        } else {
+            "O identificador de origem existe em mais de um staging; a seleção é ambígua.".into()
+        });
+    }
+    resolve_refinement_source(&matching_roots[0].join(operation_id), operation_id, true)
 }
 
 fn recover_interrupted(
@@ -1503,6 +1892,7 @@ pub(super) fn studio3d_trellis_generation_start(
     operation_id: String,
     reference_asset_id: String,
     timeout_seconds: Option<u64>,
+    generation_mode: Option<String>,
     app: AppHandle,
     state: State<'_, TrellisGenerationState>,
 ) -> Result<String, String> {
@@ -1510,6 +1900,7 @@ pub(super) fn studio3d_trellis_generation_start(
         return Err("O identificador da geração TRELLIS é inválido.".into());
     }
     let timeout_seconds = timeout_for_request(timeout_seconds)?;
+    let generation_mode = parse_generation_mode(generation_mode.as_deref())?;
     let app_local = app
         .path()
         .app_local_data_dir()
@@ -1540,7 +1931,12 @@ pub(super) fn studio3d_trellis_generation_start(
         );
     }
     super::studio3d_generation::reserve_gpu_generation(&operation_id)?;
-    if let Err(error) = reserve_generation(&state, &operation_id, Arc::clone(&cancelled)) {
+    if let Err(error) = reserve_generation(
+        &state,
+        &operation_id,
+        Arc::clone(&cancelled),
+        generation_mode,
+    ) {
         super::studio3d_generation::release_gpu_generation(&operation_id);
         return Err(error);
     }
@@ -1555,6 +1951,7 @@ pub(super) fn studio3d_trellis_generation_start(
             reference,
             bytes,
             timeout_seconds,
+            generation_mode,
             cancelled,
         )
     });
@@ -1640,8 +2037,9 @@ mod tests {
     use super::super::studio3d_trellis::{ValidatedGenerationConfig, ValidatedRuntime};
     use super::{
         build_cli_command, cpu_fallback_diagnostic, create_run_directory, failure_for_line,
-        non_finite_diagnostic, progress_from_line, recover_interrupted, reserve_generation,
-        timeout_for_request, validate_generated_glb, write_operation_record, FailureKind,
+        non_finite_diagnostic, parse_generation_mode, progress_from_line, recover_interrupted,
+        reserve_generation, timeout_for_request, validate_generated_glb, write_operation_record,
+        FailureKind, GenerationMode, GenerationParameters, GenerationProvenance,
         GenerationSnapshot, OperationRecord, ProgressEvent, RuntimeLogState,
         TrellisGenerationState, DEFAULT_TIMEOUT_SECONDS,
     };
@@ -1723,6 +2121,20 @@ mod tests {
     }
 
     #[test]
+    fn generation_mode_defaults_to_full_and_rejects_unknown_modes() {
+        assert_eq!(parse_generation_mode(None).unwrap(), GenerationMode::Full);
+        assert_eq!(
+            parse_generation_mode(Some("full")).unwrap(),
+            GenerationMode::Full
+        );
+        assert_eq!(
+            parse_generation_mode(Some("geometry_only")).unwrap(),
+            GenerationMode::GeometryOnly
+        );
+        assert!(parse_generation_mode(Some("remove_textures_afterward")).is_err());
+    }
+
+    #[test]
     fn staging_is_unique_and_does_not_overwrite_existing_runs() {
         let root = temp_root("staging");
         let operation = "f92a7bd5-61d2-44da-b316-abcad4ff11aa";
@@ -1735,6 +2147,79 @@ mod tests {
     }
 
     #[test]
+    fn operation_record_keeps_reference_parameters_mode_and_staging_origin() {
+        let root = temp_root("provenance");
+        let operation_id = "f92a7bd5-61d2-44da-b316-abcad4ff11aa";
+        let reference_asset_id = "a".repeat(64);
+        let mode = GenerationMode::GeometryOnly;
+        let parameters = GenerationParameters {
+            resolution: 512,
+            seed: 42,
+            steps: 12,
+            gpu_index: 0,
+            require_gpu: true,
+            cpu_fallback_allowed: false,
+            texture_format: "WebP".into(),
+            texture_enabled: false,
+        };
+        let record = OperationRecord {
+            schema_version: 1,
+            operation_id: operation_id.into(),
+            reference_asset_id: reference_asset_id.clone(),
+            timeout_seconds: DEFAULT_TIMEOUT_SECONDS,
+            generation_mode: mode,
+            provenance: Some(GenerationProvenance {
+                engine: "trellis.cpp".into(),
+                runtime_version: "trellis.cpp v0.8.1".into(),
+                backend: "Vulkan".into(),
+                gpu: super::super::studio3d_trellis::GPU_TARGET.into(),
+                generation_mode: mode,
+                reference_asset_id: reference_asset_id.clone(),
+                reference_sha256: reference_asset_id,
+                reference_filename: "reference.png".into(),
+                reference_mime: "image/png".into(),
+                parameters,
+                result_origin: "local_staging".into(),
+            }),
+            snapshot: GenerationSnapshot::Running(ProgressEvent {
+                operation_id: operation_id.into(),
+                stage: "validating_runtime".into(),
+                message: "Validando runtime".into(),
+                completed: None,
+                total: None,
+                logs_directory: root.display().to_string(),
+                generation_mode: mode,
+            }),
+        };
+        assert!(record
+            .provenance
+            .as_ref()
+            .is_some_and(|provenance| provenance.matches_record(&record)));
+        write_operation_record(&root, &record).expect("persist generation provenance");
+        let stored = super::read_operation_record(&root).expect("read persisted provenance");
+        assert_eq!(stored.generation_mode, GenerationMode::GeometryOnly);
+        let provenance = stored.provenance.expect("provenance persisted");
+        assert_eq!(provenance.engine, "trellis.cpp");
+        assert_eq!(provenance.reference_filename, "reference.png");
+        assert_eq!(provenance.reference_mime, "image/png");
+        assert!(!provenance.parameters.texture_enabled);
+        assert_eq!(provenance.result_origin, "local_staging");
+
+        let mut legacy = serde_json::to_value(&record).expect("serialize current record");
+        legacy.as_object_mut().unwrap().remove("generationMode");
+        legacy.as_object_mut().unwrap().remove("provenance");
+        legacy["snapshot"]["result"]
+            .as_object_mut()
+            .unwrap()
+            .remove("generationMode");
+        let old_record: OperationRecord =
+            serde_json::from_value(legacy).expect("accept the earlier operation record format");
+        assert_eq!(old_record.generation_mode, GenerationMode::Full);
+        assert!(old_record.provenance.is_none());
+        fs::remove_dir_all(root).expect("remove provenance fixture");
+    }
+
+    #[test]
     fn rejects_a_second_concurrent_trellis_operation_without_replacing_the_active_one() {
         let state = TrellisGenerationState::default();
         let cancel_first = Arc::new(AtomicBool::new(false));
@@ -1742,6 +2227,7 @@ mod tests {
             &state,
             "f92a7bd5-61d2-44da-b316-abcad4ff11aa",
             Arc::clone(&cancel_first),
+            GenerationMode::Full,
         )
         .expect("reserve first TRELLIS operation");
 
@@ -1749,6 +2235,7 @@ mod tests {
             &state,
             "f92a7bd5-61d2-44da-b316-abcad4ff11ab",
             Arc::new(AtomicBool::new(false)),
+            GenerationMode::GeometryOnly,
         );
 
         assert!(second.is_err());
@@ -1763,7 +2250,7 @@ mod tests {
     }
 
     #[test]
-    fn builds_a_vulkan_gpu_required_child_command_with_private_rdna2_environment() {
+    fn preserves_full_mode_arguments_and_adds_no_texture_only_for_geometry_mode() {
         let root = temp_root("command");
         let runtime = ValidatedRuntime {
             executable: root.join("bin/trellis-cli.exe"),
@@ -1785,7 +2272,7 @@ mod tests {
         };
         let input = root.join("reference.png");
         let output = root.join("generated.glb");
-        let command = build_cli_command(&runtime, &input, &output, &root);
+        let command = build_cli_command(&runtime, &input, &output, &root, GenerationMode::Full);
         let arguments = command
             .get_args()
             .map(|argument| argument.to_string_lossy().into_owned())
@@ -1797,12 +2284,61 @@ mod tests {
         assert!(arguments.windows(2).any(|pair| pair == ["--res", "512"]));
         assert!(arguments.windows(2).any(|pair| pair == ["--seed", "42"]));
         assert!(arguments.windows(2).any(|pair| pair == ["--steps", "12"]));
+        assert!(!arguments.contains(&"--no-texture".into()));
         assert!(command.get_envs().any(|(key, value)| {
             key == "GGML_VK_DISABLE_INTEGER_DOT_PRODUCT" && value == Some(std::ffi::OsStr::new("1"))
         }));
         assert!(std::env::var_os("GGML_VK_DISABLE_INTEGER_DOT_PRODUCT").is_none());
         assert_eq!(command.get_current_dir(), Some(root.as_path()));
+
+        let geometry_command = build_cli_command(
+            &runtime,
+            &input,
+            &output,
+            &root,
+            GenerationMode::GeometryOnly,
+        );
+        let geometry_arguments = geometry_command
+            .get_args()
+            .map(|argument| argument.to_string_lossy().into_owned())
+            .collect::<Vec<_>>();
+        assert!(geometry_arguments.contains(&"--no-texture".into()));
+        assert!(geometry_arguments
+            .windows(2)
+            .any(|pair| pair == ["--backend", "Vulkan"]));
+        assert!(geometry_arguments
+            .windows(2)
+            .any(|pair| pair == ["--res", "512"]));
+        assert!(geometry_arguments
+            .windows(2)
+            .any(|pair| pair == ["--seed", "42"]));
+        assert!(geometry_arguments
+            .windows(2)
+            .any(|pair| pair == ["--steps", "12"]));
+        assert!(geometry_arguments.contains(&"--require-gpu".into()));
         fs::remove_dir_all(root).expect("remove command fixture");
+    }
+
+    #[test]
+    fn geometry_only_accepts_valid_glb_without_uv_material_or_texture() {
+        let root = temp_root("geometry-only-glb");
+        let output = root.join("generated.glb");
+        let fixture = glb_fixture(false);
+        assert!(!fixture
+            .windows(b"TEXCOORD_0".len())
+            .any(|bytes| bytes == b"TEXCOORD_0"));
+        assert!(!fixture
+            .windows(b"\"textures\"".len())
+            .any(|bytes| bytes == b"\"textures\""));
+        assert!(!fixture
+            .windows(b"\"materials\"".len())
+            .any(|bytes| bytes == b"\"materials\""));
+        fs::write(&output, fixture).expect("write untextured geometry GLB fixture");
+        let (geometry, digest) =
+            validate_generated_glb(&output).expect("accept valid geometry GLB");
+        assert_eq!((geometry.vertices, geometry.triangles), (3, 1));
+        assert_eq!(digest.len(), 64);
+        fs::remove_dir_all(root).expect("remove isolated geometry fixture");
     }
 
     #[test]
@@ -1839,6 +2375,8 @@ mod tests {
             operation_id: operation_id.into(),
             reference_asset_id: "a".repeat(64),
             timeout_seconds: DEFAULT_TIMEOUT_SECONDS,
+            generation_mode: GenerationMode::GeometryOnly,
+            provenance: None,
             snapshot: GenerationSnapshot::Running(ProgressEvent {
                 operation_id: operation_id.into(),
                 stage: "shape".into(),
@@ -1846,6 +2384,7 @@ mod tests {
                 completed: Some(4),
                 total: Some(12),
                 logs_directory: root.display().to_string(),
+                generation_mode: GenerationMode::GeometryOnly,
             }),
         };
         write_operation_record(&root, &record).expect("persist running state");
@@ -1862,6 +2401,7 @@ mod tests {
         record.snapshot = GenerationSnapshot::Failed(failure);
         let stored = super::read_operation_record(&root).expect("read persisted interruption");
         assert!(matches!(stored.snapshot, GenerationSnapshot::Failed(_)));
+        assert_eq!(stored.generation_mode, GenerationMode::GeometryOnly);
         fs::remove_dir_all(root).expect("remove isolated interruption fixture");
     }
 
@@ -1892,6 +2432,7 @@ mod tests {
             &root.join("reference.png"),
             &root.join("generated.glb"),
             &root,
+            GenerationMode::Full,
         );
         let args = command
             .get_args()

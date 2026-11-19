@@ -8,15 +8,17 @@ import { ActivityPanel, ActivityTaskLabelContext } from './components/ActivityPa
 import { ChatPanel } from './components/ChatPanel';
 import { ConnectionBadge } from './components/ConnectionBadge';
 import { ProjectPanel } from './components/ProjectPanel';
+import { ProjectTabs } from './components/ProjectTabs';
 import { InstructionsDialog } from './components/InstructionsDialog';
 import { SettingsDialog } from './components/SettingsDialog';
 import { TaskProgressPanel } from './components/TaskProgressPanel';
+import { SessionStatusPanel } from './components/SessionStatusPanel';
 import { VisualPreviewPanel } from './components/VisualPreviewPanel';
 import { VisualQaPanel } from './components/VisualQaPanel';
 import { MainNavigation, type WorkspaceSection } from './components/MainNavigation';
 import { WorkspaceSectionContext } from './components/WorkspaceSectionContext';
 import { ACTIVITY_STREAM_RECONNECT_EVENT, openCode, personalProvidersWithConfiguredModels, type ActivityStreamReconnectRequest } from './services/opencode';
-import type { ActivityDismissal, ChatAttachment, ChatMessage, ChatWorkMode, ConnectionState, InstructionContextStatus, LocalMirrorGeneratorStatus, LocalMirrorVisionRunResult, LocalMirrorVisionStatus, ManualTaskCompletion, MirrorImageGeneratorCatalog, OpenCodeRuntimeEvent, OpenCodeSession, OpenCodeSessionDisplayState, PersonalProviderCatalogState, ProjectVisualAnalysis, ProjectVisualAssetSelection, SessionActivity, SessionExecutionStatus, StructuredPlanningSettings, TaskConclusion, TaskProgressSnapshot, VisualPreviewConversation, VisualPreviewRecord } from './types';
+import type { ActivityDismissal, ChatAttachment, ChatMessage, ChatWorkMode, ConnectionState, InstructionContextStatus, LocalMirrorGeneratorStatus, LocalMirrorVisionRunResult, LocalMirrorVisionStatus, ManualTaskCompletion, MirrorImageGeneratorCatalog, OpenCodeHealth, OpenCodeRuntimeEvent, OpenCodeSession, OpenCodeSessionDisplayState, PersonalProviderCatalogState, ProjectVisualAnalysis, ProjectVisualAssetSelection, SessionActivity, SessionExecutionStatus, StructuredPlanningSettings, TaskConclusion, TaskProgressSnapshot, VisualPreviewConversation, VisualPreviewRecord } from './types';
 import type { ImageGeneratorSelection, ModelSelection, Provider, ProviderAccount, ProviderAuthMethod } from './services/opencode';
 import { CONTINUATION_PROMPT, executionStatusFromRuntimeEvent, executionStatusLabel, mergeSessionActivity, reconcileQuestionActivity, unsupportedQuestionExpired } from './services/opencode-events';
 import { acceptTaskProgressRequest, continueTaskProgressForSession, latestAssistantMessage, latestUserMessage, mergeTaskProgressBySession, preferNewerTaskProgress, replayTaskProgressForRequest, resetTaskProgressForSession, settleTaskProgress, taskProgressContinuationFromHistory, taskProgressFromEvents, taskProgressOutcomeFromHistory, taskProgressTaskStartFromHistory, taskProgressTerminalTimestampFromHistory } from './services/task-progress';
@@ -36,7 +38,12 @@ import { PROJECT_WORKTREE_SELECT_EVENT, PROJECT_WORKTREE_SELECT_RESULT_EVENT, cl
 import { VISUAL_PREVIEW_ANALYSIS_EVENT } from './services/project-visual-analysis';
 import type { VisualPreviewAnalysisRequest } from './services/project-visual-analysis';
 import { sessionActivityKey } from './services/activity-session';
+import type { OpenCodeFormAnswer, OpenCodePendingForm } from './services/opencode-forms';
 import { visualPreviewMessagesFromHistory } from './services/visual-preview-conversation';
+import { projectRegistry, type ProjectExecutionContext, type ProjectRegistrySnapshot, type ProjectWindowContext } from './services/project-registry';
+import { emptyWorkspaceSessionState, workspaceContextKey, workspaceSessionKey, workspaceStateStore, type OperationReference, type WorkspaceContext } from './services/workspace-state';
+import { createSingleFlightRequest, startHealthPolling } from './services/connection-health';
+import { taskCoordinator } from './services/task-coordinator';
 
 const MirrorDialog = lazy(() => import('./components/MirrorDialog').then((module) => ({ default: module.MirrorDialog })));
 
@@ -47,7 +54,52 @@ const sampleReportMessage: ChatMessage = {
   time: 'teste',
 };
 
-const worktreeBlockingStatuses: readonly SessionExecutionStatus[] = ['preparing', 'checking_session', 'waiting_model', 'running', 'running_tool', 'testing', 'awaiting_authorization', 'processing', 'cancelling', 'reconnecting'];
+const questionFormPreviewSession = 'ses_question_form_preview';
+const questionFormPreviewMessage: ChatMessage = {
+  id: 'user_question_form_preview',
+  sessionId: questionFormPreviewSession,
+  role: 'user',
+  text: 'Revise o painel de atendimento e prepare uma proposta de melhorias.',
+  time: 'prévia',
+  timestamp: Date.now(),
+  final: true,
+};
+const questionFormPreview: OpenCodePendingForm = {
+  id: 'frm_question_form_preview',
+  sessionID: questionFormPreviewSession,
+  title: 'Configuração do painel de atendimento',
+  state: 'pending',
+  fields: [
+    {
+      key: 'layout', type: 'string', title: 'Qual layout deve ser usado?', required: true, custom: true,
+      options: [
+        { value: 'compact', label: 'Compacta', description: 'Mais informações visíveis ao mesmo tempo' },
+        { value: 'spacious', label: 'Ampla', description: 'Mais espaço entre os controles' },
+      ],
+    },
+    {
+      key: 'sections', type: 'multiselect', title: 'Quais seções entram no resumo?', required: true, minItems: 1, custom: true,
+      options: [
+        { value: 'queues', label: 'Filas', description: 'Chamados aguardando atendimento' },
+        { value: 'metrics', label: 'Indicadores', description: 'Volume e tempo de resposta' },
+      ],
+    },
+  ],
+};
+const questionFormPreviewActivity: SessionActivity = {
+  id: `form:${questionFormPreview.id}`,
+  sessionId: questionFormPreviewSession,
+  kind: 'tool',
+  title: questionFormPreview.title,
+  status: 'waiting',
+  timestamp: Date.now(),
+  updatedAt: Date.now(),
+  tool: 'question',
+  formId: questionFormPreview.id,
+  form: questionFormPreview,
+};
+
+const worktreeBlockingStatuses: readonly SessionExecutionStatus[] = ['preparing', 'checking_session', 'waiting_model', 'running', 'running_tool', 'testing', 'awaiting_authorization', 'awaiting_input', 'processing', 'cancelling', 'reconnecting'];
 
 const openAIIdentityPreviewProviders: Provider[] = [
   { id: 'openai', name: 'OpenAI', models: {} },
@@ -185,30 +237,60 @@ function App() {
   const sessionMenuPreview = import.meta.env.DEV && new URLSearchParams(window.location.search).get('visual-test') === 'session-menu';
   const instructionsPreview = import.meta.env.DEV && new URLSearchParams(window.location.search).get('visual-test') === 'project-instructions';
   const personalityPreview = import.meta.env.DEV && new URLSearchParams(window.location.search).get('visual-test') === 'personal-personality';
+  const questionFormPreviewRequested = import.meta.env.DEV && new URLSearchParams(window.location.search).get('visual-test') === 'question-form';
+  const projectTabsPreviewRequested = import.meta.env.DEV && new URLSearchParams(window.location.search).get('visual-test') === 'project-tabs';
   const activityPreviewMode: ActivityPreviewMode = activityPreviewRequested && ['running', 'failed', 'completed'].includes(new URLSearchParams(window.location.search).get('activity-state') ?? '')
     ? new URLSearchParams(window.location.search).get('activity-state') as ActivityPreviewMode
     : 'running';
   const isActivityVisualPreview = activityPreviewRequested;
-  const webPreviewRequested = !isTauri() || isActivityVisualPreview || sessionMenuPreview || instructionsPreview || personalityPreview;
+  const webPreviewRequested = !isTauri() || isActivityVisualPreview || sessionMenuPreview || instructionsPreview || personalityPreview || questionFormPreviewRequested || projectTabsPreviewRequested;
   const [connection, setConnection] = useState<ConnectionState>(() => webPreviewRequested ? 'web_preview' : 'checking');
   const [personalConnection, setPersonalConnection] = useState<ConnectionState>(() => webPreviewRequested || isReportVisualPreview || isOpenAIIdentityVisualPreview ? 'web_preview' : 'checking');
   const [personalVersion, setPersonalVersion] = useState<string | null>(null);
   const [personalEndpoint, setPersonalEndpoint] = useState<string | null>(null);
   const [version, setVersion] = useState<string | null>(null);
-  const [projectRoot, setProjectRoot] = useState(() => nativeTestProject || (isActivityVisualPreview || sessionMenuPreview || instructionsPreview ? 'C:\\Projetos\\exemplo-visual' : ''));
+  const [questionFormsSupported, setQuestionFormsSupported] = useState(questionFormPreviewRequested);
+  const [projectRoot, setProjectRoot] = useState(() => nativeTestProject || (isActivityVisualPreview || sessionMenuPreview || instructionsPreview || questionFormPreviewRequested || projectTabsPreviewRequested ? 'C:\\Projetos\\exemplo-visual' : ''));
   const [selectedWorktreeDirectory, setSelectedWorktreeDirectory] = useState<string | null>(null);
+  const [projectRegistrySnapshot, setProjectRegistrySnapshot] = useState<ProjectRegistrySnapshot | null>(() => projectTabsPreviewRequested ? (() => {
+    const projects = [
+      { id: 'preview-project-a', name: 'painel-atendimento', directory: 'C:\\Projetos\\painel-atendimento', selectedWorktreeId: 'preview-worktree-a', alternateDirectories: [], worktrees: [{ id: 'preview-worktree-a', directory: 'C:\\Projetos\\painel-atendimento', gitCommonDirectory: null, selectedSessionId: null }], metadata: {}, createdAt: 1, updatedAt: 1 },
+      { id: 'preview-project-b', name: 'api-pedidos', directory: 'C:\\Projetos\\api-pedidos', selectedWorktreeId: 'preview-worktree-b', alternateDirectories: [], worktrees: [{ id: 'preview-worktree-b', directory: 'C:\\Projetos\\api-pedidos', gitCommonDirectory: null, selectedSessionId: null }], metadata: {}, createdAt: 2, updatedAt: 2 },
+      { id: 'preview-project-c', name: 'site-institucional', directory: 'C:\\Projetos\\site-institucional', selectedWorktreeId: 'preview-worktree-c', alternateDirectories: [], worktrees: [{ id: 'preview-worktree-c', directory: 'C:\\Projetos\\site-institucional', gitCommonDirectory: null, selectedSessionId: null }], metadata: {}, createdAt: 3, updatedAt: 3 },
+    ];
+    return { schemaVersion: 1, projects, openProjectIds: projects.map((item) => item.id), selectedProjectId: projects[0]?.id ?? null, availability: projects.map((item) => ({ projectId: item.id, available: true, moved: false, directory: item.directory })) };
+  })() : null);
+  const [projectRegistryBusy, setProjectRegistryBusy] = useState(false);
+  const [projectRegistryError, setProjectRegistryError] = useState<string | null>(null);
   const [activeSection, setActiveSection] = useState<WorkspaceSection>('chat');
   const project = selectedWorktreeDirectory ?? projectRoot;
-  const [personalMode, setPersonalMode] = useState(() => nativeTestProject ? false : !(isActivityVisualPreview || sessionMenuPreview || instructionsPreview || isOpenAIIdentityVisualPreview));
+  const [personalMode, setPersonalMode] = useState(() => nativeTestProject ? false : !(isActivityVisualPreview || sessionMenuPreview || instructionsPreview || questionFormPreviewRequested || projectTabsPreviewRequested || isOpenAIIdentityVisualPreview));
+  const workspaceContext: WorkspaceContext = useMemo(() => {
+    const selectedProjectId = projectRegistrySnapshot?.selectedProjectId ?? null;
+    const selectedProjectRecord = selectedProjectId
+      ? projectRegistrySnapshot?.projects.find((item) => item.id === selectedProjectId)
+      : undefined;
+    return {
+      instance: personalMode ? 'personal' : 'project',
+      projectId: personalMode ? null : selectedProjectId,
+      worktreeId: personalMode ? null : selectedProjectRecord?.selectedWorktreeId ?? null,
+      directory: personalMode ? '' : project,
+    };
+  }, [personalMode, project, projectRegistrySnapshot]);
+  const workspaceKey = workspaceContextKey(workspaceContext);
+  const [hydratedWorkspaceKey, setHydratedWorkspaceKey] = useState<string | null>(workspaceKey);
+  const [workspaceRevision, setWorkspaceRevision] = useState(0);
+  useEffect(() => workspaceStateStore.subscribe(() => setWorkspaceRevision((revision) => revision + 1)), []);
+  const workspaceState = useMemo(() => workspaceStateStore.get(workspaceContext), [workspaceContext, workspaceRevision]);
   const [sessions, setSessions] = useState<OpenCodeSession[]>(() => sessionMenuPreview ? [{ id: 'ses_visual_preview', title: 'Sessão de prévia do menu' }] : []);
   const [personalSessions, setPersonalSessions] = useState<OpenCodeSession[]>([]);
   const [sessionStatusRefreshNonce, setSessionStatusRefreshNonce] = useState(0);
-  const [sessionId, setSessionId] = useState<string | null>(() => isActivityVisualPreview ? activityPreviewSession : null);
-  const [messages, setMessages] = useState<ChatMessage[]>(() => isActivityVisualPreview ? makeActivityPreviewMessages(activityPreviewMode) : isReportVisualPreview ? [sampleReportMessage] : []);
+  const [sessionId, setSessionId] = useState<string | null>(() => isActivityVisualPreview ? activityPreviewSession : questionFormPreviewRequested ? questionFormPreviewSession : null);
+  const [messages, setMessages] = useState<ChatMessage[]>(() => isActivityVisualPreview ? makeActivityPreviewMessages(activityPreviewMode) : questionFormPreviewRequested ? [questionFormPreviewMessage] : isReportVisualPreview ? [sampleReportMessage] : []);
   const messagesRef = useRef(messages);
   messagesRef.current = messages;
-  const [sending, setSending] = useState(() => isActivityVisualPreview && activityPreviewMode === 'running');
-  const [canAbortSession, setCanAbortSession] = useState(false);
+  const [sending, setSending] = useState(() => (isActivityVisualPreview && activityPreviewMode === 'running') || questionFormPreviewRequested);
+  const [canAbortSession, setCanAbortSession] = useState(questionFormPreviewRequested);
   const [error, setError] = useState<string | null>(() => isActivityVisualPreview && activityPreviewMode === 'failed' ? 'PRÉVIA VISUAL — erro sintético de teste.' : null);
   const [serverEndpoint, setServerEndpoint] = useState<string | null>(null);
   const [otherOpenCodeInstance, setOtherOpenCodeInstance] = useState(false);
@@ -239,17 +321,23 @@ function App() {
     ? { openai: [{ type: 'oauth', label: 'ChatGPT Pro/Plus (browser)' }] as ProviderAuthMethod[] }
     : {});
   const [providerAccounts, setProviderAccounts] = useState<Record<string, ProviderAccount[]>>({});
-  const [defaultModel, setDefaultModel] = useState<ModelSelection | null>(null);
+  const [defaultModel, setDefaultModelState] = useState<ModelSelection | null>(null);
   const [personalDefaultModel, setPersonalDefaultModel] = useState<ModelSelection | null>(null);
   const [selectedModels, setSelectedModels] = useState<Record<string, ModelSelection>>({});
   const [personalSelectedModels, setPersonalSelectedModels] = useState<Record<string, ModelSelection>>({});
-  const [activitiesBySession, setActivitiesBySession] = useState<Record<string, SessionActivity[]>>((): Record<string, SessionActivity[]> => isActivityVisualPreview ? { [sessionActivityKey('project', activityPreviewSession, project)]: makeActivityPreview(activityPreviewMode) } : {});
+  const [workspaceDefaultModels, setWorkspaceDefaultModels] = useState<Record<string, ModelSelection | null>>({});
+  const setDefaultModel = useCallback((model: ModelSelection | null) => {
+    setDefaultModelState(model);
+    setWorkspaceDefaultModels((current) => ({ ...current, [workspaceKey]: model }));
+    workspaceStateStore.patchWorkspace(workspaceContext, { defaultModel: model });
+  }, [workspaceContext, workspaceKey]);
+  const [activitiesBySession, setActivitiesBySession] = useState<Record<string, SessionActivity[]>>((): Record<string, SessionActivity[]> => isActivityVisualPreview ? { [sessionActivityKey('project', activityPreviewSession, project)]: makeActivityPreview(activityPreviewMode) } : questionFormPreviewRequested ? { [sessionActivityKey('project', questionFormPreviewSession, project)]: [questionFormPreviewActivity] } : {});
   const activitiesBySessionRef = useRef(activitiesBySession);
   activitiesBySessionRef.current = activitiesBySession;
   const [activityDismissalsBySession, setActivityDismissalsBySession] = useState<Record<string, ActivityDismissal[]>>({});
   const [conclusionsBySession, setConclusionsBySession] = useState<Record<string, TaskConclusion[]>>({});
   const [taskProgressBySession, setTaskProgressBySession] = useState<Record<string, TaskProgressSnapshot>>({});
-  const [executionStatus, setExecutionStatus] = useState<SessionExecutionStatus>(() => isActivityVisualPreview ? activityPreviewMode === 'running' ? 'testing' : activityPreviewMode : 'idle');
+  const [executionStatus, setExecutionStatus] = useState<SessionExecutionStatus>(() => isActivityVisualPreview ? activityPreviewMode === 'running' ? 'testing' : activityPreviewMode : questionFormPreviewRequested ? 'awaiting_input' : 'idle');
   const [executionError, setExecutionError] = useState<string | null>(null);
   const [visualPreviewState, setVisualPreview] = useState<VisualPreviewRecord | null>(null);
   const [visualPreviewHistory, setVisualPreviewHistory] = useState<VisualPreviewRecord[]>([]);
@@ -257,7 +345,10 @@ function App() {
   const [visualPreviewBusy, setVisualPreviewBusy] = useState(false);
   const [visualPreviewDraft, setVisualPreviewDraft] = useState<string | null>(null);
   const [preparedProjectVisualAnalysis, setPreparedProjectVisualAnalysis] = useState<{ analysis: ProjectVisualAnalysis; attachments: ChatAttachment[] } | null>(null);
-  const [workMode, setWorkMode] = useState<ChatWorkMode>('general');
+  const workMode = workspaceState.workMode;
+  const setWorkMode = useCallback((mode: ChatWorkMode) => {
+    workspaceStateStore.patchWorkspace(workspaceContext, { workMode: mode });
+  }, [workspaceContext]);
   const [visualTaskReferences, setVisualTaskReferences] = useState<{ directory: string; sourceSessionId: string | null; contextSessionId: string; attachments: ChatAttachment[] } | null>(null);
   const worktreeSwitchLocked = sending || visualPreviewBusy || worktreeBlockingStatuses.includes(executionStatus)
     || Boolean(sessionId && isSessionRunning(sessionId))
@@ -292,8 +383,12 @@ function App() {
   const [streamConnectionBySession, setStreamConnectionBySession] = useState<Record<string, 'connected' | 'reconnecting'>>({});
   const [permissionBusyId, setPermissionBusyId] = useState<string | null>(null);
   const activeSessionRef = useRef<string | null>(null);
+  const restoredProjectSessionsRef = useRef(new Set<string>());
+  const reconciledUnconfirmedOperationsRef = useRef(new Set<string>());
   const activeInstanceRef = useRef<'project' | 'personal'>('personal');
   const projectRef = useRef(project);
+  const projectRegistrySnapshotRef = useRef(projectRegistrySnapshot);
+  projectRegistrySnapshotRef.current = projectRegistrySnapshot;
   const worktreeSwitchRevisionRef = useRef(0);
   const cancelRequestedSessionsRef = useRef<Set<string>>(new Set());
   const cancelledSessionsRef = useRef<Set<string>>(new Set());
@@ -305,18 +400,27 @@ function App() {
   const sessionFailureMessagesRef = useRef<Map<string, string>>(new Map());
   const inFlightSessionsRef = useRef<Set<string>>(new Set());
   const sendGateRef = useRef(createSingleFlightGate());
+  const activeOperationReleasesRef = useRef(new Map<string, () => void>());
+  const operationHistoryChecksInFlightRef = useRef(new Set<string>());
   const pendingChatSubmissionRef = useRef<{ sessionId: string; acknowledge: () => void } | null>(null);
-  const pendingVisualSubmissionRef = useRef<{ submissionId: string; previewId?: string; executionSessionId?: string; sourceSessionId: string | null; conversationSessionId: string | null; sourceDirectory: string; contextSessionId: string; userMessageId: string; accepted: boolean; acknowledge: () => void; complete: () => void } | null>(null);
+  const pendingVisualSubmissionRef = useRef<{ submissionId: string; operationId: string; previewId?: string; executionSessionId?: string; sourceSessionId: string | null; conversationSessionId: string | null; sourceDirectory: string; contextSessionId: string; userMessageId: string; accepted: boolean; acknowledge: () => void; complete: () => void } | null>(null);
   const visualExecutionAliasesRef = useRef(new Map<string, VisualExecutionAlias>());
   const abortRequestsRef = useRef<Map<string, Promise<boolean>>>(new Map());
   const unsupportedQuestionObservedAtRef = useRef(new Map<string, number>());
   const rememberRuntimeEventRef = useRef(dedupeRuntimeEvents());
+  const questionFormsSupportedRef = useRef(false);
+  questionFormsSupportedRef.current = questionFormsSupported;
+  const questionFormRequestsRef = useRef(new Set<string>());
+  const resolvedQuestionFormsBySessionRef = useRef(new Set<string>());
   const instructionStatusRequestRef = useRef(0);
   const textStreamSourceByMessageRef = useRef<Map<string, string>>(new Map());
   const eventListenerReadyRef = useRef<Promise<void>>(Promise.resolve());
+  const contextualDefaultModel = Object.prototype.hasOwnProperty.call(workspaceDefaultModels, workspaceKey)
+    ? workspaceDefaultModels[workspaceKey] ?? null
+    : defaultModel;
   const selectedModel = personalMode
     ? sessionId ? personalSelectedModels[sessionId] ?? personalDefaultModel : personalDefaultModel
-    : sessionId ? selectedModels[sessionId] ?? defaultModel : defaultModel;
+    : sessionId ? selectedModels[workspaceSessionKey(workspaceContext, sessionId)] ?? workspaceState.sessionStates[sessionId]?.selectedModel ?? contextualDefaultModel : contextualDefaultModel;
   const mirrorStateRef = useRef(mirrorState);
   mirrorStateRef.current = mirrorState;
   const personalModeRef = useRef(personalMode);
@@ -328,12 +432,130 @@ function App() {
   const localAutonomySessionAttemptsRef = useRef(0);
   const localAutonomyLimitNoticeRef = useRef<number | null>(null);
   const localAutonomyCycleRef = useRef<((portraitVersionId: string) => Promise<LocalMirrorOutcome>) | null>(null);
+  const lastWorkspaceKeyRef = useRef(workspaceKey);
+
+  function workspaceContextMatchesVisibleSelection(context: WorkspaceContext): boolean {
+    if (context.instance === 'personal') return personalMode;
+    if (personalMode) return false;
+    const selectedProjectId = projectRegistrySnapshot?.selectedProjectId ?? null;
+    const selectedProject = selectedProjectId
+      ? projectRegistrySnapshot?.projects.find((item) => item.id === selectedProjectId)
+      : undefined;
+    return context.projectId === selectedProjectId
+      && context.worktreeId === (selectedProject?.selectedWorktreeId ?? null)
+      && normalizedDirectory(context.directory) === normalizedDirectory(project);
+  }
+
+  function persistVisibleWorkspaceState(): void {
+    if (hydratedWorkspaceKey !== workspaceKey || !workspaceContextMatchesVisibleSelection(workspaceContext)) return;
+    workspaceStateStore.patchWorkspace(workspaceContext, {
+      sessions: personalMode ? personalSessions : sessions,
+      selectedSessionId: sessionId,
+      defaultModel: personalMode ? personalDefaultModel : contextualDefaultModel,
+    });
+    const stateSessionId = sessionId ?? '__draft__';
+    const activityKey = sessionId ? sessionActivityKey(personalMode ? 'personal' : 'project', sessionId, project) : '';
+    workspaceStateStore.patchSession(workspaceContext, stateSessionId, {
+      messages: sessionId ? messages : [],
+      selectedModel,
+      executionStatus,
+      executionError,
+      error,
+      sending,
+      canCancel: canAbortSession,
+      cancelRequested: sessionId ? cancelRequestedSessionsRef.current.has(sessionId) : false,
+      activities: activityKey ? activitiesBySession[activityKey] ?? [] : [],
+      taskProgress: activityKey ? taskProgressBySession[activityKey] ?? null : null,
+    });
+  }
+
+  function workspaceContextForDirectory(directory: string, instance: 'project' | 'personal' = 'project'): WorkspaceContext {
+    if (instance === 'personal') return { instance, projectId: null, worktreeId: null, directory: '' };
+    const normalized = normalizedDirectory(directory);
+    const record = projectRegistrySnapshotRef.current?.projects.find((item) => [item.directory, ...item.alternateDirectories, ...item.worktrees.map((worktree) => worktree.directory)]
+      .some((candidate) => normalizedDirectory(candidate) === normalized));
+    const worktree = record?.worktrees.find((item) => normalizedDirectory(item.directory) === normalized);
+    if (record && worktree) return { instance, projectId: record.id, worktreeId: worktree.id, directory };
+    if (normalizedDirectory(projectRef.current) === normalized) {
+      const currentProjectId = projectRegistrySnapshotRef.current?.selectedProjectId ?? null;
+      const currentProject = currentProjectId
+        ? projectRegistrySnapshotRef.current?.projects.find((item) => item.id === currentProjectId)
+        : undefined;
+      return { instance, projectId: currentProjectId, worktreeId: currentProject?.selectedWorktreeId ?? null, directory };
+    }
+    return { instance, projectId: null, worktreeId: null, directory };
+  }
+
+  useLayoutEffect(() => {
+    if (lastWorkspaceKeyRef.current === workspaceKey) return;
+    lastWorkspaceKeyRef.current = workspaceKey;
+    setHydratedWorkspaceKey(null);
+    const restored = workspaceStateStore.get(workspaceContext);
+    const restoredSessionId = restored.selectedSessionId;
+    const restoredSession = restoredSessionId
+      ? restored.sessionStates[restoredSessionId]
+      : restored.sessionStates['__draft__'];
+    setSessions(restored.sessions);
+    setSessionId(restoredSessionId);
+    setMessages(restoredSession?.messages ?? []);
+    setDefaultModel(restored.defaultModel);
+    setWorkspaceDefaultModels((current) => ({ ...current, [workspaceKey]: restored.defaultModel }));
+    setExecutionStatus(restoredSession?.executionStatus ?? 'idle');
+    setExecutionError(restoredSession?.executionError ?? null);
+    setError(restoredSession?.error ?? null);
+    setSending(false);
+    setCanAbortSession(restoredSession?.canCancel ?? false);
+    if (restoredSessionId) {
+      const activityKey = sessionActivityKey(personalMode ? 'personal' : 'project', restoredSessionId, project);
+      setActivitiesBySession((current) => ({ ...current, [activityKey]: restoredSession?.activities ?? [] }));
+      setTaskProgressBySession((current) => ({ ...current, [activityKey]: restoredSession?.taskProgress ?? { steps: [], since: 0, updatedAt: null } }));
+      setStreamConnectionBySession((current) => ({
+        ...current,
+        [activityKey]: taskCoordinator.getOperationForSession(workspaceContext, restoredSessionId)?.monitoringReady ? 'connected' : 'reconnecting',
+      }));
+    }
+    activeSessionRef.current = restoredSessionId;
+    activeInstanceRef.current = personalMode ? 'personal' : 'project';
+  }, [personalMode, workspaceContext, workspaceKey, project]);
+
+  useLayoutEffect(() => {
+    if (hydratedWorkspaceKey === null && lastWorkspaceKeyRef.current === workspaceKey) {
+      setHydratedWorkspaceKey(workspaceKey);
+    }
+  }, [hydratedWorkspaceKey, workspaceKey]);
+
+  useEffect(() => {
+    if (hydratedWorkspaceKey !== workspaceKey || !workspaceContextMatchesVisibleSelection(workspaceContext)) return;
+    persistVisibleWorkspaceState();
+  }, [workspaceKey, personalMode, sessions, personalSessions, sessionId, messages, selectedModel, contextualDefaultModel,
+    executionStatus, executionError, error, sending, canAbortSession, activitiesBySession, taskProgressBySession, project, hydratedWorkspaceKey]);
 
   useEffect(() => { activeSessionRef.current = sessionId; activeInstanceRef.current = personalMode ? 'personal' : 'project'; }, [sessionId, personalMode]);
   useEffect(() => { projectRef.current = project; }, [project]);
   useEffect(() => { worktreeSwitchRevisionRef.current += 1; }, [projectRoot, personalMode]);
-  useEffect(() => { setWorkMode('general'); }, [projectRoot, personalMode]);
   useEffect(() => { setVisualTaskReferences(null); }, [project, sessionId, personalMode]);
+  useEffect(() => {
+    if (!isTauri()) return;
+    let active = true;
+    setProjectRegistryBusy(true);
+    void projectRegistry.get().then((snapshot) => {
+      if (!active) return;
+      setProjectRegistrySnapshot(snapshot);
+      if (nativeTestProject) return;
+      const selectedId = snapshot.selectedProjectId;
+      const record = snapshot.projects.find((item) => item.id === selectedId);
+      const availability = snapshot.availability.find((item) => item.projectId === selectedId);
+      if (!record || !availability?.available) return;
+      const worktree = record.worktrees.find((item) => item.id === record.selectedWorktreeId);
+      const directory = worktree?.directory ?? availability.directory;
+      setProjectRoot(directory);
+      setSelectedWorktreeDirectory(null);
+      setPersonalMode(false);
+    }).catch((reason: unknown) => {
+      if (active) setProjectRegistryError(`O catálogo de projetos não pôde ser carregado: ${friendlyError(reason)}`);
+    }).finally(() => { if (active) setProjectRegistryBusy(false); });
+    return () => { active = false; };
+  }, []);
   useEffect(() => { publishProjectWorktreeSwitchLock(worktreeSwitchLocked); }, [worktreeSwitchLocked]);
   useEffect(() => {
     function handleWorktreeSelection(event: Event) {
@@ -430,8 +652,9 @@ function App() {
     let active = true;
     let checking = false;
     const reconcileQuestionStatus = async () => {
-      if (!active || checking) return;
-      const questions = (activitiesBySessionRef.current[key] ?? []).filter((item) => item.tool === 'question' && ['running', 'waiting'].includes(item.status));
+      const formsProtocol = !targetPersonal && questionFormsSupportedRef.current;
+      if (!active || checking || (formsProtocol && resolvedQuestionFormsBySessionRef.current.has(key))) return;
+      const questions = (activitiesBySessionRef.current[key] ?? []).filter((item) => item.tool === 'question' && !item.formId && ['running', 'waiting'].includes(item.status));
       if (questions.length === 0) return;
       checking = true;
       try {
@@ -443,6 +666,27 @@ function App() {
           || (!targetPersonal && projectRef.current !== targetDirectory)) return;
         if (sessionActive) {
           const observedAt = Date.now();
+          if (formsProtocol) {
+            const pendingForms = await openCode.pendingForms(targetDirectory, targetSessionId);
+            if (!active || activeSessionRef.current !== targetSessionId
+              || activeInstanceRef.current !== 'project'
+              || normalizedDirectory(projectRef.current) !== normalizedDirectory(targetDirectory)) return;
+            if (pendingForms.length > 0) {
+              for (const form of pendingForms) {
+                const recoveredForm = { ...form, conversationSessionID: targetSessionId, conversationDirectory: targetDirectory };
+                setActivitiesBySession((current) => ({
+                  ...current,
+                  [key]: mergeSessionActivity(current[key] ?? [], {
+                    instance: 'project', sessionId: targetSessionId, directory: targetDirectory,
+                    eventId: `form-watchdog-recovered:${form.id}`, eventType: 'session.form.created',
+                    activityId: `form:${form.id}`, activityKind: 'tool', activityStatus: 'waiting',
+                    title: form.title, tool: 'question', formId: form.id, form: recoveredForm,
+                  }, targetSessionId),
+                }));
+              }
+              return;
+            }
+          }
           const overdue = questions.find((question) => unsupportedQuestionExpired(unsupportedQuestionObservedAtRef.current.get(`${key}:${question.id}`) ?? observedAt, observedAt));
           for (const question of questions) {
             const questionKey = `${key}:${question.id}`;
@@ -464,7 +708,9 @@ function App() {
             }));
             setCanAbortSession(false);
             setExecutionStatus('cancelled');
-            setExecutionError('A versão do OpenCode não oferece resposta oficial à ferramenta question. A execução foi cancelada após 2 minutos para não deixar a sessão presa; o histórico foi preservado. Envie sua resposta como uma nova mensagem nesta mesma sessão para continuar.');
+            setExecutionError(formsProtocol
+              ? 'O OpenCode declarou suporte a Forms, mas não há formulário pendente associado à chamada question. A execução foi interrompida após 2 minutos para evitar uma sessão presa; o histórico foi preservado.'
+              : 'A versão do OpenCode não oferece resposta oficial à ferramenta question. A execução foi cancelada após 2 minutos para não deixar a sessão presa; o histórico foi preservado. Envie sua resposta como uma nova mensagem nesta mesma sessão para continuar.');
             return;
           }
           setActivitiesBySession((current) => ({
@@ -501,7 +747,9 @@ function App() {
         setExecutionError('O OpenCode confirma que a sessão está inativa, mas não publicou um resultado de resposta para a ferramenta question. A pergunta não foi respondida nem a tarefa reenviada.');
       } catch (reason) {
         if (active && activeSessionRef.current === targetSessionId) {
-          setExecutionError(`A ferramenta question continua sem protocolo de resposta documentado e o estado ativo da sessão não pôde ser confirmado. ${friendlyError(reason)}`);
+          setExecutionError(formsProtocol
+            ? `O estado do formulário pendente não pôde ser reconciliado com a sessão ativa. ${friendlyError(reason)}`
+            : `A ferramenta question continua sem protocolo de resposta documentado e o estado ativo da sessão não pôde ser confirmado. ${friendlyError(reason)}`);
         }
       } finally {
         checking = false;
@@ -518,15 +766,41 @@ function App() {
     let cancelled = false;
     const listener = listen<OpenCodeRuntimeEvent>('opencode-runtime-event', ({ payload: incomingPayload }) => {
       const visualAlias = visualExecutionAliasesRef.current.get(incomingPayload.sessionId);
+      const incomingInstance = incomingPayload.instance ?? 'project';
+      const eventDirectoryForState = visualAlias?.sourceDirectory ?? incomingPayload.directory ?? (incomingInstance === 'project' ? projectRef.current : '');
+      const eventWorkspace = workspaceContextForDirectory(eventDirectoryForState, incomingInstance);
+      const coordinatedEvent = incomingInstance === 'personal' || eventWorkspace.projectId
+        ? taskCoordinator.recordRuntimeEvent(eventWorkspace, { ...incomingPayload, ...(visualAlias ? { directory: visualAlias.sourceDirectory } : {}) })
+        : null;
+      if (coordinatedEvent && ['completed', 'failed', 'interrupted', 'cancelled'].includes(coordinatedEvent.status)
+        && !taskCoordinator.isActiveFor(eventWorkspace)) {
+        const currentlyVisible = workspaceContextKey(workspaceContextForDirectory(projectRef.current, activeInstanceRef.current)) === workspaceContextKey(eventWorkspace)
+          && activeSessionRef.current === incomingPayload.sessionId;
+        if (!currentlyVisible && incomingPayload.directory) {
+          if (incomingInstance === 'personal') void openCode.personalUnwatchSession(incomingPayload.sessionId).catch(() => undefined);
+          else void openCode.unwatchSession(eventWorkspace.directory, incomingPayload.sessionId).catch(() => undefined);
+        }
+      }
       if (!visualAlias && (incomingPayload.instance ?? 'project') !== activeInstanceRef.current) return;
+      const eventForm = incomingPayload.form ? {
+        ...incomingPayload.form,
+        directory: incomingPayload.directory ?? projectRef.current,
+        conversationSessionID: visualAlias?.conversationSessionId ?? incomingPayload.sessionId,
+        conversationDirectory: visualAlias?.sourceDirectory ?? incomingPayload.directory ?? projectRef.current,
+      } : undefined;
       const payload: OpenCodeRuntimeEvent = visualAlias
-        ? { ...incomingPayload, sessionId: visualAlias.conversationSessionId, directory: visualAlias.sourceDirectory }
-        : incomingPayload;
-      const eventKey = `${payload.instance ?? 'project'}:${payload.eventId}`;
+        ? { ...incomingPayload, sessionId: visualAlias.conversationSessionId, directory: visualAlias.sourceDirectory, ...(eventForm ? { form: eventForm } : {}) }
+        : eventForm ? { ...incomingPayload, form: eventForm } : incomingPayload;
+      const eventKey = `${payload.instance ?? 'project'}:${normalizedDirectory(payload.directory ?? eventDirectoryForState)}:${payload.sessionId}:${payload.eventId}`;
       if (!rememberRuntimeEventRef.current(eventKey)) return;
       const eventInstance = payload.instance ?? 'project';
       const eventDirectory = payload.directory ?? (eventInstance === 'project' ? projectRef.current : '');
       const activityKey = sessionActivityKey(eventInstance, payload.sessionId, eventDirectory);
+      if (payload.eventType === 'session.form.created') {
+        resolvedQuestionFormsBySessionRef.current.delete(activityKey);
+      } else if (payload.eventType === 'session.form.replied' || payload.eventType === 'session.form.cancelled') {
+        resolvedQuestionFormsBySessionRef.current.add(activityKey);
+      }
       const eventMatchesActiveDirectory = eventInstance !== 'project'
         || !payload.directory
         || sessionActivityKey('project', payload.sessionId, payload.directory) === sessionActivityKey('project', activeSessionRef.current ?? '', projectRef.current);
@@ -554,7 +828,11 @@ function App() {
         && payload.taskProgressRequestId !== requestLifecycle.requestId
         && payload.requestId !== requestLifecycle.requestId
         && payload.eventTimestamp === undefined);
-      const staleRequestEvent = eventIsBeforeCurrentRequest || eventBelongsToOlderRequest || uncorrelatedTerminalEvent;
+      const coordinatedOperationTerminal = Boolean(coordinatedEvent
+        && ['completed', 'failed', 'interrupted', 'cancelled'].includes(coordinatedEvent.status));
+      const terminalAfterConfirmedOperation = coordinatedOperationTerminal && terminalRuntimeEvent;
+      const staleRequestEvent = eventIsBeforeCurrentRequest || eventBelongsToOlderRequest
+        || uncorrelatedTerminalEvent || terminalAfterConfirmedOperation;
       setLastEventBySession((current) => ({
         ...current,
         [activityKey]: { eventType: payload.eventType, timestamp: payload.eventTimestamp ?? Date.now() },
@@ -581,6 +859,7 @@ function App() {
           else {
             const personal = (payload.instance ?? 'project') === 'personal';
             void reconcileSessionAfterReconnect(payload.sessionId, personal, eventDirectory);
+            if (!personal && !visualAlias) void reconcilePendingQuestionForms(payload.sessionId, eventDirectory).catch(() => undefined);
           }
         }
       }
@@ -597,6 +876,9 @@ function App() {
           void refreshTaskConclusions(payload.sessionId, terminalInstance, eventDirectory).then(({ messages, activityHistory }) => {
             if (taskProgressRequestLifecycleRef.current.get(activityKey)?.startedAt !== lifecycleStartedAt) return;
             reconcileTaskProgressFromHistory(payload.sessionId, terminalInstance, messages, activityHistory, eventDirectory);
+            if (coordinatedEvent?.requestId) {
+              reconcileCoordinatedOperationFromHistory(eventWorkspace, payload.sessionId, coordinatedEvent.requestId, messages);
+            }
           }).catch(() => undefined);
         }
       }
@@ -629,7 +911,7 @@ function App() {
           }
         }
       }
-      if (!uncorrelatedTerminalEvent) {
+      if (!uncorrelatedTerminalEvent && !staleRequestEvent) {
         setTaskProgressBySession((current) => mergeTaskProgressBySession(current, activityKey, payload, payload.sessionId));
       }
       if (payload.textDelta && payload.assistantMessageId && payload.sessionId === activeSessionRef.current && eventMatchesActiveDirectory && !staleRequestEvent) {
@@ -659,6 +941,9 @@ function App() {
             .then(({ messages, activityHistory }) => {
               if (taskProgressRequestLifecycleRef.current.get(activityKey)?.startedAt !== lifecycleStartedAt) return;
               reconcileTaskProgressFromHistory(payload.sessionId, terminalInstance, messages, activityHistory, eventDirectory);
+              if (coordinatedEvent?.requestId) {
+                reconcileCoordinatedOperationFromHistory(eventWorkspace, payload.sessionId, coordinatedEvent.requestId, messages);
+              }
             })
             .catch(() => undefined);
         }
@@ -687,6 +972,9 @@ function App() {
             .then(({ messages, activityHistory }) => {
               if (taskProgressRequestLifecycleRef.current.get(activityKey)?.startedAt !== lifecycleStartedAt) return;
               reconcileTaskProgressFromHistory(payload.sessionId, terminalInstance, messages, activityHistory, eventDirectory);
+              if (coordinatedEvent?.requestId) {
+                reconcileCoordinatedOperationFromHistory(eventWorkspace, payload.sessionId, coordinatedEvent.requestId, messages);
+              }
             })
             .catch(() => undefined);
         }
@@ -712,6 +1000,16 @@ function App() {
         }
       }
     });
+    const taskOperationListener = listen<OperationReference>('normandy:task-operation-updated', ({ payload }) => {
+      if (!payload || typeof payload.operationId !== 'string' || typeof payload.directory !== 'string') return;
+      if (!taskCoordinator.mirrorNativeOperation(payload)) return;
+      const context = workspaceContextForDirectory(payload.directory, payload.instance);
+      const operation = workspaceStateStore.get(context).operations.find((item) => item.operationId === payload.operationId);
+      if (operation) presentCoordinatedOperation(context, operation);
+    });
+    void taskCoordinator.refreshNativeSnapshot().catch((reason: unknown) => {
+      if (!cancelled) setExecutionError(`Não foi possível sincronizar o coordenador nativo: ${friendlyError(reason)}`);
+    });
     const previewAcceptedListener = listen<{ submissionId: string; previewId: string; sessionId: string; executionDirectory: string; userMessageId: string }>('visual-preview-prompt-accepted', ({ payload }) => {
       if (!payload || typeof payload.submissionId !== 'string' || typeof payload.previewId !== 'string'
         || typeof payload.sessionId !== 'string' || typeof payload.executionDirectory !== 'string'
@@ -723,6 +1021,25 @@ function App() {
       pending.executionSessionId = payload.sessionId;
       const conversationSessionId = pending.sourceSessionId ?? payload.sessionId;
       pending.conversationSessionId = conversationSessionId;
+      const originContext = workspaceContextForDirectory(pending.sourceDirectory);
+      void taskCoordinator.attachSession(originContext, pending.operationId, conversationSessionId);
+      void taskCoordinator.associateRequest(originContext, pending.operationId, payload.userMessageId);
+      taskCoordinator.markMonitoringReady(originContext, pending.operationId);
+      const originWorkspace = workspaceStateStore.get(originContext);
+      workspaceStateStore.patchSession(originContext, conversationSessionId, {
+        messages: originWorkspace.sessionStates[conversationSessionId]?.messages.map((message) => message.id === pending.userMessageId
+          ? { ...message, id: payload.userMessageId, requestId: payload.userMessageId, sessionId: conversationSessionId, deliveryState: 'accepted' }
+          : message) ?? [],
+        sending: true,
+        canCancel: true,
+        executionStatus: 'running',
+      });
+      workspaceStateStore.patchWorkspace(originContext, {
+        selectedSessionId: conversationSessionId,
+        sessions: originWorkspace.sessions.some((session) => session.id === conversationSessionId)
+          ? originWorkspace.sessions
+          : [{ id: conversationSessionId, title: 'Tarefa Mudar visual' }, ...originWorkspace.sessions],
+      });
       visualExecutionAliasesRef.current.set(payload.sessionId, {
         conversationSessionId,
         sourceSessionId: pending.sourceSessionId,
@@ -771,29 +1088,42 @@ function App() {
       assetLinkError: string | null;
       record: VisualPreviewRecord | null;
     }>('visual-preview-execution-updated', ({ payload }) => {
-      if (!payload || typeof payload.conversationSessionId !== 'string' || typeof payload.directory !== 'string'
-        || normalizedDirectory(payload.directory) !== normalizedDirectory(projectRef.current)) return;
+      if (!payload || typeof payload.conversationSessionId !== 'string' || typeof payload.directory !== 'string') return;
       const pending = pendingVisualSubmissionRef.current;
       const conversationSessionId = payload.conversationSessionId;
-      const sourceDirectory = projectRef.current;
+      const sourceDirectory = payload.directory;
+      const originContext = workspaceContextForDirectory(sourceDirectory);
+      const originSession = workspaceStateStore.get(originContext).sessionStates[conversationSessionId] ?? emptyWorkspaceSessionState();
       if (payload.state === 'accepted') {
-        setVisualPreviewBusy(true);
-        setExecutionStatus('reconnecting');
-        if (payload.error) setExecutionError(`O pedido visual foi aceito e não foi repetido. ${payload.error}`);
+        workspaceStateStore.patchSession(originContext, conversationSessionId, {
+          sending: true, canCancel: true, executionStatus: 'reconnecting',
+          executionError: payload.error ? `O pedido visual foi aceito e não foi repetido. ${payload.error}` : null,
+        });
+        if (workspaceContextKey(workspaceContextForDirectory(projectRef.current)) === workspaceContextKey(originContext)) {
+          setVisualPreviewBusy(true);
+          setExecutionStatus('reconnecting');
+          if (payload.error) setExecutionError(`O pedido visual foi aceito e não foi repetido. ${payload.error}`);
+        }
         return;
       }
       if (pending?.previewId === payload.previewId && pending.conversationSessionId === conversationSessionId) {
         pending.complete();
         pendingVisualSubmissionRef.current = null;
       }
-      if (activeInstanceRef.current !== 'project' || activeSessionRef.current !== conversationSessionId) return;
+      const belongsToVisibleContext = activeInstanceRef.current === 'project'
+        && activeSessionRef.current === conversationSessionId
+        && workspaceContextKey(workspaceContextForDirectory(projectRef.current)) === workspaceContextKey(originContext);
       visualExecutionAliasesRef.current.delete(payload.executionSessionId);
-      setVisualPreviewBusy(false);
-      setSending(false);
-      setCanAbortSession(false);
       if (payload.state === 'failed' || !payload.record) {
-        setExecutionStatus('failed');
         const error = payload.error ?? 'O pedido foi aceito, mas o OpenCode não confirmou uma resposta final. O pedido não foi reenviado.';
+        workspaceStateStore.patchSession(originContext, conversationSessionId, { sending: false, canCancel: false, executionStatus: 'failed', executionError: error });
+        taskCoordinator.finishForRequest(originContext, payload.requestId, 'failed', error);
+        void openCode.visualPreviewUnwatchExecution(sourceDirectory, payload.previewId).catch(() => undefined);
+        if (!belongsToVisibleContext) return;
+        setVisualPreviewBusy(false);
+        setSending(false);
+        setCanAbortSession(false);
+        setExecutionStatus('failed');
         setExecutionError(error);
         if (pending?.conversationSessionId === conversationSessionId) {
           updateVisualPreviewActivity(conversationSessionId, pending.submissionId, 'failed', 'Mudar visual · execução falhou', error);
@@ -805,8 +1135,28 @@ function App() {
       }
       const record = payload.record;
       const reply = visualPreviewAssistantReply(record, conversationSessionId, new Date(record.generatedAt).toLocaleTimeString('pt-BR', { hour: '2-digit', minute: '2-digit' }), record.generatedAt);
+      const userMessage = [...originSession.messages].reverse().find((message) => message.role === 'user' && (message.requestId === payload.requestId || message.id === payload.requestId));
+      const storedReplies = reply ? upsertChatMessage(originSession.messages, reply) : originSession.messages;
+      const completedMessages = storedReplies.map((message) => message.role === 'user' && message.requestId === payload.requestId
+        ? { ...message, deliveryState: 'completed' as const }
+        : message);
+      const activity = visualPreviewActivity(conversationSessionId, payload.requestId, record.screenshotKind === 'real' && !record.screenshotError ? 'completed' : 'failed', 'Mudar visual · execução concluída', record.screenshotError ?? record.changesError ?? 'A resposta foi associada ao workspace de origem.');
+      workspaceStateStore.patchSession(originContext, conversationSessionId, {
+        messages: completedMessages,
+        sending: false,
+        canCancel: false,
+        executionStatus: 'completed',
+        executionError: payload.error ?? payload.assetLinkError ?? null,
+        activities: upsertVisualPreviewActivity(originSession.activities, activity),
+        visualPreviews: [...originSession.visualPreviews.filter((preview) => preview.previewId !== record.previewId), record],
+      });
+      taskCoordinator.finishForRequest(originContext, payload.requestId, 'completed', payload.error ?? payload.assetLinkError ?? null, record.assistantMessageId ?? null);
+      void openCode.visualPreviewUnwatchExecution(sourceDirectory, payload.previewId).catch(() => undefined);
+      if (!belongsToVisibleContext) return;
+      setVisualPreviewBusy(false);
+      setSending(false);
+      setCanAbortSession(false);
       if (reply) setMessages((current) => upsertChatMessage(current, reply));
-      const userMessage = [...messagesRef.current].reverse().find((message) => message.role === 'user' && message.sessionId === conversationSessionId);
       setMessages((current) => current.map((message) => message.role === 'user' && message.requestId === record.requestId
         ? { ...message, deliveryState: 'completed' }
         : message));
@@ -849,8 +1199,8 @@ function App() {
       );
     };
     window.addEventListener(ACTIVITY_STREAM_RECONNECT_EVENT, reconnectEventHandler);
-    eventListenerReadyRef.current = Promise.all([listener, previewAcceptedListener, previewExecutionListener]).then(([unlistenRuntime, unlistenPreview, unlistenExecution]) => {
-      if (cancelled) { unlistenRuntime(); unlistenPreview(); unlistenExecution(); }
+    eventListenerReadyRef.current = Promise.all([listener, taskOperationListener, previewAcceptedListener, previewExecutionListener]).then(([unlistenRuntime, unlistenTaskOperation, unlistenPreview, unlistenExecution]) => {
+      if (cancelled) { unlistenRuntime(); unlistenTaskOperation(); unlistenPreview(); unlistenExecution(); }
     }).catch((reason: unknown) => {
       if (!cancelled) setExecutionError(friendlyError(reason));
     });
@@ -858,6 +1208,7 @@ function App() {
       cancelled = true;
       window.removeEventListener(ACTIVITY_STREAM_RECONNECT_EVENT, reconnectEventHandler);
       void listener.then((unlisten) => unlisten());
+      void taskOperationListener.then((unlisten) => unlisten());
       void previewAcceptedListener.then((unlisten) => unlisten());
       void previewExecutionListener.then((unlisten) => unlisten());
     };
@@ -867,14 +1218,27 @@ function App() {
     if (!isTauri()) return [];
     try {
       const snapshot = await openCode.providerCatalog(directory);
+      const targetContext = directory ? workspaceContextForDirectory(directory) : null;
+      if (targetContext) {
+        const configuredDefault = snapshot.configured.default ?? null;
+        if (!Object.prototype.hasOwnProperty.call(workspaceDefaultModels, workspaceContextKey(targetContext))) {
+          workspaceStateStore.patchWorkspace(targetContext, { defaultModel: configuredDefault });
+          setWorkspaceDefaultModels((current) => ({ ...current, [workspaceContextKey(targetContext)]: configuredDefault }));
+        }
+      }
+      if (directory && normalizedDirectory(projectRef.current) !== normalizedDirectory(directory)) return snapshot.catalog.connected;
       setConnectedProviders(snapshot.catalog.connected);
       setProviderAuthMethods(snapshot.authMethods);
       setProviderAccounts(snapshot.accounts);
       setProviders(snapshot.catalog.all);
-      setDefaultModel((current) => current ?? snapshot.configured.default ?? null);
+      const contextModel = directory ? workspaceStateStore.get(workspaceContextForDirectory(directory)).defaultModel : null;
+      setDefaultModel(contextModel ?? defaultModel ?? snapshot.configured.default ?? null);
       return snapshot.catalog.connected;
     } catch (reason) { setError(friendlyError(reason)); throw reason; }
-  }, [project]);
+  }, [project, projectRegistrySnapshot, workspaceContext, workspaceDefaultModels, defaultModel]);
+  const refreshProvidersRef = useRef(refreshProviders);
+  refreshProvidersRef.current = refreshProviders;
+  const projectHealthCheckRef = useRef(createSingleFlightRequest<void>());
 
   const refreshPersonalImageGeneratorCatalog = useCallback(async () => {
     setPersonalImageGeneratorCatalog(null);
@@ -916,35 +1280,52 @@ function App() {
       registryModelIds: Object.keys(nvidiaRegistry?.models ?? {}),
       configuredModelIds: Object.keys(nvidiaConfigured?.models ?? {}),
     });
-    setPersonalConnection(catalog.connected.length > 0 ? 'connected' : 'disconnected');
     if (activePersonalSession) await openCode.personalWatchSession(activePersonalSession).catch(() => undefined);
     return catalog.connected;
   }, [refreshPersonalImageGeneratorCatalog]);
 
-  const checkPersonalConnection = useCallback(async () => {
+  const personalHealthCheckRef = useRef(createSingleFlightRequest<void>());
+  const checkPersonalConnection = useCallback(() => personalHealthCheckRef.current.run(async () => {
     if (!isTauri()) { setPersonalConnection('web_preview'); return; }
-    setPersonalConnection('checking');
+    setPersonalConnection((current) => current === 'connected' ? current : 'checking');
+    let health: OpenCodeHealth;
     try {
-      const health = await openCode.personalHealth();
-      setPersonalVersion(health.version);
-      setPersonalEndpoint(health.endpoint);
-      await refreshPersonalProviders();
-      setPersonalConnection('connected');
+      health = await openCode.personalHealth();
     } catch (reason) {
-      setPersonalConnection('error');
+      setPersonalConnection('disconnected');
       setError(friendlyError(reason));
+      return;
     }
-  }, [refreshPersonalProviders]);
+    setPersonalVersion((current) => current === health.version ? current : health.version);
+    setPersonalEndpoint((current) => current === health.endpoint ? current : health.endpoint);
+    setPersonalConnection((current) => current === (health.healthy ? 'connected' : 'error') ? current : health.healthy ? 'connected' : 'error');
+    if (!health.healthy) return;
+    try { await refreshPersonalProviders(); }
+    catch (reason) { setError(`OpenCode pessoal está conectado, mas o catálogo de provedores falhou: ${friendlyError(reason)}`); }
+  }), [refreshPersonalProviders]);
 
   const refreshPersonalSessions = useCallback(async () => {
     if (!isTauri()) return;
     const requestStartedAt = Date.now();
     try {
       const fetched = await openCode.personalSessions();
+      const personalContext: WorkspaceContext = { instance: 'personal', projectId: null, worktreeId: null, directory: '' };
+      const existing = workspaceStateStore.get(personalContext);
+      workspaceStateStore.patchWorkspace(personalContext, {
+        sessions: reconcileSessionsFromServer(fetched, existing.sessions, requestStartedAt, instructionContextKey(true, '', null)),
+      });
       if (activeInstanceRef.current !== 'personal') return;
       setPersonalSessions((current) => reconcileSessionsFromServer(fetched, current, requestStartedAt, instructionContextKey(true, '', null)));
     }
     catch (reason) {
+      const personalContext: WorkspaceContext = { instance: 'personal', projectId: null, worktreeId: null, directory: '' };
+      const existing = workspaceStateStore.get(personalContext);
+      workspaceStateStore.patchWorkspace(personalContext, {
+        sessions: existing.sessions.map((session) => {
+          const { active: _active, executionStatus: _status, executionObservedAt: _observed, executionEventTimestamp: _eventTimestamp, ...preserved } = session;
+          return preserved;
+        }),
+      });
       if (activeInstanceRef.current !== 'personal') return;
       setPersonalSessions((current) => current.map((session) => {
         const { active: _active, executionStatus: _status, executionObservedAt: _observed, executionEventTimestamp: _eventTimestamp, ...preserved } = session;
@@ -1320,27 +1701,61 @@ function App() {
     }
   }
 
-  const checkConnection = useCallback(async (showChecking = true, startIfMissing = true) => {
-    if (!isTauri()) {
-      setVersion(null);
-      setServerEndpoint(null);
-      setOtherOpenCodeInstance(false);
-      setConnection('web_preview');
-      setError('Prévia web: integração OpenCode e recursos nativos ficam disponíveis na janela Normandy Desktop.');
-      return;
-    }
-    if (showChecking) setConnection('checking');
-    setError(null);
-    try {
-      // Load and apply the saved preference before health can start the managed server.
-      const planningPreference = await openCode.structuredPlanningSettings();
-      setStructuredPlanning(planningPreference);
-      const health = await openCode.health(startIfMissing);
-      setVersion(health.version); setServerEndpoint(health.endpoint); setOtherOpenCodeInstance(health.otherInstanceDetected); setConnection(health.healthy ? 'connected' : 'error');
-      setStructuredPlanning(await openCode.structuredPlanningSettings());
-      await refreshProviders();
-    } catch (reason) { setServerEndpoint(null); setOtherOpenCodeInstance(false); setConnection('disconnected'); setError(friendlyError(reason)); }
-  }, [refreshProviders]);
+  const checkConnection = useCallback((showChecking = true, startIfMissing = true): Promise<void> => (
+    projectHealthCheckRef.current.run(async () => {
+      if (!isTauri()) {
+        setVersion(null);
+        setQuestionFormsSupported(questionFormPreviewRequested);
+        setServerEndpoint(null);
+        setOtherOpenCodeInstance(false);
+        setConnection((current) => current === 'web_preview' ? current : 'web_preview');
+        setError(questionFormPreviewRequested ? null : 'Prévia web: integração OpenCode e recursos nativos ficam disponíveis na janela Normandy Desktop.');
+        return;
+      }
+      if (showChecking) setConnection((current) => current === 'connected' ? 'connected' : 'checking');
+      setError(null);
+      try {
+        // Load and apply the saved preference before health can start the managed server.
+        const planningPreference = await openCode.structuredPlanningSettings();
+        setStructuredPlanning(planningPreference);
+      } catch (reason) {
+        setConnection((current) => current === 'error' ? current : 'error');
+        setError(`Não foi possível carregar a configuração local antes de verificar o OpenCode: ${friendlyError(reason)}`);
+        return;
+      }
+      let health: OpenCodeHealth;
+      try {
+        health = await openCode.health(startIfMissing);
+      } catch (reason) {
+        setServerEndpoint(null);
+        setOtherOpenCodeInstance(false);
+        setConnection((current) => current === 'disconnected' ? current : 'disconnected');
+        setError(friendlyError(reason));
+        return;
+      }
+      setVersion((current) => current === health.version ? current : health.version);
+      setQuestionFormsSupported((current) => current === health.formsSupported ? current : health.formsSupported);
+      setServerEndpoint((current) => current === health.endpoint ? current : health.endpoint);
+      setOtherOpenCodeInstance((current) => current === health.otherInstanceDetected ? current : health.otherInstanceDetected);
+      setConnection((current) => current === (health.healthy ? 'connected' : 'error') ? current : health.healthy ? 'connected' : 'error');
+      if (!health.healthy) {
+        setError('O servidor OpenCode respondeu, mas reportou estado não saudável.');
+        return;
+      }
+      try {
+        setStructuredPlanning(await openCode.structuredPlanningSettings());
+      } catch (reason) {
+        setError(`OpenCode está conectado, mas as preferências locais não puderam ser atualizadas: ${friendlyError(reason)}`);
+      }
+      try {
+        await refreshProvidersRef.current();
+      } catch (reason) {
+        // The health endpoint already confirmed API availability; a provider-catalog failure
+        // is reported separately and must not make the connection badge flap to disconnected.
+        setError(`OpenCode está conectado, mas o catálogo de provedores falhou: ${friendlyError(reason)}`);
+      }
+    })
+  ), []);
 
   const setStructuredPlanningPreference = useCallback(async (enabled: boolean) => {
     const settings = await openCode.setStructuredPlanningEnabled(enabled);
@@ -1360,6 +1775,14 @@ function App() {
         openCode.sessions(directory),
         openCode.visualPreviewSessions(directory).catch(() => []),
       ]);
+      const originContext = workspaceContextForDirectory(directory);
+      const existingState = workspaceStateStore.get(originContext);
+      const mergedSessions = reconcileSessionsFromServer(fetched, existingState.sessions, requestStartedAt, requestedContext);
+      const knownSessions = new Set(mergedSessions.map((session) => session.id));
+      workspaceStateStore.patchWorkspace(originContext, {
+        sessions: [...mergedSessions, ...visualReferences.filter((reference) => !knownSessions.has(reference.sessionId))
+          .map((reference) => ({ id: reference.sessionId, title: reference.title }))],
+      });
       if (activeInstanceRef.current !== 'project' || instructionContextKey(false, projectRef.current ?? '', null) !== requestedContext) return;
       setSessions((current) => {
         const reconciled = reconcileSessionsFromServer(fetched, current, requestStartedAt, requestedContext);
@@ -1376,21 +1799,11 @@ function App() {
       }));
       setError(friendlyError(reason));
     }
-  }, []);
+  }, [projectRegistrySnapshot, workspaceContext, project, personalMode]);
 
   useEffect(() => {
     if (isActivityVisualPreview || sessionMenuPreview || instructionsPreview || personalityPreview) return;
-    let checking = false;
-    let mounted = true;
-    const refreshHealth = async (showChecking: boolean) => {
-      if (checking || !mounted) return;
-      checking = true;
-      await checkConnection(showChecking, showChecking);
-      checking = false;
-    };
-    void refreshHealth(true);
-    const timer = window.setInterval(() => { void refreshHealth(false); }, 15000);
-    return () => { mounted = false; window.clearInterval(timer); };
+    return startHealthPolling(checkConnection);
   }, [checkConnection, isActivityVisualPreview]);
   useEffect(() => {
     if (personalMode || !project || connection !== 'connected') return;
@@ -1398,6 +1811,19 @@ function App() {
     const timer = window.setInterval(() => { void refreshSessions(project); }, 15_000);
     return () => window.clearInterval(timer);
   }, [project, connection, refreshSessions, personalMode, sessionStatusRefreshNonce]);
+  useEffect(() => {
+    if (!isTauri()) return;
+    let active = true;
+    const reconcile = () => {
+      if (active) void reconcileActiveChatOperationFromOpenCode();
+    };
+    reconcile();
+    const timer = window.setInterval(reconcile, 2_500);
+    return () => {
+      active = false;
+      window.clearInterval(timer);
+    };
+  }, []);
   useEffect(() => {
     if (!personalMode || !isTauri()) return;
     const timer = window.setInterval(() => { void refreshPersonalSessions(); }, 15_000);
@@ -1478,10 +1904,112 @@ function App() {
     }
   }, [project, personalMode]);
 
+  function projectSwitchBlockReason(): string | null {
+    if (projectFinishStageIsRunning()) return 'Aguarde a finalização de etapa terminar antes de trocar de projeto.';
+    const activeOperation = taskCoordinator.getActiveOperation();
+    const monitoredOperation = Boolean(activeOperation?.monitoringReady);
+    if (activeOperation && !monitoredOperation) return 'Aguarde o monitor independente da tarefa conectar ou reconciliar antes de trocar de projeto.';
+    if (!activeOperation && (sending || visualPreviewBusy || worktreeBlockingStatuses.includes(executionStatus)
+      || Boolean(activeProjectExecutionContext?.sessionId && isSessionRunning(activeProjectExecutionContext.sessionId))
+      || Boolean(visualPreviewState && !visualPreviewState.applied))) return 'Aguarde a execução atual terminar ou seu estado ser reconciliado antes de trocar de projeto.';
+    return null;
+  }
+
+  function applySelectedProject(snapshot: ProjectRegistrySnapshot, projectId: string | null, directory: string | null): void {
+    persistVisibleWorkspaceState();
+    setProjectRegistrySnapshot(snapshot);
+    setProjectRegistryError(null);
+    const currentProjectId = projectRegistrySnapshot?.selectedProjectId ?? null;
+    const currentDirectory = project;
+    if (currentProjectId === projectId && currentDirectory === directory && !personalMode) return;
+    if (sessionId) {
+      if (personalMode) void openCode.personalUnwatchSession(sessionId).catch(() => undefined);
+      else if (project) void openCode.unwatchSession(project, sessionId).catch(() => undefined);
+    }
+    activeSessionRef.current = null;
+    setSelectedWorktreeDirectory(null);
+    setProjectRoot(directory ?? '');
+    setPersonalMode(false);
+    setPreparedProjectVisualAnalysis(null);
+    setError(null);
+  }
+
+  function selectedDirectoryFor(snapshot: ProjectRegistrySnapshot, projectId: string): string | null {
+    const record = snapshot.projects.find((item) => item.id === projectId);
+    const availability = snapshot.availability.find((item) => item.projectId === projectId);
+    if (!record || !availability?.available) return null;
+    const selectedWorktree = record.worktrees.find((item) => item.id === record.selectedWorktreeId);
+    if (selectedWorktree && normalizedDirectory(selectedWorktree.directory) === normalizedDirectory(availability.directory)) return selectedWorktree.directory;
+    return availability.directory;
+  }
+
+  async function persistVisibleProjectSession(): Promise<void> {
+    const projectId = projectRegistrySnapshot?.selectedProjectId;
+    if (personalMode || !projectId || !sessionId || !isTauri()) return;
+    const worktreeId = projectRegistrySnapshot.projects.find((item) => item.id === projectId)?.selectedWorktreeId;
+    if (!worktreeId) throw new Error('A worktree ativa não está registrada no catálogo.');
+    const snapshot = await projectRegistry.setSession(projectId, worktreeId, sessionId);
+    setProjectRegistrySnapshot((current) => current ? {
+      ...current,
+      projects: current.projects.map((item) => item.id === projectId
+        ? snapshot.projects.find((saved) => saved.id === projectId) ?? item
+        : item),
+    } : snapshot);
+  }
+
+  async function selectProjectTab(projectId: string, action: 'select' | 'open' = 'select'): Promise<void> {
+    const blocked = projectSwitchBlockReason();
+    if (blocked) { setProjectRegistryError(blocked); return; }
+    setProjectRegistryBusy(true);
+    try {
+      await persistVisibleProjectSession();
+      const snapshot = action === 'open' ? await projectRegistry.open(projectId) : await projectRegistry.select(projectId);
+      const directory = selectedDirectoryFor(snapshot, projectId);
+      if (!directory) {
+        setProjectRegistrySnapshot(snapshot);
+        setProjectRegistryError('A pasta deste projeto não está disponível. Reassocie uma pasta existente antes de abri-lo.');
+        return;
+      }
+      applySelectedProject(snapshot, projectId, directory);
+    } catch (reason) { setProjectRegistryError(friendlyError(reason)); }
+    finally { setProjectRegistryBusy(false); }
+  }
+
+  async function closeProjectTab(projectId: string): Promise<void> {
+    const blocked = projectSwitchBlockReason();
+    if (blocked && projectRegistrySnapshot?.selectedProjectId === projectId) { setProjectRegistryError(blocked); return; }
+    setProjectRegistryBusy(true);
+    try {
+      if (projectRegistrySnapshot?.selectedProjectId === projectId) await persistVisibleProjectSession();
+      const snapshot = await projectRegistry.close(projectId);
+      const nextId = snapshot.selectedProjectId;
+      if (projectRegistrySnapshot?.selectedProjectId === projectId) {
+        applySelectedProject(snapshot, nextId, nextId ? selectedDirectoryFor(snapshot, nextId) : null);
+      } else {
+        setProjectRegistrySnapshot(snapshot);
+      }
+    } catch (reason) { setProjectRegistryError(friendlyError(reason)); }
+    finally { setProjectRegistryBusy(false); }
+  }
+
+  async function reassociateProject(projectId: string): Promise<void> {
+    const blocked = projectSwitchBlockReason();
+    if (blocked) { setProjectRegistryError(blocked); return; }
+    if (!isTauri()) return;
+    const selected = await open({ directory: true, multiple: false, title: 'Reassocie a pasta existente deste projeto' });
+    if (typeof selected !== 'string') return;
+    setProjectRegistryBusy(true);
+    try {
+      await persistVisibleProjectSession();
+      const snapshot = await projectRegistry.reassociate(projectId, selected);
+      applySelectedProject(snapshot, projectId, selectedDirectoryFor(snapshot, projectId));
+    } catch (reason) { setProjectRegistryError(friendlyError(reason)); }
+    finally { setProjectRegistryBusy(false); }
+  }
+
   async function chooseProject() {
-    if (projectFinishStageIsRunning()) { setError('Aguarde a finalização de etapa terminar antes de trocar de projeto.'); return; }
-    if (visualPreviewBusy) { setError('Aguarde a execução aceita de Mudar visual terminar ou reconciliar antes de trocar de projeto.'); return; }
-    if (sending) { setError('Aguarde a execução atual terminar ou cancele-a antes de trocar de projeto.'); return; }
+    const blocked = projectSwitchBlockReason();
+    if (blocked) { setProjectRegistryError(blocked); return; }
     if (!isTauri()) {
       setError('A seleção de pastas requer a janela nativa Normandy Desktop.');
       return;
@@ -1493,9 +2021,17 @@ function App() {
       ...(nativeTestProject ? { defaultPath: nativeTestProject } : {}),
     });
     if (typeof selected === 'string') {
-      if (sessionId) void openCode.unwatchSession(project, sessionId).catch(() => undefined);
-      activeSessionRef.current = null;
-      setProjectRoot(selected); setSelectedWorktreeDirectory(null); setSessions([]); setPersonalMode(false); setSessionId(null); setMessages([]); setExecutionStatus('idle'); setError(null);
+      const changedDuringPicker = projectSwitchBlockReason();
+      if (changedDuringPicker) { setProjectRegistryError(changedDuringPicker); return; }
+      setProjectRegistryBusy(true);
+      try {
+        await persistVisibleProjectSession();
+        const snapshot = await projectRegistry.register(selected);
+        const projectId = snapshot.selectedProjectId;
+        if (!projectId) throw new Error('O catálogo não selecionou o projeto cadastrado.');
+        applySelectedProject(snapshot, projectId, selectedDirectoryFor(snapshot, projectId) ?? selected);
+      } catch (reason) { setProjectRegistryError(friendlyError(reason)); }
+      finally { setProjectRegistryBusy(false); }
     }
   }
 
@@ -1504,9 +2040,14 @@ function App() {
     const switchProject = project;
     const stillCurrent = () => switchRevision === worktreeSwitchRevisionRef.current
       && projectRef.current === switchProject && !personalModeRef.current;
-    const runningStatuses: SessionExecutionStatus[] = ['preparing', 'checking_session', 'waiting_model', 'running', 'running_tool', 'testing', 'awaiting_authorization', 'processing', 'cancelling', 'reconnecting'];
+    const runningStatuses: SessionExecutionStatus[] = ['preparing', 'checking_session', 'waiting_model', 'running', 'running_tool', 'testing', 'awaiting_authorization', 'awaiting_input', 'processing', 'cancelling', 'reconnecting'];
     if (!isTauri() || personalMode || !projectRoot) throw new Error('A seleção de worktree requer um projeto aberto na janela desktop.');
-    if (projectFinishStageIsRunning() || sending || visualPreviewBusy || runningStatuses.includes(executionStatus) || (sessionId && isSessionRunning(sessionId)) || Boolean(visualPreviewState && !visualPreviewState.applied)) {
+    const activeOperation = taskCoordinator.getActiveOperation();
+    const monitorReady = Boolean(activeOperation?.monitoringReady);
+    if (projectFinishStageIsRunning()
+      || (activeOperation !== null && !monitorReady)
+      || (activeOperation === null && (sending || visualPreviewBusy || runningStatuses.includes(executionStatus) || (sessionId && isSessionRunning(sessionId))))
+      || Boolean(visualPreviewState && !visualPreviewState.applied && activeOperation === null)) {
       throw new Error('A troca de worktree está bloqueada enquanto há uma execução ou prévia visual pendente.');
     }
     const localServer = await projectEnvironment.devServerStatus(project);
@@ -1521,12 +2062,19 @@ function App() {
     if (trusted.current) return;
     const currentWorktree = refreshed.worktrees.find((item) => item.current);
     if (currentWorktree && !confirmWorktreeSwitch(currentWorktree, trusted, (message) => window.confirm(message))) return;
+    const registryProjectId = projectRegistrySnapshot?.selectedProjectId;
+    if (registryProjectId) {
+      persistVisibleWorkspaceState();
+      const registrySnapshot = await projectRegistry.register(trusted.projectDirectory);
+      if (registrySnapshot.selectedProjectId !== registryProjectId) throw new Error('A worktree não pôde ser vinculada sem ambiguidade ao projeto atual; nenhuma worktree foi trocada.');
+      setProjectRegistrySnapshot(registrySnapshot);
+    }
 
     const oldProject = project;
     const oldSession = sessionId;
     if (oldSession) await openCode.unwatchSession(oldProject, oldSession);
     if (!stillCurrent()) throw new Error('A seleção mudou antes de concluir a troca; a sessão atual foi preservada.');
-    if (oldProject) removeStoredVisualPreviewContext(oldProject, oldSession);
+    if (oldProject && (!oldSession || !taskCoordinator.protectsWatcher(workspaceContext, oldSession))) removeStoredVisualPreviewContext(oldProject, oldSession);
     activeSessionRef.current = null;
     setSelectedWorktreeDirectory(trusted.projectDirectory);
     setSessions([]);
@@ -1545,17 +2093,18 @@ function App() {
 
   function enterPersonalMode() {
     if (personalMode) return;
-    if (visualPreviewBusy) { setError('Aguarde a execução aceita de Mudar visual terminar ou reconciliar antes de trocar de modo.'); return; }
-    if (sending) { setError('Aguarde a execução atual terminar ou cancele-a antes de trocar de modo.'); return; }
-    if (sessionId) void (personalMode ? openCode.personalUnwatchSession(sessionId) : project ? openCode.unwatchSession(project, sessionId) : Promise.resolve()).catch(() => undefined);
+    const blocked = projectSwitchBlockReason();
+    if (blocked) { setProjectRegistryError(blocked); return; }
+    if (sessionId) {
+      void (personalMode ? openCode.personalUnwatchSession(sessionId) : project ? openCode.unwatchSession(project, sessionId) : Promise.resolve()).catch(() => undefined);
+    }
     activeSessionRef.current = null;
     setPersonalMode(true); setSessionId(null); setMessages([]); setExecutionStatus('idle'); setExecutionError(null); setError(null);
   }
 
   function enterProjectMode() {
-    if (projectFinishStageIsRunning()) { setError('Aguarde a finalização de etapa terminar antes de trocar de modo.'); return; }
-    if (visualPreviewBusy) { setError('Aguarde a execução aceita de Mudar visual terminar ou reconciliar antes de trocar de modo.'); return; }
-    if (sending) { setError('Aguarde a execução atual terminar ou cancele-a antes de trocar de modo.'); return; }
+    const blocked = projectSwitchBlockReason();
+    if (blocked) { setProjectRegistryError(blocked); return; }
     if (personalMode && sessionId) void openCode.personalUnwatchSession(sessionId).catch(() => undefined);
     activeSessionRef.current = null;
     setPersonalMode(false); setSessionId(null); setMessages([]); setExecutionStatus('idle'); setExecutionError(null); setError(null);
@@ -1570,21 +2119,19 @@ function App() {
       return;
     }
     if (section === 'project' && personalMode) {
-      if (sending || visualPreviewBusy || projectFinishStageIsRunning()) {
-        setError('Aguarde a operação atual terminar antes de abrir um workspace de projeto.');
+      const blocked = projectSwitchBlockReason();
+      if (blocked) {
+        setProjectRegistryError(blocked);
         return;
       }
       enterProjectMode();
     }
-    if (section === 'models3d' && personalMode && (sending || visualPreviewBusy || projectFinishStageIsRunning())) {
-      setError('Aguarde a operação atual terminar antes de abrir o Estúdio 3D.');
-      return;
-    }
     if (section === 'mirror') {
       if (settingsOpen) setSettingsOpen(false);
       if (!personalMode) {
-        if (sending || visualPreviewBusy || projectFinishStageIsRunning()) {
-          setError('Aguarde a operação atual terminar antes de abrir o Espelho Vivo.');
+        const blocked = projectSwitchBlockReason();
+        if (blocked) {
+          setProjectRegistryError(blocked);
           return;
         }
         enterPersonalMode();
@@ -1615,6 +2162,150 @@ function App() {
     setSettingsOpen(false);
     setActiveSection('chat');
     setPersonalityOpen(true);
+  }
+
+  async function reconcilePendingQuestionForms(targetSessionId: string, directory: string) {
+    if (!isTauri() || !questionFormsSupportedRef.current || !directory) return;
+    const key = sessionActivityKey('project', targetSessionId, directory);
+    const forms = (await openCode.pendingForms(directory, targetSessionId)).map((form) => ({
+      ...form,
+      conversationSessionID: targetSessionId,
+      conversationDirectory: directory,
+    }));
+    if (activeInstanceRef.current !== 'project' || activeSessionRef.current !== targetSessionId
+      || normalizedDirectory(projectRef.current) !== normalizedDirectory(directory)) return;
+    const pendingIds = new Set(forms.map((form) => form.id));
+    if (forms.length > 0) resolvedQuestionFormsBySessionRef.current.delete(key);
+    setActivitiesBySession((current) => {
+      let next = current[key] ?? [];
+      for (const form of forms) {
+        next = mergeSessionActivity(next, {
+          instance: 'project',
+          sessionId: targetSessionId,
+          eventId: `form-recovered:${form.id}`,
+          eventType: 'session.form.created',
+          activityId: `form:${form.id}`,
+          activityKind: 'tool',
+          activityStatus: 'waiting',
+          title: form.title,
+          tool: 'question',
+          formId: form.id,
+          form,
+        }, targetSessionId);
+      }
+      next = next.map((activity) => activity.tool === 'question' && activity.formId
+        && activity.status === 'waiting' && !pendingIds.has(activity.formId)
+        ? { ...activity, form: undefined, status: 'interrupted', title: 'Pergunta encerrada durante a reconexão', updatedAt: Date.now() }
+        : activity);
+      return { ...current, [key]: next };
+    });
+  }
+
+  async function replyToQuestionForm(form: OpenCodePendingForm, answer: OpenCodeFormAnswer) {
+    const targetSessionId = form.conversationSessionID ?? activeSessionRef.current;
+    const sessionDirectory = form.directory ?? projectRef.current;
+    const conversationDirectory = form.conversationDirectory ?? projectRef.current;
+    const sessionForRequest = form.sessionID;
+    if (questionFormPreviewRequested && targetSessionId) {
+      const key = sessionActivityKey('project', targetSessionId, conversationDirectory);
+      resolvedQuestionFormsBySessionRef.current.add(key);
+      setActivitiesBySession((current) => ({
+        ...current,
+        [key]: mergeSessionActivity(current[key] ?? [], {
+          instance: 'project', sessionId: targetSessionId, eventId: `preview-form-replied:${Date.now()}`,
+          eventType: 'session.form.replied', activityId: `form:${form.id}`, activityKind: 'tool',
+          activityStatus: 'completed', title: 'Prévia · resposta selecionada', tool: 'question', formId: form.id,
+        }, targetSessionId),
+      }));
+      setExecutionStatus('completed');
+      void answer;
+      return;
+    }
+    if (!questionFormsSupportedRef.current || activeInstanceRef.current !== 'project' || !targetSessionId
+      || !sessionForRequest || !sessionDirectory || !conversationDirectory) {
+      throw new Error('A sessão atual não oferece o protocolo Forms necessário para responder esta pergunta.');
+    }
+    if (activeSessionRef.current !== targetSessionId
+      || normalizedDirectory(projectRef.current) !== normalizedDirectory(conversationDirectory)) {
+      throw new Error('Esta pergunta pertence a outra sessão ou worktree. Reabra a sessão que a gerou antes de responder.');
+    }
+    if (questionFormRequestsRef.current.has(form.id)) return;
+    questionFormRequestsRef.current.add(form.id);
+    try {
+      const result = await openCode.replyToForm(sessionDirectory, sessionForRequest, form.id, answer);
+      if (activeSessionRef.current !== targetSessionId || activeInstanceRef.current !== 'project'
+        || normalizedDirectory(projectRef.current) !== normalizedDirectory(conversationDirectory)) return;
+      const key = sessionActivityKey('project', targetSessionId, conversationDirectory);
+      resolvedQuestionFormsBySessionRef.current.add(key);
+      setActivitiesBySession((current) => ({
+        ...current,
+        [key]: mergeSessionActivity(current[key] ?? [], {
+          instance: 'project', sessionId: targetSessionId, directory: conversationDirectory,
+          eventId: `form-replied-ui:${form.id}:${Date.now()}`,
+          eventType: 'session.form.replied', activityId: `form:${form.id}`,
+          activityKind: 'tool', activityStatus: 'completed',
+          title: 'Pergunta respondida · execução retomada', tool: 'question', formId: form.id,
+        }, targetSessionId),
+      }));
+      setExecutionStatus('processing');
+      setExecutionError(null);
+      setCanAbortSession(true);
+      if (result !== 'answered') throw new Error('O OpenCode não confirmou a resposta ao formulário.');
+    } finally {
+      questionFormRequestsRef.current.delete(form.id);
+    }
+  }
+
+  async function cancelQuestionForm(form: OpenCodePendingForm) {
+    const targetSessionId = form.conversationSessionID ?? activeSessionRef.current;
+    const sessionDirectory = form.directory ?? projectRef.current;
+    const conversationDirectory = form.conversationDirectory ?? projectRef.current;
+    const sessionForRequest = form.sessionID;
+    if (questionFormPreviewRequested && targetSessionId) {
+      const key = sessionActivityKey('project', targetSessionId, conversationDirectory);
+      setActivitiesBySession((current) => ({
+        ...current,
+        [key]: mergeSessionActivity(current[key] ?? [], {
+          instance: 'project', sessionId: targetSessionId, eventId: `preview-form-cancelled:${Date.now()}`,
+          eventType: 'session.form.cancelled', activityId: `form:${form.id}`, activityKind: 'tool',
+          activityStatus: 'cancelled', title: 'Prévia · pergunta cancelada', tool: 'question', formId: form.id,
+        }, targetSessionId),
+      }));
+      setExecutionStatus('interrupted');
+      return;
+    }
+    if (!questionFormsSupportedRef.current || activeInstanceRef.current !== 'project' || !targetSessionId
+      || !sessionForRequest || !sessionDirectory || !conversationDirectory) {
+      throw new Error('A sessão atual não oferece o protocolo Forms necessário para cancelar esta pergunta.');
+    }
+    if (activeSessionRef.current !== targetSessionId
+      || normalizedDirectory(projectRef.current) !== normalizedDirectory(conversationDirectory)) {
+      throw new Error('Esta pergunta pertence a outra sessão ou worktree. Reabra a sessão que a gerou antes de cancelar.');
+    }
+    if (questionFormRequestsRef.current.has(form.id)) return;
+    questionFormRequestsRef.current.add(form.id);
+    try {
+      const result = await openCode.cancelForm(sessionDirectory, sessionForRequest, form.id);
+      if (activeSessionRef.current !== targetSessionId || activeInstanceRef.current !== 'project'
+        || normalizedDirectory(projectRef.current) !== normalizedDirectory(conversationDirectory)) return;
+      const key = sessionActivityKey('project', targetSessionId, conversationDirectory);
+      setActivitiesBySession((current) => ({
+        ...current,
+        [key]: mergeSessionActivity(current[key] ?? [], {
+          instance: 'project', sessionId: targetSessionId, directory: conversationDirectory,
+          eventId: `form-cancelled-ui:${form.id}:${Date.now()}`,
+          eventType: 'session.form.cancelled', activityId: `form:${form.id}`,
+          activityKind: 'tool', activityStatus: 'cancelled',
+          title: 'Pergunta cancelada', tool: 'question', formId: form.id,
+        }, targetSessionId),
+      }));
+      setExecutionStatus('processing');
+      setCanAbortSession(true);
+      setExecutionError(null);
+      if (result !== 'cancelled') throw new Error('O OpenCode não confirmou o cancelamento do formulário.');
+    } finally {
+      questionFormRequestsRef.current.delete(form.id);
+    }
   }
 
   async function refreshTaskConclusions(targetSessionId: string, personal: boolean, directory: string): Promise<{ messages: unknown[]; activityHistory: OpenCodeRuntimeEvent[] }> {
@@ -1703,6 +2394,178 @@ function App() {
       const recovered = replayTaskProgressForRequest(continuation ?? inMemory, activityHistory, targetSessionId, requestId, user.timestamp, user.text, outcome, taskStartedAt, terminalAt);
       return { ...current, [key]: recovered };
     });
+  }
+
+  function reconcileCoordinatedOperationFromHistory(
+    context: WorkspaceContext,
+    targetSessionId: string,
+    requestId: string,
+    history: readonly unknown[],
+  ): 'succeeded' | 'failed' | 'interrupted' | undefined {
+    const operation = taskCoordinator.getOperationForSession(context, targetSessionId, requestId);
+    if (!operation || operation.requestId !== requestId || operation.sessionId !== targetSessionId
+      || workspaceContextKey(context) !== workspaceContextKey({
+        instance: operation.instance,
+        projectId: operation.projectId,
+        worktreeId: operation.worktreeId,
+        directory: operation.directory,
+      }) || reconciledUnconfirmedOperationsRef.current.has(operation.operationId)) return undefined;
+    const latestSessionOperation = workspaceStateStore.get(context).operations
+      .filter((candidate) => candidate.sessionId === targetSessionId)
+      .sort((left, right) => right.startedAt - left.startedAt)[0];
+    if (latestSessionOperation?.operationId !== operation.operationId) return undefined;
+
+    const outcome = taskProgressOutcomeFromHistory(history, targetSessionId, requestId);
+    if (!outcome) return undefined;
+    const terminalStatus: OperationReference['status'] = outcome === 'succeeded' ? 'completed'
+      : outcome === 'interrupted' ? 'interrupted' : 'failed';
+    if (['completed', 'failed', 'interrupted', 'cancelled'].includes(operation.status)
+      && operation.status !== terminalStatus) return undefined;
+
+    reconciledUnconfirmedOperationsRef.current.add(operation.operationId);
+    try {
+      if (!['completed', 'failed', 'interrupted', 'cancelled'].includes(operation.status)) {
+        taskCoordinator.finishForRequest(
+          context,
+          requestId,
+          terminalStatus,
+          terminalStatus === 'failed' ? 'O histórico do OpenCode confirmou a falha desta operação.' : null,
+          operation.result?.assistantMessageId ?? null,
+        );
+      }
+      const current = workspaceStateStore.get(context).sessionStates[targetSessionId] ?? emptyWorkspaceSessionState();
+      const messages = reconcileConversationHistory(current.messages, chatMessagesFromHistory(history, targetSessionId, true));
+      const error = terminalStatus === 'failed'
+        ? operation.error ?? 'O histórico do OpenCode confirmou a falha desta operação.'
+        : terminalStatus === 'interrupted' ? operation.error ?? 'O histórico do OpenCode confirmou a interrupção desta operação.' : null;
+      workspaceStateStore.patchSession(context, targetSessionId, {
+        messages,
+        sending: false,
+        canCancel: false,
+        cancelRequested: false,
+        executionStatus: terminalStatus,
+        executionError: error,
+        error: terminalStatus === 'failed' || terminalStatus === 'interrupted' ? error : null,
+      });
+      releaseTerminalOperationTracking(operation);
+      const visibleContext = workspaceContextForDirectory(projectRef.current, activeInstanceRef.current);
+      if (activeSessionRef.current === targetSessionId
+        && activeInstanceRef.current === operation.instance
+        && workspaceContextKey(visibleContext) === workspaceContextKey(context)) {
+        setMessages((currentMessages) => reconcileConversationHistory(currentMessages, messages));
+        setExecutionStatus(terminalStatus);
+        setExecutionError(error);
+        setError(terminalStatus === 'failed' || terminalStatus === 'interrupted' ? error : null);
+        setSending(false);
+        setCanAbortSession(false);
+      }
+      return outcome;
+    } finally {
+      reconciledUnconfirmedOperationsRef.current.delete(operation.operationId);
+    }
+  }
+
+  function releaseTerminalOperationTracking(operation: OperationReference): void {
+    if (!operation.sessionId || !['completed', 'failed', 'interrupted', 'cancelled'].includes(operation.status)) return;
+    activeOperationReleasesRef.current.get(operation.operationId)?.();
+    inFlightSessionsRef.current.delete(operation.sessionId);
+    cancelRequestedSessionsRef.current.delete(operation.sessionId);
+    const pending = pendingChatSubmissionRef.current;
+    if (pending?.sessionId === operation.sessionId) {
+      pending.acknowledge();
+      pendingChatSubmissionRef.current = null;
+    }
+  }
+
+  function presentCoordinatedOperation(context: WorkspaceContext, operation: OperationReference): void {
+    if (!operation.sessionId) return;
+    const latestOperation = workspaceStateStore.get(context).operations
+      .filter((candidate) => candidate.sessionId === operation.sessionId)
+      .sort((left, right) => right.startedAt - left.startedAt)[0];
+    if (latestOperation?.operationId !== operation.operationId) return;
+    releaseTerminalOperationTracking(operation);
+    const status: SessionExecutionStatus = operation.status === 'unconfirmed' ? 'reconnecting' : operation.status;
+    const terminal = ['completed', 'failed', 'interrupted', 'cancelled'].includes(operation.status);
+    const error = operation.status === 'failed' || operation.status === 'interrupted' ? operation.error : null;
+    workspaceStateStore.patchSession(context, operation.sessionId, {
+      executionStatus: status,
+      executionError: error,
+      error,
+      ...(terminal ? { sending: false, canCancel: false, cancelRequested: false } : {}),
+      ...(operation.status === 'unconfirmed' ? { canCancel: true } : {}),
+    });
+    const visibleContext = workspaceContextForDirectory(projectRef.current, activeInstanceRef.current);
+    if (activeSessionRef.current !== operation.sessionId || activeInstanceRef.current !== operation.instance
+      || workspaceContextKey(visibleContext) !== workspaceContextKey(context)) return;
+    setExecutionStatus(status);
+    setExecutionError(error);
+    setError(error);
+    if (terminal) {
+      setSending(false);
+      setCanAbortSession(false);
+    } else if (operation.status === 'unconfirmed') {
+      setCanAbortSession(true);
+    }
+  }
+
+  async function reconcileActiveChatOperationFromOpenCode(): Promise<void> {
+    const operation = taskCoordinator.getActiveOperation();
+    if (!operation?.sessionId || !operation.requestId || operation.kind !== 'chat'
+      || operationHistoryChecksInFlightRef.current.has(operation.operationId)) return;
+    operationHistoryChecksInFlightRef.current.add(operation.operationId);
+    const context: WorkspaceContext = {
+      instance: operation.instance,
+      projectId: operation.projectId,
+      worktreeId: operation.worktreeId,
+      directory: operation.directory,
+    };
+    try {
+      const sessionActive = operation.instance === 'personal'
+        ? await openCode.personalSessionIsActive(operation.sessionId)
+        : await openCode.sessionIsActive(operation.directory, operation.sessionId);
+      if (sessionActive) return;
+      const refreshed = await refreshTaskConclusions(
+        operation.sessionId,
+        operation.instance === 'personal',
+        operation.directory,
+      );
+      reconcileTaskProgressFromHistory(
+        operation.sessionId,
+        operation.instance === 'personal',
+        refreshed.messages,
+        refreshed.activityHistory,
+        operation.directory,
+      );
+      const outcome = reconcileCoordinatedOperationFromHistory(
+        context,
+        operation.sessionId,
+        operation.requestId,
+        refreshed.messages,
+      );
+      if (!outcome) {
+        const current = taskCoordinator.getOperation(context, operation.operationId);
+        if (current && !['completed', 'failed', 'interrupted', 'cancelled'].includes(current.status)) {
+          taskCoordinator.markStatus(
+            context,
+            operation.operationId,
+            'unconfirmed',
+            'O OpenCode informa que a sessão está inativa, mas o histórico ainda não confirma o resultado desta operação. Nenhum prompt foi reenviado.',
+          );
+        }
+      }
+    } catch (reason) {
+      const current = taskCoordinator.getOperation(context, operation.operationId);
+      if (current && !['completed', 'failed', 'interrupted', 'cancelled'].includes(current.status)) {
+        taskCoordinator.markStatus(
+          context,
+          operation.operationId,
+          'unconfirmed',
+          `Não foi possível reconciliar o resultado da operação com o OpenCode: ${friendlyError(reason)}`,
+        );
+      }
+    } finally {
+      operationHistoryChecksInFlightRef.current.delete(operation.operationId);
+    }
   }
 
   async function refreshInstructionContext(targetSessionId: string | null, personal: boolean, directory: string, observedAgent?: ReturnType<typeof instructionAgentEvidenceFromHistory>): Promise<void> {
@@ -1823,13 +2686,34 @@ function App() {
 
   async function loadSession(id: string) {
     if (!isTauri()) return;
-    if (visualPreviewBusy && activeSessionRef.current !== id) { setError('Aguarde a execução visual aceita terminar ou reconciliar antes de trocar de sessão.'); return; }
-    if (sending && activeSessionRef.current !== id) { setError('Aguarde a execução atual terminar ou cancele-a antes de trocar de sessão.'); return; }
     const loadingInstance = personalMode ? 'personal' : 'project';
     const loadingProject = project;
+    const loadingWorkspace = { ...workspaceContext };
+    const loadingWorkspaceKey = workspaceContextKey(loadingWorkspace);
+    const contextStillCurrent = () => activeInstanceRef.current === loadingInstance
+      && (loadingInstance === 'personal' || projectRef.current === loadingProject)
+      && workspaceContextKey(workspaceContext) === loadingWorkspaceKey;
+    try {
+      const sessionCatalog = personalMode
+        ? await openCode.personalSessions()
+        : await openCode.sessions(loadingProject);
+      if (!contextStillCurrent()) return;
+      if (!sessionCatalog.some((session) => session.id === id)) {
+        setExecutionError('Esta sessão não pertence ao projeto/worktree ativa; seu histórico não foi carregado neste contexto.');
+        return;
+      }
+    } catch (reason) {
+      if (contextStillCurrent()) setExecutionError(`Não foi possível validar a sessão dentro do projeto/worktree ativa; o contexto visível foi preservado. ${friendlyError(reason)}`);
+      return;
+    }
+    const activeOperation = taskCoordinator.getActiveOperation();
+    const monitoredOperation = Boolean(activeOperation?.monitoringReady);
+    if (visualPreviewBusy && !monitoredOperation && activeSessionRef.current !== id) { setError('Aguarde a execução visual conectar seu monitor antes de trocar de sessão.'); return; }
+    if (sending && !monitoredOperation && activeSessionRef.current !== id) { setError('Aguarde a execução conectar seu monitor antes de trocar de sessão.'); return; }
     const stillLoadingSelection = () => activeSessionRef.current === id
       && activeInstanceRef.current === loadingInstance
-      && (personalMode || projectRef.current === loadingProject);
+      && (personalMode || projectRef.current === loadingProject)
+      && workspaceContextKey(workspaceContext) === loadingWorkspaceKey;
     const previousSessionId = activeSessionRef.current;
     const previousInstance = activeInstanceRef.current;
     const previousDirectory = projectRef.current;
@@ -1840,6 +2724,8 @@ function App() {
       if (previousInstance === 'personal') void openCode.personalUnwatchSession(previousSessionId).catch(() => undefined);
       else if (previousDirectory) void openCode.unwatchSession(previousDirectory, previousSessionId).catch(() => undefined);
     }
+    persistVisibleWorkspaceState();
+    workspaceStateStore.patchWorkspace(loadingWorkspace, { selectedSessionId: id });
     activeSessionRef.current = id;
     activeInstanceRef.current = personalMode ? 'personal' : 'project';
     setSessionId(id);
@@ -1863,8 +2749,35 @@ function App() {
           return [];
         }),
       ]);
-      if (!stillLoadingSelection()) return;
       const visualMessages = await visualPreviewMessagesFromHistory(visualConversations);
+      const recoveredMessages = reconcileConversationHistory(
+        chatMessagesFromHistory(history, id, sessionActive !== true),
+        visualMessages,
+      );
+      const priorStoredSession = workspaceStateStore.get(loadingWorkspace).sessionStates[id];
+      const storedActivities = activityHistory.reduce<SessionActivity[]>((items, event) => mergeSessionActivity(items, event, id), priorStoredSession?.activities ?? []);
+      const modelHistory = [...history].reverse().find((entry) => {
+        if (!entry || typeof entry !== 'object') return false;
+        const model = (entry as { info?: { model?: { providerID?: string; modelID?: string } } }).info?.model;
+        return Boolean(model?.providerID && model.modelID);
+      }) as { info?: { model?: { providerID?: string; modelID?: string; variant?: string } } } | undefined;
+      const restoredHistoricalModel = modelHistory?.info?.model;
+      const restoredAgentId = instructionAgentEvidenceFromHistory(history, id).agentId;
+      workspaceStateStore.patchSession(loadingWorkspace, id, {
+        messages: reconcileConversationHistory(priorStoredSession?.messages ?? [], recoveredMessages),
+        activities: storedActivities,
+        agentId: restoredAgentId,
+        events: [...(priorStoredSession?.events ?? []), ...activityHistory.filter((event) => !priorStoredSession?.events.some((stored) => stored.eventId === event.eventId))].slice(-2_000),
+        ...(restoredHistoricalModel?.providerID && restoredHistoricalModel.modelID
+          ? { selectedModel: { providerID: restoredHistoricalModel.providerID, modelID: restoredHistoricalModel.modelID, ...(restoredHistoricalModel.variant ? { variant: restoredHistoricalModel.variant } : {}) } }
+          : {}),
+        executionStatus: sessionActive === true ? 'running' : sessionActive === null ? 'checking_session' : 'idle',
+      });
+      const updatedSessions = personalMode
+        ? updateSessionActiveFromQuery(workspaceStateStore.get(loadingWorkspace).sessions, id, sessionActive, sessionStatusCheckedAt)
+        : updateSessionActiveFromQuery(workspaceStateStore.get(loadingWorkspace).sessions, id, sessionActive, sessionStatusCheckedAt);
+      workspaceStateStore.patchWorkspace(loadingWorkspace, { sessions: updatedSessions, selectedSessionId: id });
+      if (!stillLoadingSelection()) return;
       if (!stillLoadingSelection()) return;
       const activeVisualConversations = visualConversations.filter((conversation) => conversation.active === true);
       const unconfirmedVisualConversations = visualConversations.filter((conversation) => conversation.active === null && conversation.state === 'accepted');
@@ -1924,8 +2837,19 @@ function App() {
           .catch(() => []),
         (personalMode ? openCode.personalActivityDismissals(id) : openCode.activityDismissals(project, id)).catch(() => []),
       ]);
-      if (!stillLoadingSelection()) return;
       const activityKey = sessionActivityKey(personalMode ? 'personal' : 'project', id, project);
+      const storedWorkspace = workspaceStateStore.get(loadingWorkspace);
+      const storedSession = storedWorkspace.sessionStates[id];
+      const loadedActivities = activityHistory.reduce<SessionActivity[]>((items, event) => mergeSessionActivity(items, event, id), storedSession?.activities ?? []);
+      workspaceStateStore.patchSession(loadingWorkspace, id, {
+        activities: loadedActivities,
+        events: [...(storedSession?.events ?? []), ...activityHistory.filter((event) => !storedSession?.events.some((existing) => existing.eventId === event.eventId))].slice(-2_000),
+      });
+      workspaceStateStore.patchWorkspace(loadingWorkspace, {
+        sessions: updateSessionActiveFromQuery(storedWorkspace.sessions, id, sessionActive, sessionStatusCheckedAt),
+        selectedSessionId: id,
+      });
+      if (!stillLoadingSelection()) return;
       setActivityDismissalsBySession((current) => ({ ...current, [activityKey]: activityDismissals }));
       const lastModelMessage = [...history].reverse().find((entry) => {
         if (!entry || typeof entry !== 'object') return false;
@@ -1936,7 +2860,10 @@ function App() {
       if (restoredModel?.providerID && restoredModel.modelID) {
         const selection = { providerID: restoredModel.providerID, modelID: restoredModel.modelID, ...(restoredModel.variant ? { variant: restoredModel.variant } : {}) };
         if (personalMode) setPersonalSelectedModels((current) => ({ ...current, [id]: selection }));
-        else setSelectedModels((current) => ({ ...current, [id]: selection }));
+        else {
+          workspaceStateStore.patchSession(loadingWorkspace, id, { selectedModel: selection });
+          setSelectedModels((current) => ({ ...current, [workspaceSessionKey(loadingWorkspace, id)]: selection }));
+        }
       }
        const loaded = chatMessagesFromHistory(history, id, sessionActive !== true);
        const recoveredConversation = reconcileConversationHistory(loaded, visualMessages);
@@ -1960,9 +2887,36 @@ function App() {
         startedAt: latestUser.timestamp,
       });
       else taskProgressRequestLifecycleRef.current.delete(activityKey);
-      const durableTaskOutcome = latestUser.id ? taskProgressOutcomeFromHistory(history, id, latestUser.id) : undefined;
-      const terminalTaskTimestamp = latestUser.id ? taskProgressTerminalTimestampFromHistory(history, id, latestUser.id) : undefined;
-      const catalogOutcome = (personalMode ? personalSessions : sessions).find((item) => item.id === id)?.outcome;
+        const durableTaskOutcome = latestUser.id ? taskProgressOutcomeFromHistory(history, id, latestUser.id) : undefined;
+        const terminalTaskTimestamp = latestUser.id ? taskProgressTerminalTimestampFromHistory(history, id, latestUser.id) : undefined;
+        if (latestUser.id && durableTaskOutcome) {
+          let operation = taskCoordinator.getOperationForSession(loadingWorkspace, id, latestUser.id);
+          if (!operation) {
+            const activeSessionOperation = taskCoordinator.getOperationForSession(loadingWorkspace, id);
+            if (activeSessionOperation && !activeSessionOperation.requestId
+              && latestUser.timestamp >= activeSessionOperation.startedAt) {
+              await taskCoordinator.associateRequest(loadingWorkspace, activeSessionOperation.operationId, latestUser.id);
+              operation = { ...activeSessionOperation, requestId: latestUser.id };
+            }
+          }
+          if (operation) {
+            const terminalStatus = durableTaskOutcome === 'succeeded' ? 'completed'
+              : durableTaskOutcome === 'interrupted' ? 'interrupted' : 'failed';
+           taskCoordinator.finishForRequest(
+             loadingWorkspace,
+             latestUser.id,
+             terminalStatus,
+             terminalStatus === 'failed' ? 'O histórico do OpenCode confirmou a falha desta operação.' : null,
+           );
+          }
+        } else if (latestUser.id && sessionActive === false) {
+          const operation = taskCoordinator.getOperationForSession(loadingWorkspace, id, latestUser.id);
+          if (operation && !['completed', 'failed', 'interrupted', 'cancelled'].includes(operation.status)) {
+            taskCoordinator.markStatus(loadingWorkspace, operation.operationId, 'unconfirmed',
+              'A sessão está inativa, mas o histórico não confirmou um resultado terminal para esta operação.');
+         }
+       }
+       const catalogOutcome = (personalMode ? personalSessions : sessions).find((item) => item.id === id)?.outcome;
       const sessionOutcome = durableTaskOutcome ?? (sessionActive === false ? catalogOutcome : undefined);
       const finalReport = latestAssistantMessage(history, latestUser.timestamp, latestUser.id);
       const effectiveOutcome = sessionActive === true ? undefined : sessionOutcome ?? (sessionActive === false ? 'inactive' : undefined);
@@ -2019,8 +2973,40 @@ function App() {
        }
        if (personalMode) await openCode.personalWatchSession(id);
        else if (!visualOnlySession) await openCode.watchSession(project, id);
-    } catch (reason) { if (stillLoadingSelection()) setExecutionError(friendlyError(reason)); }
-  }
+     } catch (reason) { if (stillLoadingSelection()) setExecutionError(friendlyError(reason)); }
+   }
+
+  useEffect(() => {
+    if (!isTauri() || personalMode || !project || connection !== 'connected' || !projectRegistrySnapshot?.selectedProjectId) return;
+    const projectId = projectRegistrySnapshot.selectedProjectId;
+    if (!projectRegistrySnapshot.openProjectIds.includes(projectId)) return;
+    const record = projectRegistrySnapshot.projects.find((item) => item.id === projectId);
+    const savedSessionId = record?.worktrees.find((worktree) => worktree.id === record.selectedWorktreeId)?.selectedSessionId;
+    if (!savedSessionId || sessionId === savedSessionId) return;
+    const key = `${projectId}:${savedSessionId}`;
+    if (restoredProjectSessionsRef.current.has(key)) return;
+    const directory = selectedDirectoryFor(projectRegistrySnapshot, projectId);
+    if (!directory || normalizedDirectory(directory) !== normalizedDirectory(project)) return;
+    restoredProjectSessionsRef.current.add(key);
+    void loadSession(savedSessionId);
+  }, [connection, personalMode, project, projectRegistrySnapshot, sessionId]);
+
+  useEffect(() => {
+    const projectId = projectRegistrySnapshot?.selectedProjectId;
+    if (!isTauri() || hydratedWorkspaceKey !== workspaceKey || personalMode || !projectId || !sessionId) return;
+    if (!workspaceContextMatchesVisibleSelection(workspaceContext)) return;
+    if (workspaceStateStore.get(workspaceContext).selectedSessionId !== sessionId) return;
+    const worktreeId = projectRegistrySnapshot?.projects.find((item) => item.id === projectId)?.selectedWorktreeId;
+    if (!worktreeId) return;
+    void projectRegistry.setSession(projectId, worktreeId, sessionId).then((snapshot) => {
+      setProjectRegistrySnapshot((current) => current ? {
+        ...current,
+        projects: current.projects.map((item) => item.id === projectId
+          ? snapshot.projects.find((saved) => saved.id === projectId) ?? item
+          : item),
+      } : snapshot);
+    }).catch((reason: unknown) => setProjectRegistryError(`Não foi possível salvar a sessão selecionada do projeto: ${friendlyError(reason)}`));
+  }, [hydratedWorkspaceKey, personalMode, projectRegistrySnapshot?.selectedProjectId, sessionId, workspaceContext, workspaceKey]);
 
   async function renameSession(id: string, title: string) {
     if ((!personalMode && !project) || !isTauri()) throw new Error('Renomear sessões requer a janela nativa e um espaço válido.');
@@ -2049,6 +3035,12 @@ function App() {
     if (activeSessionRef.current === id) {
       if (personalMode) await openCode.personalUnwatchSession(id).catch(() => undefined);
       else await openCode.unwatchSession(project, id).catch(() => undefined);
+      if (!personalMode && projectRegistrySnapshot?.selectedProjectId) {
+        const activeWorktreeId = projectRegistrySnapshot.projects.find((item) => item.id === projectRegistrySnapshot.selectedProjectId)?.selectedWorktreeId;
+        if (!activeWorktreeId) throw new Error('A worktree ativa não está registrada no catálogo.');
+        const snapshot = await projectRegistry.setSession(projectRegistrySnapshot.selectedProjectId, activeWorktreeId, null);
+        setProjectRegistrySnapshot(snapshot);
+      }
       activeSessionRef.current = null;
       setSessionId(null);
       setMessages([]);
@@ -2128,13 +3120,15 @@ function App() {
     attachments: ChatAttachment[],
     sourceKind: 'attachments' | 'screenshot',
     analysisId: string,
+    model: ModelSelection | null,
   ): Promise<ProjectVisualAnalysis> => {
-    if (!isTauri()) throw new Error('A análise Qwen local requer a janela Tauri.');
-    if (personalMode || !project) throw new Error('A análise Qwen genérica está disponível somente em uma sessão de projeto.');
+    if (!isTauri()) throw new Error('A interpretação de imagem com OpenCode requer a janela Tauri.');
+    if (personalMode || !project) throw new Error('A interpretação de imagem está disponível somente no perfil ativo de projetos.');
     if (!sessionId) throw new Error('Selecione ou crie uma sessão do projeto antes de analisar imagens.');
+    if (!model) throw new Error('Selecione um provedor e modelo antes de interpretar a imagem.');
     const requestProject = project;
     const requestSessionId = sessionId;
-    const analysis = await openCode.runProjectVisualAnalysis(requestProject, requestSessionId, analysisId, sourceKind, attachments);
+    const analysis = await openCode.runProjectVisualAnalysis(requestProject, requestSessionId, analysisId, sourceKind, attachments, model);
     const currentScope = visualAnalysisScopeRef.current;
     if (currentScope.project !== requestProject || currentScope.sessionId !== requestSessionId || currentScope.personalMode) {
       throw new Error('O projeto ou a sessão mudou durante a análise; o resultado ficou salvo somente no contexto de origem.');
@@ -2159,15 +3153,15 @@ function App() {
     }
     const screenshot = await mirrorImageAttachment(preview.screenshotDataUrl, `screenshot-${preview.previewId}.png`);
     const analysisId = `visual-${crypto.randomUUID()}`;
-    const analysis = await analyzeProjectVisual([screenshot], 'screenshot', analysisId);
+    const analysis = await analyzeProjectVisual([screenshot], 'screenshot', analysisId, selectedModel);
     const currentScope = visualAnalysisScopeRef.current;
     if (currentScope.personalMode || currentScope.project !== project || currentScope.sessionId !== sessionId || visibleVisualPreviewRef.current?.previewId !== preview.previewId) {
       throw new Error('O projeto, a sessão ou a screenshot mudou durante a análise; o resultado ficou salvo somente no contexto de origem.');
     }
     setPreparedProjectVisualAnalysis({ analysis, attachments: [screenshot] });
-    setVisualPreviewDraft('Revise as observações da análise visual local Qwen anexada e use-as como evidência auxiliar, conferindo os pixels da screenshot.');
+    setVisualPreviewDraft('Revise a interpretação visual anexada, use-a como evidência auxiliar e confira os pixels da screenshot.');
     return analysis;
-  }, [analyzeProjectVisual, personalMode, project, sessionId, visualPreview?.previewId]);
+  }, [analyzeProjectVisual, personalMode, project, selectedModel, sessionId, visualPreview?.previewId]);
 
   const retryVisualPreviewScreenshot = useCallback(async (
     previewId: string,
@@ -2259,6 +3253,11 @@ function App() {
       setExecutionError('Aguarde a finalização de etapa terminar antes de iniciar outra tarefa.');
       return false;
     }
+    const activeCoordinatedOperation = taskCoordinator.getActiveOperation();
+    if (activeCoordinatedOperation) {
+      setExecutionError(`Já existe uma operação ${activeCoordinatedOperation.status === 'unconfirmed' ? 'sem estado confirmado' : 'ativa'} em outro contexto. Aguarde seu término ou cancele a operação correspondente.`);
+      return false;
+    }
     if (visualPreviewBusy) {
       setExecutionError('A Prévia Visual ainda está reconciliando a execução aceita. Aguarde; a tarefa não será reenviada.');
       return false;
@@ -2273,6 +3272,8 @@ function App() {
       return false;
     }
     const requestProjectAtSubmission = project;
+    const requestWorkspaceContext: WorkspaceContext = { ...workspaceContext };
+    const operationId = crypto.randomUUID();
     const worktreeAssetLockId = `visual-asset-send:${crypto.randomUUID()}`;
     const visualProjectAssetRequested = requestWorkMode === 'visual' && attachments.some((attachment) => attachment.visualAssetIntent === 'use_in_project');
     let worktreeAssetLockHeld = visualProjectAssetRequested;
@@ -2281,12 +3282,16 @@ function App() {
     const releaseSend = () => {
       if (sendGateReleased) return;
       sendGateReleased = true;
+      if (activeOperationReleasesRef.current.get(operationId) === releaseSend) {
+        activeOperationReleasesRef.current.delete(operationId);
+      }
       if (worktreeAssetLockHeld) {
         worktreeAssetLockHeld = false;
         publishProjectWorktreeSwitchOperationLock(worktreeAssetLockId, false);
       }
       releaseSendGate();
     };
+    activeOperationReleasesRef.current.set(operationId, releaseSend);
     if (visualProjectAssetRequested && (!isTauri() || personalMode || !requestProjectAtSubmission)) {
       releaseSend();
       setError('“Usar no projeto” exige uma worktree de projeto ativa na janela Normandy Desktop. Nenhuma imagem foi enviada ou substituída.');
@@ -2295,11 +3300,36 @@ function App() {
     const requestModel: ModelSelection | null = selectedModel;
     let submissionAcknowledged = false;
     let optimisticUserMessageId: string | null = null;
+    let trackedOperation = false;
+    let trackedOperationStatus: OperationReference['status'] = 'failed';
+    let trackedAssistantMessageId: string | null = null;
     let visualCapture: { directory: string; page: string; date: string; route: string; serverUrl: string; interactiveAuthAuthorized: boolean } | null = null;
     const acknowledgeSubmission = () => {
       if (submissionAcknowledged) return;
       submissionAcknowledged = true;
       onSubmitted?.();
+    };
+    const beginCoordinatedOperation = async (operationSessionId: string | null): Promise<boolean> => {
+      try {
+        await taskCoordinator.beginNative(requestWorkspaceContext, {
+          operationId,
+          requestId: null,
+          sessionId: operationSessionId,
+          kind: requiresVisualPreview(requestWorkMode) ? 'visual_preview' : 'chat',
+          providerId: requestModel?.providerID ?? null,
+          modelId: requestModel?.modelID ?? null,
+          variant: requestModel?.variant ?? null,
+          agentId: (operationSessionId ? workspaceStateStore.get(requestWorkspaceContext).sessionStates[operationSessionId]?.agentId : null)
+            ?? workspaceStateStore.get(requestWorkspaceContext).defaultAgentId,
+        });
+        trackedOperation = true;
+        trackedOperationStatus = 'preparing';
+        return true;
+      } catch (reason) {
+        releaseSend();
+        setExecutionError(friendlyError(reason));
+        return false;
+      }
     };
     if (visualAnalysis && (personalMode || !project || visualAnalysis.sessionId !== (sessionId ?? activeSessionRef.current))) {
       releaseSend();
@@ -2402,7 +3432,7 @@ function App() {
       setError(`A tarefa Mudar visual pode usar até ${MAX_ATTACHMENT_COUNT} imagens e ${Math.round(MAX_ATTACHMENT_TOTAL_BYTES / (1024 * 1024))} MiB no total, incluindo as referências já vinculadas. Reduza as novas imagens; nenhuma mensagem ou imagem foi enviada.`);
       return false;
     }
-    let projectAssetFile: ProjectVisualAssetSelection | null = null;
+    let projectAssetFiles: ProjectVisualAssetSelection[] = [];
     if (requestWorkMode === 'visual' && !personalMode && isTauri()) {
       const exportSelection = selectVisualAssetsForExport(attachments);
       if (exportSelection.kind === 'missing') {
@@ -2410,29 +3440,25 @@ function App() {
         setError('A imagem marcada “Usar no projeto” não tem um assetId/SHA-256 válido em Assets do Projeto. Reanexe ou escolha “Referência visual”; nenhum arquivo alternativo será usado.');
         return false;
       }
-      if (exportSelection.kind === 'ambiguous') {
-        releaseSend();
-        setError(`Há ${exportSelection.count} imagens marcadas “Usar no projeto”. Marque somente uma; imagens não serão escolhidas por nome, histórico ou data.`);
-        return false;
-      }
       if (exportSelection.kind === 'selected') {
         try {
-          const attachment = exportSelection.attachment;
-          if (!project || !assetLibraryDirectory || !attachment.assetId) throw new Error('O projeto/worktree ativa e o asset original não estão disponíveis.');
+          if (!project || !assetLibraryDirectory) throw new Error('O projeto/worktree ativa e os assets originais não estão disponíveis.');
           if (projectRef.current !== requestProjectAtSubmission || normalizedDirectory(project) !== normalizedDirectory(requestProjectAtSubmission)) {
             throw new Error('A worktree mudou durante o preparo. Atualize a seleção; nenhuma imagem substituta será usada.');
           }
-          const copied = await projectAssets.exportToWorktree(
-            { directory: assetLibraryDirectory, personal: false }, requestProjectAtSubmission, attachment.assetId, null,
-          );
-          if (copied.assetId !== attachment.assetId || copied.sha256 !== attachment.assetId || !copied.path) {
-            throw new Error('A cópia retornada não corresponde exatamente ao asset escolhido.');
+          projectAssetFiles = await Promise.all(exportSelection.attachments.map(async (attachment) => {
+            if (!attachment.assetId) throw new Error(`O asset original de ${attachment.filename} não está disponível.`);
+            const copied = await projectAssets.exportToWorktree(
+              { directory: assetLibraryDirectory, personal: false }, requestProjectAtSubmission, attachment.assetId, null,
+            );
+            if (copied.assetId !== attachment.assetId || copied.sha256 !== attachment.assetId || !copied.path) {
+              throw new Error(`A cópia de ${attachment.filename} não corresponde exatamente ao asset escolhido.`);
+            }
+            return { attachmentId: attachment.id, assetId: attachment.assetId, sha256: copied.sha256, path: copied.path, relativePath: copied.relativePath };
+          }));
+          for (const file of projectAssetFiles) {
+            modelRequestText += visualAssetProjectInstruction(file);
           }
-          projectAssetFile = {
-            attachmentId: attachment.id, assetId: attachment.assetId, sha256: copied.sha256,
-            path: copied.path, relativePath: copied.relativePath,
-          };
-          modelRequestText += visualAssetProjectInstruction(projectAssetFile);
         } catch (reason) {
           releaseSend();
           setError(`Não foi possível copiar e verificar a imagem escolhida na worktree ativa: ${friendlyError(reason)}. Nenhum outro arquivo será usado.`);
@@ -2441,6 +3467,7 @@ function App() {
       }
     }
     if (!personalMode && isTauri() && requiresVisualPreview(requestWorkMode)) {
+      if (!await beginCoordinatedOperation(sessionId)) return false;
       if (!continuePendingPreview) {
         setVisualPreview(null);
         setVisualPreviewHistory([]);
@@ -2461,8 +3488,14 @@ function App() {
       const userMessage: ChatMessage = { id: crypto.randomUUID(), sessionId: requestSessionId ?? undefined, role: 'user', text: visibleRequestText, attachments: outgoingAttachments, workMode: requestWorkMode, time, timestamp: startedAt, final: true, deliveryState: 'pending' };
       optimisticUserMessageId = userMessage.id;
       setMessages((current) => [...current, userMessage]);
+      workspaceStateStore.patchSession(requestWorkspaceContext, requestSessionId ?? '__draft__', {
+        messages: [...(workspaceStateStore.get(requestWorkspaceContext).sessionStates[requestSessionId ?? '__draft__']?.messages ?? []), userMessage],
+        sending: true,
+        executionStatus: 'preparing',
+      });
       pendingVisualSubmissionRef.current = {
         submissionId,
+        operationId,
         sourceSessionId: requestSessionId,
         conversationSessionId: requestSessionId,
         sourceDirectory: requestProject,
@@ -2476,31 +3509,50 @@ function App() {
       updateVisualPreviewActivity(requestSessionId, submissionId, 'running', 'Mudar visual · preparando', 'Validando a referência original e preparando o staging do projeto.');
       try {
         await eventListenerReadyRef.current;
-        const record = await openCode.visualPreviewGenerate(requestProject, contextSessionId, modelRequestText, requestModel, outgoingAttachments, requestSessionId, visualAnalysis?.analysisId ?? null, submissionId, assetLibraryDirectory, projectAssetFile);
+        const record = await openCode.visualPreviewGenerate(requestProject, contextSessionId, modelRequestText, requestModel, outgoingAttachments, requestSessionId, visualAnalysis?.analysisId ?? null, submissionId, assetLibraryDirectory, projectAssetFiles);
         const pending = pendingVisualSubmissionRef.current;
         const conversationSessionId = pending?.submissionId === submissionId
-          ? pending.conversationSessionId ?? requestSessionId
-          : requestSessionId;
+          ? pending.conversationSessionId ?? requestSessionId ?? record.sessionId
+          : requestSessionId ?? record.sessionId;
+        if (conversationSessionId) await taskCoordinator.attachSession(requestWorkspaceContext, operationId, conversationSessionId);
+        if (record.requestId) await taskCoordinator.associateRequest(requestWorkspaceContext, operationId, record.requestId);
+        trackedAssistantMessageId = record.assistantMessageId ?? null;
         acknowledgeSubmission();
         pendingVisualSubmissionRef.current = null;
+        const assistantReply = visualPreviewAssistantReply(record, conversationSessionId, time, Date.now());
+        if (conversationSessionId) {
+          const existing = workspaceStateStore.get(requestWorkspaceContext).sessionStates[conversationSessionId] ?? emptyWorkspaceSessionState();
+          workspaceStateStore.patchSession(requestWorkspaceContext, conversationSessionId, {
+            messages: assistantReply ? upsertChatMessage(existing.messages, assistantReply) : existing.messages,
+            sending: false,
+            executionStatus: 'completed',
+            visualPreviews: [...existing.visualPreviews.filter((preview) => preview.previewId !== record.previewId), record],
+          });
+        }
+        trackedOperationStatus = 'completed';
         if (projectRef.current !== requestProject || activeSessionRef.current !== conversationSessionId || activeInstanceRef.current !== 'project') {
           return true;
         }
-        const assistantReply = visualPreviewAssistantReply(record, conversationSessionId, time, Date.now());
         if (assistantReply) setMessages((current) => upsertChatMessage(current, assistantReply));
         const noVerifiedChanges = record.changesStatus === 'noChanges'
           || (record.changesStatus !== 'unavailable' && record.changes.length === 0);
         if (noVerifiedChanges) {
-          updateVisualPreviewActivity(conversationSessionId, submissionId, 'completed', 'Mudar visual · sem alterações', 'Nenhuma alteração verificável; screenshot dispensada. A resposta está no chat.');
+          updateVisualPreviewActivity(
+            conversationSessionId,
+            submissionId,
+            record.changesError ? 'failed' : 'completed',
+            record.changesError ? 'Mudar visual · imagem não aplicada' : 'Mudar visual · sem alterações',
+            record.changesError ?? 'Nenhuma alteração verificável; screenshot dispensada. A resposta está no chat.',
+          );
           setVisualPreview(null);
           setVisualPreviewHistory([]);
           setVisualPreviewClosed(true);
           removeStoredVisualPreviewContext(requestProject, conversationSessionId);
           setVisualTaskReferences(null);
           setExecutionStatus('completed');
-          setError(assistantReply
+          setError(record.changesError ?? (assistantReply
             ? 'Resposta exibida no chat. Nenhuma alteração verificável foi produzida, então a screenshot de revisão não foi executada. Use Analisar visual para pedidos apenas descritivos.'
-            : 'O OpenCode não retornou resposta textual nem alterações verificáveis; a screenshot de revisão não foi executada.');
+            : 'O OpenCode não retornou resposta textual nem alterações verificáveis; a screenshot de revisão não foi executada.'));
           return true;
         }
         const taskReferences = outgoingAttachments.filter((attachment) => attachment.mime.startsWith('image/')
@@ -2508,13 +3560,19 @@ function App() {
         setVisualTaskReferences({ directory: requestProject, sourceSessionId: conversationSessionId, contextSessionId: record.contextSessionId, attachments: taskReferences });
         const screenshotVerified = record.screenshotKind === 'real' && !record.screenshotError;
         const changesVerified = record.changesStatus !== 'unavailable' && record.changes.length > 0;
+        const selectedAssetsApplied = !record.changesError;
         updateVisualPreviewActivity(conversationSessionId, submissionId,
-          screenshotVerified && changesVerified ? 'completed' : 'failed',
-          screenshotVerified ? changesVerified ? 'Mudar visual · prévia pronta' : 'Mudar visual · contagem indisponível' : 'Mudar visual · captura falhou',
-          screenshotVerified && changesVerified
-            ? 'Resposta do agente recebida; screenshot real disponível para revisão e aprovação manual.'
-            : `${record.screenshotError ?? record.changesError ?? 'A captura ou a contagem de alterações não pôde ser validada.'} A resposta pública do agente permanece no chat.`);
-        if (!assistantReply) setError('O OpenCode concluiu o pedido visual sem retornar texto público. Consulte a Prévia Visual para ver o estado do staging e os erros de captura.');
+          screenshotVerified && changesVerified && selectedAssetsApplied ? 'completed' : 'failed',
+          record.changesError
+            ? 'Mudar visual · imagem não aplicada'
+            : screenshotVerified ? changesVerified ? 'Mudar visual · prévia pronta' : 'Mudar visual · contagem indisponível' : 'Mudar visual · captura falhou',
+          record.changesError
+            ? `A aplicação de todas as imagens selecionadas não foi comprovada. ${record.changesError}`
+            : screenshotVerified && changesVerified
+              ? 'Resposta do agente recebida; screenshot real disponível para revisão e aprovação manual.'
+              : `${record.screenshotError ?? 'A captura ou a contagem de alterações não pôde ser validada.'} A resposta pública do agente permanece no chat.`);
+        if (record.changesError) setError(`A prévia não pode ser aplicada: ${record.changesError}`);
+        else if (!assistantReply) setError('O OpenCode concluiu o pedido visual sem retornar texto público. Consulte a Prévia Visual para ver o estado do staging e os erros de captura.');
         const previewWithReferences: VisualPreviewRecord = { ...record, referenceAttachments: taskReferences };
         setVisualPreview(previewWithReferences);
         setVisualPreviewHistory((current) => continuePendingPreview
@@ -2532,14 +3590,33 @@ function App() {
         const requestWasAccepted = submissionAcknowledged || pending?.accepted === true || reasonText.startsWith('OPENCODE_PROMPT_ACCEPTED:');
         if (requestWasAccepted) acknowledgeSubmission();
         else if (optimisticUserMessageId) setMessages((current) => current.filter((message) => message.id !== optimisticUserMessageId));
+        if (conversationSessionId) {
+          const sourceState = workspaceStateStore.get(requestWorkspaceContext).sessionStates[conversationSessionId] ?? emptyWorkspaceSessionState();
+          workspaceStateStore.patchSession(requestWorkspaceContext, conversationSessionId, {
+            messages: !requestWasAccepted && optimisticUserMessageId
+              ? sourceState.messages.filter((message) => message.id !== optimisticUserMessageId)
+              : sourceState.messages,
+            sending: false,
+            executionStatus: requestWasAccepted ? 'reconnecting' : 'failed',
+            executionError: reasonText.replace(/^OPENCODE_PROMPT_ACCEPTED:/, ''),
+          });
+          trackedOperationStatus = requestWasAccepted ? 'running' : 'failed';
+        }
         const activeExecution = pending?.executionSessionId
           ? await openCode.sessionIsActive(requestProject, pending.executionSessionId).catch(() => null)
           : requestWasAccepted ? null : false;
         if (requestWasAccepted && activeExecution !== false) {
           visualExecutionStillActive = true;
           setVisualPreviewBusy(true);
+          trackedOperationStatus = activeExecution === true ? 'running' : 'unconfirmed';
+          const activeError = `O OpenCode aceitou o pedido. A conexão ou a espera foi interrompida; nenhuma tarefa foi reenviada. ${reasonText.replace(/^OPENCODE_PROMPT_ACCEPTED:/, '')}`;
+          taskCoordinator.markStatus(requestWorkspaceContext, operationId, trackedOperationStatus, activeError);
+          if (conversationSessionId) workspaceStateStore.patchSession(requestWorkspaceContext, conversationSessionId, {
+            sending: false, canCancel: true,
+            executionStatus: activeExecution === true ? 'running' : 'reconnecting', executionError: activeError,
+          });
           setExecutionStatus(activeExecution === true ? 'running' : 'reconnecting');
-          setExecutionError(`O OpenCode aceitou o pedido. A conexão ou a espera foi interrompida; nenhuma tarefa foi reenviada. ${reasonText.replace(/^OPENCODE_PROMPT_ACCEPTED:/, '')}`);
+          setExecutionError(activeError);
           updateVisualPreviewActivity(conversationSessionId, submissionId, 'running', 'Mudar visual · execução aceita', 'O OpenCode ainda pode estar executando. Reconecte para acompanhar ou selecione a sessão para reconciliar o histórico.');
           pendingVisualSubmissionRef.current = null;
           return true;
@@ -2548,15 +3625,29 @@ function App() {
         if (requestWasAccepted) {
           const recovered = await openCode.visualPreviewConversations(requestProject, conversationSessionId).catch(() => []);
           const recoveredMessages = await visualPreviewMessagesFromHistory(recovered);
+          if (conversationSessionId) {
+            const previous = workspaceStateStore.get(requestWorkspaceContext).sessionStates[conversationSessionId] ?? emptyWorkspaceSessionState();
+            if (recoveredMessages.length > 0) {
+              workspaceStateStore.patchSession(requestWorkspaceContext, conversationSessionId, {
+                messages: reconcileConversationHistory(previous.messages, recoveredMessages),
+              });
+            }
+          }
           if (recoveredMessages.length > 0) setMessages((current) => reconcileConversationHistory(current, recoveredMessages));
           const conversation = recovered.find((item) => item.previewId === pending?.previewId || item.submissionId === pending?.submissionId);
           recoveredAcceptedState = conversation?.state;
+          if (conversation?.requestId) await taskCoordinator.associateRequest(requestWorkspaceContext, operationId, conversation.requestId);
           setMessages((current) => current.map((message) => message.role === 'user' && message.requestId === pending?.userMessageId
             ? { ...message, deliveryState: conversation?.state === 'completed' ? 'completed' : 'failed' }
             : message));
           if (conversation?.state === 'completed' || conversation?.state === 'processing') setExecutionStatus(conversation.state === 'processing' ? 'processing' : 'completed');
           else if (conversation?.state === 'interrupted') setExecutionStatus('interrupted');
-          else setExecutionStatus('failed');
+          else if (conversation?.state === 'failed') setExecutionStatus('failed');
+          else setExecutionStatus('reconnecting');
+          trackedOperationStatus = recoveredAcceptedState === 'interrupted' ? 'interrupted'
+            : recoveredAcceptedState === 'completed' ? 'completed'
+              : recoveredAcceptedState === 'processing' ? 'running'
+                : recoveredAcceptedState === 'failed' ? 'failed' : 'unconfirmed';
         }
         updateVisualPreviewActivity(conversationSessionId, submissionId,
           recoveredAcceptedState === 'completed' || recoveredAcceptedState === 'processing' ? 'completed' : 'failed',
@@ -2576,6 +3667,7 @@ function App() {
         return requestWasAccepted;
       } finally {
         if (pendingVisualSubmissionRef.current?.submissionId === submissionId) pendingVisualSubmissionRef.current = null;
+        if (trackedOperation) taskCoordinator.markStatus(requestWorkspaceContext, operationId, trackedOperationStatus, null, trackedAssistantMessageId);
         releaseSend();
         setSending(false);
         if (!visualExecutionStillActive) setVisualPreviewBusy(false);
@@ -2603,6 +3695,7 @@ function App() {
         if (personalMode) setPersonalSessions((current) => updateSessionActiveFromQuery(current, existingSession, active, sessionStatusCheckedAt));
         else setSessions((current) => updateSessionActiveFromQuery(current, existingSession, active, sessionStatusCheckedAt));
         if (active) {
+          if (trackedOperation) taskCoordinator.markStatus(requestWorkspaceContext, operationId, 'unconfirmed', 'A sessão ainda aparece ativa; aguardando seu evento terminal sem reenviar o prompt.');
           releaseSend();
           setExecutionStatus('running');
           setExecutionError('O OpenCode ainda informa esta sessão como ativa. Nenhuma nova mensagem foi enviada; aguarde ou interrompa a execução atual.');
@@ -2610,11 +3703,13 @@ function App() {
           return false;
         }
       } catch (reason) {
+        if (trackedOperation) taskCoordinator.markStatus(requestWorkspaceContext, operationId, 'failed', friendlyError(reason));
         releaseSend();
         setExecutionError(`Não foi possível verificar o estado da sessão; o envio foi bloqueado para evitar duplicação. ${friendlyError(reason)}`);
         return false;
       }
     }
+    if (isTauri() && !await beginCoordinatedOperation(existingSession)) return false;
     const taskProgressSince = Date.now();
     if (existingSession) {
       const progressKey = sessionActivityKey(personalMode ? 'personal' : 'project', existingSession, project);
@@ -2626,8 +3721,13 @@ function App() {
     setError(null); setSending(true);
     setExecutionError(null);
     setExecutionStatus('preparing');
+    workspaceStateStore.patchWorkspace(requestWorkspaceContext, { selectedSessionId: existingSession });
+    if (existingSession) workspaceStateStore.patchSession(requestWorkspaceContext, existingSession, {
+      sending: true, canCancel: true, executionStatus: 'preparing', executionError: null, selectedModel: requestModel,
+    });
     let activeSession = activeSessionRef.current;
     let backendSessionStillActive: boolean | null = false;
+    let confirmedHistoryOutcome: 'succeeded' | 'failed' | 'interrupted' | undefined;
     try {
       await eventListenerReadyRef.current;
       if (!activeSession) {
@@ -2635,6 +3735,11 @@ function App() {
         activeSession = created.id;
         activeSessionRef.current = created.id;
         setSessionId(created.id);
+        await taskCoordinator.attachSession(requestWorkspaceContext, operationId, created.id);
+        workspaceStateStore.patchWorkspace(requestWorkspaceContext, {
+          selectedSessionId: created.id,
+          sessions: [...workspaceStateStore.get(requestWorkspaceContext).sessions.filter((session) => session.id !== created.id), created],
+        });
         const progressKey = sessionActivityKey(personalMode ? 'personal' : 'project', created.id, project);
         taskProgressRequestLifecycleRef.current.set(progressKey, { startedAt: taskProgressSince });
         setActivitiesBySession((current) => ({ ...current, [progressKey]: [] }));
@@ -2643,12 +3748,18 @@ function App() {
       failedSessionsRef.current.delete(activeSession);
       interruptedSessionsRef.current.delete(activeSession);
       sessionFailureMessagesRef.current.delete(activeSession);
-      if (personalMode) await openCode.personalWatchSession(activeSession);
-      else await openCode.watchSession(project, activeSession);
+       if (personalMode) await openCode.personalWatchSession(activeSession);
+       else await openCode.watchSession(project, activeSession);
+       if (trackedOperation) taskCoordinator.markMonitoringReady(requestWorkspaceContext, operationId);
       await refreshInstructionContext(activeSession, personalMode, project);
       const userMessage: ChatMessage = { id: crypto.randomUUID(), sessionId: activeSession, role: 'user', text: visibleRequestText, attachments: outgoingAttachments, workMode: requestWorkMode, time: new Date().toLocaleTimeString('pt-BR', { hour: '2-digit', minute: '2-digit' }), timestamp: taskProgressSince, final: true };
       optimisticUserMessageId = userMessage.id;
       setMessages((current) => [...current, userMessage]);
+      const originSessionState = workspaceStateStore.get(requestWorkspaceContext).sessionStates[activeSession] ?? emptyWorkspaceSessionState();
+      workspaceStateStore.patchSession(requestWorkspaceContext, activeSession, {
+        messages: [...originSessionState.messages, userMessage], sending: true, canCancel: true,
+        executionStatus: 'waiting_model', selectedModel: requestModel, error: null, executionError: null,
+      });
       pendingChatSubmissionRef.current = { sessionId: activeSession, acknowledge: acknowledgeSubmission };
       inFlightSessionsRef.current.add(activeSession);
       setCanAbortSession(true);
@@ -2686,8 +3797,8 @@ function App() {
         }
       }
       const responsePromise = personalMode
-        ? openCode.personalSend(activeSession, modelRequestText, requestModel, outgoingAttachments)
-        : openCode.send(project, activeSession, modelRequestText, selectedModel, outgoingAttachments, visualAnalysis?.analysisId ?? null, assetLibraryDirectory);
+        ? openCode.personalSend(activeSession, modelRequestText, requestModel, outgoingAttachments, operationId, taskCoordinator.instanceId)
+        : openCode.send(project, activeSession, modelRequestText, requestModel, outgoingAttachments, visualAnalysis?.analysisId ?? null, assetLibraryDirectory, operationId, taskCoordinator.instanceId);
       const response = await responsePromise;
       if (requestWorkMode === 'visual' && visualCapture && project) {
         try {
@@ -2704,9 +3815,15 @@ function App() {
       acknowledgeSubmission();
       if (pendingChatSubmissionRef.current?.sessionId === activeSession) pendingChatSubmissionRef.current = null;
       const data = response as { info?: { id?: string; parentID?: string; sessionID?: string }; parts?: Array<{ type?: string; text?: string }>; attachments?: unknown };
+      trackedAssistantMessageId = data.info?.id ?? null;
       const receivedSessionId = data.info?.sessionID ?? activeSession;
       const acceptedRequestId = data.info?.parentID;
       if (acceptedRequestId) {
+        await taskCoordinator.associateRequest(requestWorkspaceContext, operationId, acceptedRequestId);
+        const storedMessages = workspaceStateStore.get(requestWorkspaceContext).sessionStates[activeSession]?.messages;
+        if (storedMessages) workspaceStateStore.patchSession(requestWorkspaceContext, activeSession, {
+          messages: associateLatestUserMessageWithRequest(storedMessages, acceptedRequestId, taskProgressSince),
+        });
         const progressKey = sessionActivityKey(personalMode ? 'personal' : 'project', activeSession, project);
         const requestLifecycle = taskProgressRequestLifecycleRef.current.get(progressKey);
         if (requestLifecycle && requestLifecycle.startedAt === taskProgressSince) {
@@ -2721,6 +3838,8 @@ function App() {
       }
       if (cancelledSessionsRef.current.delete(activeSession)) {
         cancelRequestedSessionsRef.current.delete(activeSession);
+        trackedOperationStatus = 'cancelled';
+        workspaceStateStore.patchSession(requestWorkspaceContext, activeSession, { sending: false, canCancel: false, executionStatus: 'cancelled' });
         setExecutionStatus('cancelled');
         return true;
       }
@@ -2734,6 +3853,23 @@ function App() {
       if (!reply.trim() && responseAttachments.length === 0) {
         throw new Error(sessionFailureMessagesRef.current.get(activeSession) ?? 'O OpenCode encerrou a execução sem produzir uma resposta. Verifique o estado do provedor e do modelo.');
       }
+      const originState = workspaceStateStore.get(requestWorkspaceContext).sessionStates[receivedSessionId]
+        ?? workspaceStateStore.get(requestWorkspaceContext).sessionStates[activeSession]
+        ?? emptyWorkspaceSessionState();
+      const originMessages = reply.trim()
+        ? finalizeAssistantMessage(originState.messages, data.info?.id, reply, new Date().toLocaleTimeString('pt-BR', { hour: '2-digit', minute: '2-digit' }), acceptedRequestId, Date.now(), receivedSessionId)
+        : [...originState.messages, { id: data.info?.id ?? crypto.randomUUID(), sessionId: receivedSessionId, role: 'assistant' as const, text: '', attachments: responseAttachments, time: new Date().toLocaleTimeString('pt-BR', { hour: '2-digit', minute: '2-digit' }), timestamp: Date.now(), requestId: acceptedRequestId, final: true }];
+      workspaceStateStore.patchSession(requestWorkspaceContext, receivedSessionId, {
+        messages: originMessages,
+        sending: false,
+        canCancel: false,
+        executionStatus: 'completed',
+        executionError: null,
+        error: null,
+        selectedModel: requestModel,
+      });
+      workspaceStateStore.patchWorkspace(requestWorkspaceContext, { selectedSessionId: receivedSessionId });
+      trackedOperationStatus = 'completed';
       if (reply.trim() && ownsVisibleConversation) {
         const time = new Date().toLocaleTimeString('pt-BR', { hour: '2-digit', minute: '2-digit' });
         setMessages((current) => finalizeAssistantMessage(current, data.info?.id, reply, time, acceptedRequestId, Date.now(), receivedSessionId));
@@ -2789,6 +3925,15 @@ function App() {
           const refreshed = await refreshTaskConclusions(activeSession, personalMode, project).catch(() => ({ messages: [], activityHistory: [] }));
           reconcileTaskProgressFromHistory(activeSession, personalMode, refreshed.messages, refreshed.activityHistory);
           await refreshInstructionContext(activeSession, personalMode, project, instructionAgentEvidenceFromHistory(refreshed.messages, activeSession));
+          const operation = taskCoordinator.getOperation(requestWorkspaceContext, operationId);
+          if (operation?.requestId) {
+            confirmedHistoryOutcome = reconcileCoordinatedOperationFromHistory(
+              requestWorkspaceContext,
+              activeSession,
+              operation.requestId,
+              refreshed.messages,
+            );
+          }
         }
         if (activeSession && requestWasAccepted) {
           const statusSessionId = activeSession;
@@ -2816,6 +3961,17 @@ function App() {
             const progress = current[progressKey];
             return progress ? { ...current, [progressKey]: settleTaskProgress(progress, 'cancelled') } : current;
           });
+        } else if (confirmedHistoryOutcome === 'succeeded') {
+          if (activeSession) {
+            failedSessionsRef.current.delete(activeSession);
+            interruptedSessionsRef.current.delete(activeSession);
+            sessionFailureMessagesRef.current.delete(activeSession);
+          }
+          setExecutionStatus('completed');
+          setExecutionError(null);
+          setError(null);
+          setCanAbortSession(false);
+          setSending(false);
         } else if (errorText.includes('Esta sessão ainda está executando no OpenCode.')) {
           backendSessionStillActive = true;
           setExecutionStatus('running');
@@ -2837,6 +3993,10 @@ function App() {
           setExecutionStatus('reconnecting');
           setExecutionError(`${errorText} O prompt foi aceito, mas não foi possível confirmar o estado atual da sessão. Nenhum novo envio será feito automaticamente.`);
           setCanAbortSession(false);
+        } else if (activeSession && requestWasAccepted && !confirmedHistoryOutcome && !interruptedSessionsRef.current.has(activeSession)) {
+          setExecutionStatus('reconnecting');
+          setExecutionError(`${errorText} A sessão está inativa, mas o histórico não confirmou o resultado terminal. A operação permanece não confirmada e nenhum prompt será reenviado.`);
+          setCanAbortSession(false);
         } else {
           const interrupted = Boolean(activeSession && interruptedSessionsRef.current.has(activeSession));
           const reportedFailure = Boolean(activeSession && failedSessionsRef.current.has(activeSession));
@@ -2855,9 +4015,43 @@ function App() {
           }
         }
       }
+      if (activeSession) {
+        const originState = workspaceStateStore.get(requestWorkspaceContext).sessionStates[activeSession] ?? emptyWorkspaceSessionState();
+        const cancelled = abortConfirmed || cancelledSessionsRef.current.has(activeSession);
+        const interrupted = interruptedSessionsRef.current.has(activeSession);
+        const originStatus: SessionExecutionStatus = cancelled ? 'cancelled'
+          : backendSessionStillActive === true ? 'running'
+            : backendSessionStillActive === null && requestWasAccepted ? 'reconnecting'
+              : confirmedHistoryOutcome === 'succeeded' ? 'completed'
+                : confirmedHistoryOutcome === 'failed' ? 'failed'
+                  : confirmedHistoryOutcome === 'interrupted' || interrupted ? 'interrupted'
+                    : requestWasAccepted ? 'reconnecting' : 'failed';
+        const failureMessage = friendlyError(reason).replace(/^OPENCODE_PROMPT_ACCEPTED:/, '');
+        const originMessages = !requestWasAccepted && optimisticUserMessageId
+          ? originState.messages.filter((message) => message.id !== optimisticUserMessageId)
+          : cancelled ? preservePartialAssistantMessages(originState.messages) : originState.messages;
+        workspaceStateStore.patchSession(requestWorkspaceContext, activeSession, {
+          messages: originMessages,
+          sending: false,
+          canCancel: backendSessionStillActive === true || (requestWasAccepted && backendSessionStillActive === null),
+          cancelRequested: false,
+          executionStatus: originStatus,
+          executionError: cancelled || confirmedHistoryOutcome === 'succeeded' ? null : failureMessage,
+          error: originStatus === 'failed' || originStatus === 'interrupted' ? failureMessage : null,
+        });
+        trackedOperationStatus = originStatus === 'running' ? 'running'
+          : originStatus === 'cancelled' ? 'cancelled'
+            : originStatus === 'completed' ? 'completed'
+              : originStatus === 'failed' ? 'failed'
+                : originStatus === 'interrupted' ? 'interrupted' : 'unconfirmed';
+      }
       return requestWasAccepted || abortConfirmed;
     }
     finally {
+      if (trackedOperation) taskCoordinator.markStatus(requestWorkspaceContext, operationId, trackedOperationStatus,
+        trackedOperationStatus === 'failed' || trackedOperationStatus === 'interrupted' ? executionError : null,
+        trackedAssistantMessageId);
+      if (activeSession) workspaceStateStore.patchSession(requestWorkspaceContext, activeSession, { sending: false, cancelRequested: false });
       releaseSend();
       if (activeSession) {
         inFlightSessionsRef.current.delete(activeSession);
@@ -2872,26 +4066,47 @@ function App() {
   }
 
   async function cancelCurrentSession() {
+    if (questionFormPreviewRequested) {
+      setCanAbortSession(false);
+      setSending(false);
+      setExecutionStatus('cancelled');
+      return;
+    }
     if ((!personalMode && !project) || !sessionId || !canAbortSession) return;
+    const cancellationWorkspace: WorkspaceContext = { ...workspaceContext };
+    const cancellationSessionId = sessionId;
+    const coordinatedCancellation = taskCoordinator.getOperationForSession(cancellationWorkspace, cancellationSessionId);
+    if (coordinatedCancellation && !taskCoordinator.requestCancel(cancellationWorkspace, coordinatedCancellation.operationId)) {
+      throw new Error('Esta operação já terminou ou seu estado de cancelamento não pôde ser confirmado.');
+    }
     if (!personalMode) {
       const visualExecution = [...visualExecutionAliasesRef.current.values()].find((alias) => alias.conversationSessionId === sessionId
         && alias.sourceDirectory === projectRef.current);
       if (visualExecution) {
         setExecutionStatus('cancelling');
         setExecutionError(null);
+        workspaceStateStore.patchSession(cancellationWorkspace, cancellationSessionId, { cancelRequested: true, executionStatus: 'cancelling', executionError: null });
         try {
           const cancelled = await openCode.visualPreviewAbortExecution(visualExecution.sourceDirectory, visualExecution.previewId);
           if (cancelled) {
+            if (coordinatedCancellation) taskCoordinator.markStatus(cancellationWorkspace, coordinatedCancellation.operationId, 'cancelled');
             setCanAbortSession(false);
             setExecutionStatus('cancelled');
             setSending(false);
             setMessages((current) => preservePartialAssistantMessages(current.map((message) => message.role === 'user' && message.requestId === visualExecution.requestId
               ? { ...message, deliveryState: 'failed' }
               : message)));
+            const stored = workspaceStateStore.get(cancellationWorkspace).sessionStates[cancellationSessionId] ?? emptyWorkspaceSessionState();
+            workspaceStateStore.patchSession(cancellationWorkspace, cancellationSessionId, {
+              cancelRequested: false, canCancel: false, sending: false, executionStatus: 'cancelled',
+              messages: preservePartialAssistantMessages(stored.messages.map((message) => message.role === 'user' && message.requestId === visualExecution.requestId ? { ...message, deliveryState: 'failed' } : message)),
+            });
           } else {
+            if (coordinatedCancellation) taskCoordinator.markStatus(cancellationWorkspace, coordinatedCancellation.operationId, 'running');
             setExecutionError('O OpenCode não confirmou a interrupção do pedido visual; a sessão não foi reenviada.');
           }
         } catch (reason) {
+          if (coordinatedCancellation) taskCoordinator.markStatus(cancellationWorkspace, coordinatedCancellation.operationId, 'unconfirmed', friendlyError(reason));
           setExecutionStatus('running');
           setExecutionError(friendlyError(reason));
           throw reason;
@@ -2902,27 +4117,40 @@ function App() {
     cancelRequestedSessionsRef.current.add(sessionId);
     setExecutionStatus('cancelling');
     setError(null);
-    const abortRequest = personalMode ? openCode.personalAbortSession(sessionId) : openCode.abortSession(project, sessionId);
+    workspaceStateStore.patchSession(cancellationWorkspace, cancellationSessionId, { cancelRequested: true, executionStatus: 'cancelling', executionError: null });
+    const abortRequest = coordinatedCancellation?.kind === 'chat'
+      ? openCode.cancelTaskOperation(coordinatedCancellation.operationId, coordinatedCancellation.instanceId, coordinatedCancellation.requestId)
+      : personalMode ? openCode.personalAbortSession(sessionId) : openCode.abortSession(project, sessionId);
     abortRequestsRef.current.set(sessionId, abortRequest);
     try {
       const cancelled = await abortRequest;
       if (cancelled) {
+        if (coordinatedCancellation) taskCoordinator.markStatus(cancellationWorkspace, coordinatedCancellation.operationId, 'cancelled');
         cancelledSessionsRef.current.add(sessionId);
         failedSessionsRef.current.delete(sessionId);
         interruptedSessionsRef.current.delete(sessionId);
         setExecutionError(null);
         setExecutionStatus('cancelled');
         setMessages(preservePartialAssistantMessages);
+        const stored = workspaceStateStore.get(cancellationWorkspace).sessionStates[cancellationSessionId] ?? emptyWorkspaceSessionState();
+        workspaceStateStore.patchSession(cancellationWorkspace, cancellationSessionId, {
+          cancelRequested: false, sending: false, canCancel: false, executionStatus: 'cancelled', executionError: null,
+          messages: preservePartialAssistantMessages(stored.messages),
+        });
       } else if (!cancelledSessionsRef.current.has(sessionId)) {
+        if (coordinatedCancellation) taskCoordinator.markStatus(cancellationWorkspace, coordinatedCancellation.operationId, 'unconfirmed', 'O OpenCode não confirmou o cancelamento.');
         cancelRequestedSessionsRef.current.delete(sessionId);
         setExecutionStatus('running');
         setExecutionError('O OpenCode não confirmou o cancelamento; a execução pode já ter terminado.');
+        workspaceStateStore.patchSession(cancellationWorkspace, cancellationSessionId, { cancelRequested: false, canCancel: true, executionStatus: 'running', executionError: 'O OpenCode não confirmou o cancelamento; a execução pode já ter terminado.' });
       }
     } catch (reason) {
+      if (coordinatedCancellation) taskCoordinator.markStatus(cancellationWorkspace, coordinatedCancellation.operationId, 'unconfirmed', friendlyError(reason));
       cancelRequestedSessionsRef.current.delete(sessionId);
       setExecutionStatus('failed');
       setExecutionError(friendlyError(reason));
       setError(null);
+      workspaceStateStore.patchSession(cancellationWorkspace, cancellationSessionId, { cancelRequested: false, canCancel: false, executionStatus: 'failed', executionError: friendlyError(reason) });
     } finally {
       if (abortRequestsRef.current.get(sessionId) === abortRequest) abortRequestsRef.current.delete(sessionId);
     }
@@ -3025,15 +4253,38 @@ function App() {
       });
       return;
     }
-    if (!sessionId) { setDefaultModel(model); return; }
+    if (!sessionId) {
+      setDefaultModel(model);
+      workspaceStateStore.patchWorkspace(workspaceContext, { defaultModel: model });
+      setWorkspaceDefaultModels((current) => ({ ...current, [workspaceKey]: model }));
+      return;
+    }
+    workspaceStateStore.patchSession(workspaceContext, sessionId, { selectedModel: model });
     setSelectedModels((current) => {
-      if (model) return { ...current, [sessionId]: model };
-      const { [sessionId]: _removed, ...remaining } = current;
+      const key = workspaceSessionKey(workspaceContext, sessionId);
+      if (model) return { ...current, [key]: model };
+      const { [key]: _removed, ...remaining } = current;
       return remaining;
     });
   }
 
   const projectLabel = useMemo(() => project ? project.split(/[\\/]/).filter(Boolean).at(-1) ?? project : 'Nenhum projeto', [project]);
+  const projectWindowContext: ProjectWindowContext = {
+    visibleProjectId: personalMode ? null : projectRegistrySnapshot?.selectedProjectId ?? null,
+    openProjectIds: projectRegistrySnapshot?.openProjectIds ?? [],
+  };
+  const projectOperationStatuses = useMemo(
+    () => taskCoordinator.projectStatuses(projectRegistrySnapshot?.projects.map((item) => item.id) ?? []),
+    [projectRegistrySnapshot, workspaceRevision],
+  );
+  const activeProjectExecutionContext: ProjectExecutionContext | null = !personalMode && projectWindowContext.visibleProjectId
+    ? {
+        projectId: projectWindowContext.visibleProjectId,
+        worktreeId: projectRegistrySnapshot?.projects.find((item) => item.id === projectWindowContext.visibleProjectId)?.selectedWorktreeId ?? null,
+        sessionId,
+        operationId: taskCoordinator.isActiveFor(workspaceContext) ? taskCoordinator.getActiveOperation()?.operationId ?? null : null,
+      }
+    : null;
   const activeConnection = personalMode ? personalConnection : connection;
   const activeVersion = personalMode ? personalVersion : version;
   const activeEndpoint = personalMode ? personalEndpoint : serverEndpoint;
@@ -3042,6 +4293,9 @@ function App() {
   const currentLiveActivity = (activitiesBySession[activeActivityKey] ?? [])
     .filter((activity) => activity.sessionId === sessionId && ['waiting', 'running', 'awaiting_authorization'].includes(activity.status))
     .sort((left, right) => (right.updatedAt ?? right.timestamp) - (left.updatedAt ?? left.timestamp))[0] ?? null;
+  const pendingQuestionForms = (activitiesBySession[activeActivityKey] ?? [])
+    .filter((activity) => activity.sessionId === sessionId && activity.form?.state !== 'answered' && activity.form?.state !== 'cancelled')
+    .flatMap((activity) => activity.form ? [activity.form] : []);
   const activeTaskLabel = [...messages].reverse().find((message) => message.role === 'user')?.text.replace(/\s+/g, ' ').trim().slice(0, 220) ?? null;
   const visualPreviewCanApply = Boolean(visualPreview && !visualPreview.applied && visualPreview.screenshotKind === 'real' && !visualPreview.screenshotError && !visualPreview.changesError && (visualPreview.changesStatus === undefined || visualPreview.changesStatus === 'captured') && visualPreview.screenshotDataUrl.startsWith('data:image/png;base64,') && visualPreview.changes.length > 0);
   const canPrepareContinuation = Boolean(sessionId && !sending && activeConnection === 'connected' && (executionStatus === 'failed' || executionStatus === 'interrupted'));
@@ -3055,23 +4309,37 @@ function App() {
 
   return (
     <ActivityTaskLabelContext.Provider value={activeTaskLabel}>
-    <WorkspaceSectionContext.Provider value={{ section: activeSection, mirror: mirrorState, portraitUrl: mirrorPortraitDataUrl, mirrorLoading, mirrorError: mirrorLoadError, personalConnection, navigate: navigateWorkspace, refreshMirror: refreshMirrorWorkspace, openMirrorControls: () => void openPersonalMirror() }}>
+    <WorkspaceSectionContext.Provider value={{ section: activeSection, mirror: mirrorState, portraitUrl: mirrorPortraitDataUrl, mirrorLoading, mirrorError: mirrorLoadError, personalConnection, navigate: navigateWorkspace, refreshMirror: refreshMirrorWorkspace, openMirrorControls: () => void openPersonalMirror(), projectProviderOAuth: questionFormsSupported && !personalMode && project ? { start: (_providerId, methodId) => openCode.startOpenCodeOAuth(methodId, project), complete: (flow, code) => openCode.completeOpenCodeOAuth(flow, code, flow.directory ?? project), cancel: (flow) => openCode.cancelOpenCodeOAuth(flow, flow.directory ?? project) } : null }}>
     <main className={`desktop-shell desktop-shell--${activeSection}${personalMode ? ' desktop-shell--personal' : ' desktop-shell--project-mode'}`}>
       <header className="topbar">
         <div className="brand"><span className="brand__emblem"><Sparkles size={19} /></span><span className="brand__name">NORMANDY</span><span className="brand__edition">DESKTOP</span></div>
           <div className="topbar__context"><button type="button" className="topbar__project" onClick={() => navigateWorkspace('project')} title={personalMode ? 'Abrir workspace Projeto' : project || 'Nenhum projeto selecionado'}><FolderKanban size={15} /><span className="topbar__project-label">{personalMode ? 'PERFIL' : 'PROJETO'}</span><strong>{personalMode ? 'Conversa livre' : projectLabel}</strong><span className="topbar__project-action">{personalMode ? 'Abrir projeto' : 'Selecionar'}</span></button>{!personalMode && project && <span className="topbar__worktree" title={selectedWorktreeDirectory ?? project}><small>Worktree</small><strong>{activeWorktreeLabel || 'principal'}</strong></span>}</div>
           <ConnectionBadge state={activeConnection} version={activeVersion} endpoint={activeEndpoint} otherInstanceDetected={personalMode ? false : otherOpenCodeInstance} onRetry={() => void (personalMode ? checkPersonalConnection() : checkConnection())} />
         <button className="topbar__settings" onClick={() => navigateWorkspace('settings')} title="Configurações" aria-label="Configurações"><Settings2 size={18} /></button>
-      </header>
+        </header>
+
+        <ProjectTabs
+          snapshot={projectRegistrySnapshot}
+          windowContext={projectWindowContext}
+          operationStatuses={projectOperationStatuses}
+          busy={projectRegistryBusy}
+          error={projectRegistryError}
+          preview={projectTabsPreviewRequested}
+          onAdd={() => void chooseProject()}
+          onOpen={(projectId) => void selectProjectTab(projectId, 'open')}
+          onSelect={(projectId) => void selectProjectTab(projectId)}
+          onClose={(projectId) => void closeProjectTab(projectId)}
+          onReassociate={(projectId) => void reassociateProject(projectId)}
+        />
 
       {mirrorAutomationNotice && !mirrorOpen && <div className="mirror-dialog__notice mirror-autonomy-toast" role="status" aria-live="polite"><span>{mirrorAutomationNotice}</span><button type="button" className="secondary-button" onClick={() => setMirrorAutomationNotice(null)}>Dispensar</button></div>}
 
         <MainNavigation activeSection={activeSection} onNavigate={navigateWorkspace} />
 
-      <div className="workspace">
+      <div className={`workspace${activeSection === 'chat' ? ' workspace--dashboard' : ''}`} id="project-workspace">
         {activeSection === 'visualqa' ? <VisualQaPanel key={`${project}:${sessionId ?? 'no-session'}`} directory={personalMode ? '' : project} sessionId={personalMode ? null : sessionId} nativeAvailable={isTauri()} /> : <>
-        <div className="visual-column"><AssistantPanel personalMode={personalMode} personalPortraitUrl={personalMode ? mirrorPortraitDataUrl : null} /></div>
-          <div className="conversation-column"><ChatPanel messages={messages} connection={activeConnection} sending={sending} canCancel={canAbortSession && Boolean(sessionId) && !isActivityVisualPreview} error={error} onSend={(text, attachments, onSubmitted, selectedWorkMode, analysis, route) => sendMessage(text, attachments, undefined, onSubmitted, selectedWorkMode, analysis, route)} onAnalyzeVisual={analyzeProjectVisual} onLoadVisualAnalyses={loadProjectVisualAnalyses} activeSessionId={sessionId} externalVisualAnalysis={preparedProjectVisualAnalysis} onClearExternalVisualAnalysis={clearPreparedProjectVisualAnalysis} onCancel={cancelCurrentSession} canPrepareContinuation={canPrepareContinuation} onPrepareContinuation={prepareContinuation} draftPrefill={visualPreviewDraft} onDraftPrefillConsumed={() => setVisualPreviewDraft(null)} assetDirectory={project} currentActivity={currentLiveActivity} workMode={workMode} onWorkModeChange={setWorkMode} demoLabel={isActivityVisualPreview ? 'PRÉVIA VISUAL — atividades e mensagens fictícias para revisão; não correspondem a uma execução real.' : isReportVisualPreview ? 'PRÉVIA ISOLADA: mensagem fictícia de teste; não é uma conversa real.' : null} openReportOnMount={isReportDialogPreview} providers={personalMode ? personalProviders : providers} selectedModel={selectedModel} onSelectModel={selectConversationModel} executionLabel={executionStatusLabel(executionStatus)} executionStatus={executionStatus} freeMode={personalMode} personalPortraitUrl={mirrorPortraitDataUrl} /></div>
+        <div className="visual-column"><AssistantPanel personalMode={personalMode} personalPortraitUrl={personalMode ? mirrorPortraitDataUrl : null} /><SessionStatusPanel project={personalMode ? 'Conversa livre' : projectLabel} worktree={personalMode ? '' : activeWorktreeLabel} session={visibleSessions.find((session) => session.id === sessionId)?.title ?? null} model={selectedModel ? `${selectedModel.providerID}/${selectedModel.modelID}${selectedModel.variant ? ` · ${selectedModel.variant}` : ''}` : null} mode={workMode === 'visual' ? 'Mudar visual' : workMode === 'visual_analysis' ? 'Analisar visual' : 'Geral'} connection={activeConnection} version={activeVersion} executionStatus={executionStatus} messageCount={messages.length} /></div>
+          <div className="conversation-column"><ChatPanel messages={messages} connection={activeConnection} sending={sending} canCancel={canAbortSession && Boolean(sessionId) && !isActivityVisualPreview} error={error} onSend={(text, attachments, onSubmitted, selectedWorkMode, analysis, route) => sendMessage(text, attachments, undefined, onSubmitted, selectedWorkMode, analysis, route)} onAnalyzeVisual={analyzeProjectVisual} onLoadVisualAnalyses={loadProjectVisualAnalyses} activeSessionId={sessionId} externalVisualAnalysis={preparedProjectVisualAnalysis} onClearExternalVisualAnalysis={clearPreparedProjectVisualAnalysis} onCancel={cancelCurrentSession} canPrepareContinuation={canPrepareContinuation} onPrepareContinuation={prepareContinuation} draftPrefill={visualPreviewDraft} onDraftPrefillConsumed={() => setVisualPreviewDraft(null)} assetDirectory={project} currentActivity={currentLiveActivity} pendingQuestionForms={questionFormsSupported && !personalMode ? pendingQuestionForms : []} questionFormsEnabled={questionFormsSupported && !personalMode} questionFormsConnected={questionFormPreviewRequested || (questionFormsSupported && activeConnection === 'connected' && !personalMode)} onReplyToQuestionForm={replyToQuestionForm} onCancelQuestionForm={cancelQuestionForm} workMode={workMode} onWorkModeChange={setWorkMode} demoLabel={isActivityVisualPreview ? 'PRÉVIA VISUAL — atividades e mensagens fictícias para revisão; não correspondem a uma execução real.' : questionFormPreviewRequested ? 'PRÉVIA VISUAL — formulário sintético para revisão da interface; não representa uma execução OpenCode.' : isReportVisualPreview ? 'PRÉVIA ISOLADA: mensagem fictícia de teste; não é uma conversa real.' : null} openReportOnMount={isReportDialogPreview} providers={personalMode ? personalProviders : providers} selectedModel={selectedModel} onSelectModel={selectConversationModel} executionLabel={executionStatusLabel(executionStatus)} executionStatus={executionStatus} freeMode={personalMode} personalPortraitUrl={mirrorPortraitDataUrl} /></div>
             <aside className="context-column">{sessionMenuPreview && <div className="visual-demo-banner" role="note">PRÉVIA VISUAL — sessão fictícia de teste; nenhuma API ou operação real será chamada.</div>}<ProjectPanel project={personalMode ? 'Conversa livre' : project} sessions={visibleSessions} activeSession={sessionId} nativeAvailable={isTauri()} onPick={personalMode ? enterProjectMode : chooseProject} onNewSession={() => void createPersonalSession()} onSelectSession={(id) => void loadSession(id)} onRenameSession={renameSession} onDeleteSession={deleteSession} isSessionRunning={isSessionRunning} getSessionDisplayStatus={getSessionDisplayStatus} onOpenInstructions={() => personalMode ? openPersonalityEditor() : setProjectInstructionsOpen(true)} instructionStatus={instructionStatusMatchesContext(instructionContextStatus, personalMode, project, sessionId)} onRefreshInstructionStatus={() => refreshInstructionContext(sessionId, personalMode, project)} personal={personalMode} onOpenMirror={() => void openPersonalMirror()} /><TaskProgressPanel progress={taskProgressBySession[activeActivityKey] ?? { steps: [], since: 0, updatedAt: null }} executionStatus={executionStatus} sessionId={sessionId} connection={activeConnection} /><ActivityPanel activities={sessionId ? activitiesBySession[activeActivityKey] ?? [] : []} conclusions={sessionId ? conclusionsBySession[activeActivityKey] ?? [] : []} dismissals={sessionId ? activityDismissalsBySession[activeActivityKey] ?? [] : []} onDismissActivity={(activity) => dismissActivityRecord('activity', activity.id)} onDismissConclusion={(conclusion) => dismissActivityRecord('conclusion', conclusion.id)} status={executionStatus} activeSessionId={sessionId} permissionBusyId={permissionBusyId} onPermissionResponse={respondToPermission} onSaveManualCompletion={saveManualTaskCompletion} onRemoveManualCompletion={removeManualTaskCompletion} connection={activeConnection} streamConnection={streamConnectionBySession[activeActivityKey] ?? 'unknown'} lastEvent={lastEventBySession[activeActivityKey] ?? null} technicalError={executionError} /><div className="security-note"><ShieldCheck size={14} /><span>{personalMode ? 'Perfil pessoal separado; sem acesso a projetos.' : 'Conexão restrita ao computador local.'}</span></div>{visualPreview && !visualPreviewClosed && <VisualPreviewPanel preview={visualPreview} history={visualPreviewHistory} busy={visualPreviewBusy} canApply={visualPreviewCanApply} onApply={applyVisualPreview} onAdjust={requestVisualPreviewAdjustments} onClose={() => setVisualPreviewClosed(true)} />}{visualPreview && visualPreviewClosed && !visualPreview.applied && <button type="button" className="visual-preview-empty" onClick={() => setVisualPreviewClosed(false)}><strong>Prévia visual pendente</strong><span>Reabrir a versão mais recente antes de aplicar.</span></button>}</aside>
         </>}
       </div>

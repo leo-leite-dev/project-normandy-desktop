@@ -53,6 +53,34 @@ describe('eventos e atividades OpenCode', () => {
     expect(executionStatusFromRuntimeEvent(runtimeEvent({ eventType: 'session.error', activityStatus: 'interrupted' }))).toBe('interrupted');
     expect(executionStatusFromRuntimeEvent(runtimeEvent({ eventType: 'session.status', activityStatus: 'running' }))).toBe('running');
     expect(executionStatusFromRuntimeEvent(runtimeEvent({ eventType: 'session.next.tool.failed' }))).toBe('processing');
+    expect(executionStatusFromRuntimeEvent(runtimeEvent({ eventType: 'session.form.created' }))).toBe('awaiting_input');
+    expect(executionStatusFromRuntimeEvent(runtimeEvent({ eventType: 'session.form.replied' }))).toBe('processing');
+  });
+
+  it('mantém a pergunta ligada ao formID e remove-a após resposta ou cancelamento', () => {
+    const form = {
+      id: 'frm_pending', sessionID: 'ses_fake_1', title: 'Escolha o layout',
+      fields: [{ key: 'layout', type: 'string' as const, options: [{ value: 'wide', label: 'Ampla' }] }],
+      state: 'pending' as const,
+    };
+    const pending = mergeSessionActivity([], runtimeEvent({
+      eventType: 'session.form.created', activityId: 'form:frm_pending', activityStatus: 'waiting',
+      tool: 'question', formId: form.id, form,
+    }));
+    expect(pending[0]).toMatchObject({ formId: form.id, form: { id: form.id }, status: 'waiting' });
+
+    const answered = mergeSessionActivity(pending, runtimeEvent({
+      eventId: 'evt_form_answered', eventType: 'session.form.replied', activityId: 'form:frm_pending',
+      activityStatus: 'completed', formId: form.id,
+    }));
+    expect(answered[0]).toMatchObject({ formId: form.id, status: 'completed' });
+    expect(answered[0]?.form).toBeUndefined();
+    const delayedSnapshot = mergeSessionActivity(answered, runtimeEvent({
+      eventId: 'evt_form_snapshot_after_reply', eventType: 'session.form.created', activityId: `form:${form.id}`,
+      activityStatus: 'waiting', formId: form.id, form,
+    }));
+    expect(delayedSnapshot[0]?.status).toBe('completed');
+    expect(delayedSnapshot[0]?.form).toBeUndefined();
   });
 
   it('reconcilia a ferramenta question contra estado oficial sem afirmar que está aguardando uma resposta', () => {

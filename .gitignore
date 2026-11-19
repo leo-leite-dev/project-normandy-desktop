@@ -9,8 +9,23 @@ test-results/
 src-tauri/target/
 src-tauri/gen/
 artifacts/
+# Isolated local OpenCode/Tauri validation runtime, logs, and build artifacts
+.opencode-v2.2.7-validation-20261117/
+/release-backups/
+/.release-snapshot-forms-v227-20261118/
+/tauri-dev-main-1421.cmd
+/tauri.main-1421.conf.json
+/tauri.phase3-final-validation.conf.json
+/tauri.phase3-validation.conf.json
+/vite.main-1421.config.ts
+# Local 3D validation runs and generated model/render outputs
+/references/normandy-*/
+/src-tauri/tauri.phase2b-persistence-validation-v2.conf.json
+/src-tauri/tauri.phase2b-persistence-validation.conf.json
+/src-tauri/tauri.phase2b-validation.conf.json
 # Official OpenCode v2 runtime provisioned locally for development and Tauri bundles
 .opencode-v2.2.5/
+.opencode-v2.2.7/
 
 # Local environment and credentials
 .env
@@ -64,6 +79,6 @@ logs/
 .DS_Store
 Thumbs.db
 Desktop.ini
-screenshots/*.png
+screenshots/
 .normandy/screenshots/*
 !.normandy/screenshots/.gitignore
