@@ -1,6 +1,7 @@
 import { Check, ChevronDown, ExternalLink, Folder, GitBranch, GitPullRequest, LoaderCircle, Play, RefreshCw, Square, Wifi, X } from 'lucide-react';
 import { listen } from '@tauri-apps/api/event';
 import { useCallback, useEffect, useRef, useState } from 'react';
+import { RegisteredProjectServersInspector } from './RegisteredProjectServersInspector';
 import type { FinishStagePlan, FinishStageProgress, ProjectDevScript, ProjectDevServerInfo, ProjectLocalhostCandidate, ProjectWorktree, ProjectWorktreeSnapshot } from '../types';
 import { PROJECT_WORKTREE_SWITCH_LOCK_EVENT, clearProjectLocalhostDraft, clearProjectLocalhostSelection, normalizedDirectory, parseFinishStageProgress, projectEnvironment, projectLocalhostDraftFor, projectLocalhostSelectionFor, projectWorktreeSwitchIsLocked, rememberProjectLocalhostDraft, rememberProjectLocalhostSelection, requestProjectWorktreeSelection, setProjectFinishStageRunning } from '../services/project-environment';
 
@@ -67,6 +68,11 @@ function currentLoopbackOrigin(): string | null {
   } catch { return null; }
 }
 
+function errorMessage(reason: unknown, fallback: string): string {
+  if (reason instanceof Error) return reason.message;
+  return typeof reason === 'string' && reason.trim() ? reason : fallback;
+}
+
 function urlPort(value: string): string {
   try {
     const url = new URL(value);
@@ -129,12 +135,12 @@ export function ProjectEnvironmentSection({ activeDirectory, nativeAvailable, fi
         if (!isCurrentRequest()) return;
         setSnapshot(null);
         onRepositoryRootChanged(activeDirectory, activeDirectory);
-        errors.push(reason instanceof Error ? reason.message : 'Não foi possível consultar o ambiente do projeto.');
+        errors.push(errorMessage(reason, 'Não foi possível consultar o ambiente do projeto.'));
       }
       const [nextScripts, nextCandidates, nextServer, nextManualServer] = await Promise.allSettled([
         projectEnvironment.devScripts(activeDirectory),
         projectEnvironment.localhostCandidates(activeDirectory, currentLoopbackOrigin()),
-        projectEnvironment.devServerStatus(activeDirectory),
+        projectEnvironment.devServerStatus(activeDirectory, currentLoopbackOrigin()),
         savedManualSelection?.url
           ? projectEnvironment.connectLocalhost(activeDirectory, savedManualSelection.url)
           : Promise.resolve(null),
@@ -147,17 +153,32 @@ export function ProjectEnvironmentSection({ activeDirectory, nativeAvailable, fi
       else errors.push(nextCandidates.reason instanceof Error ? nextCandidates.reason.message : 'Não foi possível detectar servidores localhost.');
        if (nextServer.status === 'fulfilled') setManagedServer(nextServer.value);
        else errors.push(nextServer.reason instanceof Error ? nextServer.reason.message : 'Não foi possível consultar o servidor gerenciado.');
-       if (savedManualSelection?.url && nextManualServer.status === 'fulfilled' && nextManualServer.value) {
-         rememberProjectLocalhostSelection(serverSelectionDirectory, nextManualServer.value);
-         setManualServer({ directory: serverSelectionDirectory, info: nextManualServer.value });
-         setUrlDraft(nextManualServer.value.url ?? savedManualSelection.url);
-        } else if (savedManualSelection?.url && nextManualServer.status === 'rejected') {
-         const failedManualServer = { ...savedManualSelection, state: 'failed' as const, httpStatus: null, error: nextManualServer.reason instanceof Error ? nextManualServer.reason.message : 'A conexão manual não pôde ser validada.' };
-         rememberProjectLocalhostSelection(serverSelectionDirectory, failedManualServer);
-         setManualServer({ directory: serverSelectionDirectory, info: failedManualServer });
-          setUrlDraft(savedManualSelection.url);
-          errors.push(failedManualServer.error ?? 'A conexão manual não pôde ser validada.');
-       } else if (savedLocalhostDraft) {
+        const restoredManual = nextManualServer.status === 'fulfilled' ? nextManualServer.value : null;
+        if (savedManualSelection?.url && restoredManual?.url
+          && ['connected', 'running'].includes(restoredManual.state)
+          && restoredManual.httpStatus !== null && restoredManual.httpStatus >= 200 && restoredManual.httpStatus < 300) {
+          rememberProjectLocalhostSelection(serverSelectionDirectory, restoredManual);
+          setManualServer({ directory: serverSelectionDirectory, info: restoredManual });
+          setUrlDraft(restoredManual.url);
+        } else if (savedManualSelection?.url) {
+          clearProjectLocalhostSelection(serverSelectionDirectory);
+          clearProjectLocalhostDraft(serverSelectionDirectory);
+          setManualServer(null);
+          const recoveredFrontend = nextServer.status === 'fulfilled'
+            && nextServer.value.verifiedForWorktree
+            && nextServer.value.url
+            && ['connected', 'running'].includes(nextServer.value.state)
+            && nextServer.value.httpStatus !== null
+            && nextServer.value.httpStatus >= 200 && nextServer.value.httpStatus < 300
+            ? nextServer.value : null;
+          setUrlDraft(recoveredFrontend?.url ?? '');
+          const failure = nextManualServer.status === 'rejected'
+            ? errorMessage(nextManualServer.reason, 'A conexão salva não respondeu como frontend.')
+            : restoredManual?.error ?? 'A conexão salva não respondeu com um frontend HTTP válido.';
+          errors.push(recoveredFrontend
+            ? `A conexão localhost antiga foi descartada; retomado o frontend confirmado da worktree em ${recoveredFrontend.url}. ${failure}`
+            : `A conexão localhost antiga foi descartada por estar inválida ou indisponível. ${failure}`);
+        } else if (savedLocalhostDraft) {
          setUrlDraft(savedLocalhostDraft);
        } else if (nextServer.status === 'fulfilled' && nextServer.value.url && ['running', 'connected'].includes(nextServer.value.state) && nextServer.value.verifiedForWorktree && nextServer.value.httpStatus !== null && nextServer.value.httpStatus >= 200 && nextServer.value.httpStatus < 300) {
          setUrlDraft((current) => current.trim() ? current : nextServer.value.url ?? '');
@@ -182,7 +203,7 @@ export function ProjectEnvironmentSection({ activeDirectory, nativeAvailable, fi
     if (serverStatusInFlight.current.has(requestKey)) return;
     serverStatusInFlight.current.add(requestKey);
     try {
-      const nextServer = await projectEnvironment.devServerStatus(activeDirectory);
+      const nextServer = await projectEnvironment.devServerStatus(activeDirectory, currentLoopbackOrigin());
       if (requestedDirectory !== currentDirectory.current) return;
       setManagedServer(nextServer);
       const selectionDirectory = activeWorktree?.path ?? activeDirectory;
@@ -203,7 +224,7 @@ export function ProjectEnvironmentSection({ activeDirectory, nativeAvailable, fi
       }
     } catch (reason) {
       if (requestedDirectory === currentDirectory.current) {
-        setError(reason instanceof Error ? reason.message : 'Não foi possível atualizar o servidor local.');
+        setError(errorMessage(reason, 'Não foi possível atualizar o servidor local.'));
       }
     } finally {
       serverStatusInFlight.current.delete(requestKey);
@@ -233,6 +254,8 @@ export function ProjectEnvironmentSection({ activeDirectory, nativeAvailable, fi
   }, []);
 
   const serverSelectionDirectory = activeWorktree?.path ?? activeDirectory;
+  const worktreeCandidates = candidates.filter((candidate) => candidate.verifiedForWorktree);
+  const otherCandidates = candidates.filter((candidate) => !candidate.verifiedForWorktree);
   const connectedServer = projectLocalhostSelectionFor(serverSelectionDirectory)
     ?? (manualServer?.directory === serverSelectionDirectory ? manualServer.info : null);
   const localhostDraft = projectLocalhostDraftFor(serverSelectionDirectory);
@@ -278,7 +301,7 @@ export function ProjectEnvironmentSection({ activeDirectory, nativeAvailable, fi
     try {
       await requestProjectWorktreeSelection(next.projectDirectory);
     } catch (reason) {
-      setError(reason instanceof Error ? reason.message : 'Não foi possível trocar de worktree.');
+      setError(errorMessage(reason, 'Não foi possível trocar de worktree.'));
     } finally { setSwitchBusy(false); }
   }
 
@@ -296,7 +319,7 @@ export function ProjectEnvironmentSection({ activeDirectory, nativeAvailable, fi
       setManualServer({ directory: selectionDirectory, info: connected });
       setUrlDraft(connected.url ?? url);
     } catch (reason) {
-      setError(reason instanceof Error ? reason.message : 'Não foi possível conectar ao localhost.');
+      setError(errorMessage(reason, 'Não foi possível conectar ao localhost.'));
     } finally { setBusy(false); }
   }
 
@@ -315,7 +338,7 @@ export function ProjectEnvironmentSection({ activeDirectory, nativeAvailable, fi
       setManagedServer(started);
       if (started.url) setUrlDraft(started.url);
     } catch (reason) {
-      setError(reason instanceof Error ? reason.message : 'Não foi possível iniciar o script de desenvolvimento.');
+      setError(errorMessage(reason, 'Não foi possível iniciar o script de desenvolvimento.'));
     } finally { serverActionInFlight.current = false; setBusy(false); }
   }
 
@@ -327,7 +350,7 @@ export function ProjectEnvironmentSection({ activeDirectory, nativeAvailable, fi
       await projectEnvironment.stopDevServer(activeDirectory);
       setManagedServer(await projectEnvironment.devServerStatus(activeDirectory));
     } catch (reason) {
-      setError(reason instanceof Error ? reason.message : 'Não foi possível encerrar o servidor iniciado pela Normandy.');
+      setError(errorMessage(reason, 'Não foi possível encerrar o servidor iniciado pela Normandy.'));
     } finally { serverActionInFlight.current = false; setBusy(false); }
   }
 
@@ -335,7 +358,7 @@ export function ProjectEnvironmentSection({ activeDirectory, nativeAvailable, fi
     if (!server?.url) return;
     setBusy(true); setError(null);
     try { await projectEnvironment.openLocalhost(server.url); }
-    catch (reason) { setError(reason instanceof Error ? reason.message : 'Não foi possível abrir o localhost no navegador.'); }
+    catch (reason) { setError(errorMessage(reason, 'Não foi possível abrir o localhost no navegador.')); }
     finally { setBusy(false); }
   }
 
@@ -459,10 +482,15 @@ export function ProjectEnvironmentSection({ activeDirectory, nativeAvailable, fi
           <button type="button" className="secondary-button" disabled={busy || !nativeAvailable || !activeDirectory || !urlDraft.trim()} onClick={() => void connect(urlDraft)}><Wifi size={12} /> Conectar</button>
         </div>
         {localhostDraft && <small className="project-environment__muted" role="status">URL informada; Mudar visual validará e usará esta origem no próximo envio.</small>}
-        {candidates.length > 0 && <div className="project-environment__candidates">
-          <small title="Frontends cujo processo não pôde ser associado automaticamente à worktree; revise a origem antes de conectar.">{candidates.some((candidate) => candidate.verifiedForWorktree) ? 'Frontends identificados nesta worktree:' : 'Detectados — confirmar origem:'}</small>
-          {candidates.map((candidate) => <button type="button" key={candidate.url} disabled={busy} title={`HTTP ${candidate.httpStatus} · ${candidate.verifiedForWorktree ? 'origem da worktree verificada' : 'origem não verificada'}`} onClick={() => { setUrlDraft(candidate.url); void connect(candidate.url); }}>{candidate.url} · HTTP {candidate.httpStatus}</button>)}
+        {worktreeCandidates.length > 0 && <div className="project-environment__candidates">
+          <small>Frontends vinculados a esta worktree:</small>
+          {worktreeCandidates.map((candidate) => <button type="button" key={candidate.url} disabled={busy} title={`HTTP ${candidate.httpStatus} · processo associado à worktree`} onClick={() => { setUrlDraft(candidate.url); void connect(candidate.url); }}>{candidate.url} · HTTP {candidate.httpStatus}</button>)}
         </div>}
+        {otherCandidates.length > 0 && <details className="project-environment__candidates project-environment__other-candidates">
+          <summary>Outros frontends locais — origem fora desta worktree ou não identificada ({otherCandidates.length})</summary>
+          <small>Estes servidores não são atribuídos ao projeto atual. Confirme a origem antes de conectar.</small>
+          {otherCandidates.map((candidate) => <button type="button" key={candidate.url} disabled={busy} title={`HTTP ${candidate.httpStatus} · origem não associada à worktree atual`} onClick={() => { setUrlDraft(candidate.url); void connect(candidate.url); }}>{candidate.url} · HTTP {candidate.httpStatus}</button>)}
+        </details>}
         {scripts.length > 0 && <div className="project-environment__start">
           <label className="project-environment__field">Script
             <select aria-label="Script de desenvolvimento" value={selectedScript} onChange={(event) => setSelectedScript(event.target.value)} disabled={busy || !nativeAvailable || !activeDirectory || ['starting', 'running'].includes(managedServer?.state ?? '')}>
@@ -477,6 +505,7 @@ export function ProjectEnvironmentSection({ activeDirectory, nativeAvailable, fi
           {canOpenLocal && <button type="button" className="secondary-button" disabled={busy || server?.state === 'starting' || (server?.httpStatus ?? null) === null || (server?.httpStatus ?? 0) < 200 || (server?.httpStatus ?? 0) >= 300} onClick={() => void openLocal()}><ExternalLink size={12} /> Abrir local</button>}
         </div>}
       </div>
+      <RegisteredProjectServersInspector nativeAvailable={nativeAvailable} />
       {nativeAvailable && snapshot && snapshot.worktrees.length === 1 && <small className="project-environment__muted">Nenhuma outra worktree registrada.</small>}
       {nativeAvailable && scripts.length === 0 && activeDirectory && <small className="project-environment__muted" title="Nenhum script dev/start/serve/preview conhecido foi detectado no package.json. Nenhuma dependência será instalada.">Nenhum script dev/start/serve/preview conhecido.</small>}
     </div>}

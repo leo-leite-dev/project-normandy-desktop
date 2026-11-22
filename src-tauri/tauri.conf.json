@@ -28,7 +28,11 @@
     "windows": { "nsis": { "installerIcon": "icons/icon.ico" } },
     "resources": {
       "../.opencode-v2.2.5/opencode.exe": ".opencode-v2.2.5/opencode.exe",
-      "opencode-MIT-LICENSE.txt": "opencode-MIT-LICENSE.txt"
+      "opencode-MIT-LICENSE.txt": "opencode-MIT-LICENSE.txt",
+      "../scripts/capture-visual-preview.mjs": "scripts/capture-visual-preview.mjs",
+      "../scripts/create-visual-comparison.mjs": "scripts/create-visual-comparison.mjs",
+      "../node_modules/playwright": "node_modules/playwright",
+      "../node_modules/playwright-core": "node_modules/playwright-core"
     }
   }
 }

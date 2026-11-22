@@ -134,12 +134,15 @@ export const openCode = {
   },
   projectScreenshotCapture: (directory: string, url: string, route: string, page: string, date: string, phase: 'antes' | 'depois', interactiveAuth: boolean) =>
     invoke<void>('project_screenshot_capture', { directory, url, route, page, date, phase, interactiveAuth }),
+  projectScreenshotCaptureManual: (worktreeDirectory: string, url: string, route: string, viewportOnly: boolean, interactiveAuth: boolean, settleMs: number) =>
+    invoke<string>('project_screenshot_capture_manual', { worktreeDirectory, url, route, viewportOnly, interactiveAuth, settleMs }),
   projectScreenshotCompare: (directory: string, page: string, date: string) =>
     invoke<void>('project_screenshot_compare', { directory, page, date }),
   projectDevScripts: (directory: string) => invoke<unknown>('project_dev_scripts', { directory }),
   projectLocalhostCandidates: (directory: string, excludeUrl: string | null) => invoke<unknown>('project_localhost_candidates', { directory, excludeUrl }),
   projectDevServerStart: (directory: string, scriptName: string, excludeUrl: string | null) => invoke<unknown>('project_dev_server_start', { directory, scriptName, excludeUrl }),
-  projectDevServerStatus: (directory: string) => invoke<unknown>('project_dev_server_status', { directory }),
+  projectDevServerStatus: (directory: string, excludeUrl: string | null) =>
+    invoke<unknown>('project_dev_server_status', { directory, excludeUrl }),
   projectLocalhostConnect: (directory: string, url: string) => invoke<unknown>('project_localhost_connect', { directory, url }),
   projectLocalhostOpen: (url: string) => invoke<void>('project_localhost_open', { url }),
   projectDevServerStop: (directory: string) => invoke<void>('project_dev_server_stop', { directory }),
@@ -235,6 +238,18 @@ export const openCode = {
 };
 
 export interface ModelSelection { providerID: string; modelID: string; variant?: string; }
+
+export function modelSelectionFromHistory(value: unknown): ModelSelection | null {
+  if (!value || typeof value !== 'object' || Array.isArray(value)) return null;
+  const model = value as Record<string, unknown>;
+  if (typeof model.providerID !== 'string' || !model.providerID
+    || typeof model.modelID !== 'string' || !model.modelID) return null;
+  const variant = typeof model.variant === 'string' && model.variant.length > 0 && model.variant !== 'default'
+    ? model.variant
+    : undefined;
+  return { providerID: model.providerID, modelID: model.modelID, ...(variant ? { variant } : {}) };
+}
+
 export interface ImageGeneratorSelection { providerID: string; modelID: string; providerName: string; modelName: string; }
 export interface ProviderCost { input?: number; output?: number; }
 export interface ProviderModel {

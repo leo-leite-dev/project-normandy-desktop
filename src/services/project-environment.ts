@@ -313,17 +313,23 @@ export function parseProjectPreviewsUiListing(value: unknown): ProjectPreviewIma
   }
   const parsed = images.map((value): ProjectPreviewImage | null => {
     const item = record(value);
+    const relativePath = typeof item?.['relativePath'] === 'string' ? item['relativePath'] : null;
+    const pathParts = relativePath?.split('/') ?? [];
+    const allowedPrefix = relativePath?.startsWith('previews-ui/')
+      || relativePath?.startsWith('screenshots/')
+      || relativePath?.startsWith('.normandy/screenshots/')
+      || relativePath?.startsWith('global-screenshots/');
+    const safeParts = pathParts.every((part, index) => part !== '' && part !== '.' && part !== '..'
+      && (!part.startsWith('.') || (index === 0 && part === '.normandy' && pathParts[1] === 'screenshots')));
     if (!item || typeof item['filename'] !== 'string' || item['filename'].length < 1 || item['filename'].length > 512
       || /[\\/\u0000-\u001f\u007f]/.test(item['filename'])
-      || typeof item['relativePath'] !== 'string' || item['relativePath'].length > 2_048
-      || !item['relativePath'].startsWith('previews-ui/')
-      || item['relativePath'].split('/').some((part) => !part || part === '.' || part === '..' || part.startsWith('.'))
-      || item['relativePath'].split('/').at(-1) !== item['filename']
+      || typeof relativePath !== 'string' || relativePath.length > 2_048 || !allowedPrefix || !safeParts
+      || pathParts.at(-1) !== item['filename']
       || !['image/png', 'image/jpeg', 'image/webp'].includes(String(item['mime']))
       || typeof item['size'] !== 'number' || !Number.isSafeInteger(item['size']) || item['size'] < 1 || item['size'] > 20 * 1024 * 1024
       || typeof item['modifiedAt'] !== 'number' || !Number.isSafeInteger(item['modifiedAt']) || item['modifiedAt'] < 0) return null;
     return {
-      filename: item['filename'], relativePath: item['relativePath'], mime: item['mime'] as ProjectPreviewImage['mime'],
+      filename: item['filename'], relativePath, mime: item['mime'] as ProjectPreviewImage['mime'],
       size: item['size'], modifiedAt: item['modifiedAt'],
     };
   });
@@ -425,11 +431,13 @@ export const projectEnvironment = {
     if (candidates.some((candidate) => candidate === null)) throw new Error('Um servidor localhost detectado tem dados inválidos.');
     return candidates as ProjectLocalhostCandidate[];
   },
-  async devServerStatus(directory: string): Promise<ProjectDevServerInfo> {
-    return parseServerInfo(await openCode.projectDevServerStatus(directory));
+  async devServerStatus(directory: string, excludeUrl: string | null = null): Promise<ProjectDevServerInfo> {
+    return parseServerInfo(await openCode.projectDevServerStatus(directory, excludeUrl));
   },
   captureScreenshot: (directory: string, url: string, route: string, page: string, date: string, phase: 'antes' | 'depois', interactiveAuth = false): Promise<void> =>
     openCode.projectScreenshotCapture(directory, url, route, page, date, phase, interactiveAuth),
+  captureManualScreenshot: (worktreeDirectory: string, url: string, route: string, viewportOnly = true, interactiveAuth = false, settleMs = 1_200): Promise<string> =>
+    openCode.projectScreenshotCaptureManual(worktreeDirectory, url, route, viewportOnly, interactiveAuth, settleMs),
   compareScreenshots: (directory: string, page: string, date: string): Promise<void> =>
     openCode.projectScreenshotCompare(directory, page, date),
   async startDevServer(directory: string, scriptName: string, excludeUrl: string | null = null): Promise<ProjectDevServerInfo> {

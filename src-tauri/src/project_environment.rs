@@ -19,6 +19,9 @@ const MAX_SERVER_LOG_CHARS: usize = 2_000;
 const SERVER_START_TIMEOUT: Duration = Duration::from_secs(45);
 const SERVER_LISTENER_PROBE_INTERVAL: Duration = Duration::from_secs(3);
 const NORMANDY_DEV_SERVER_PORT: u16 = 1420;
+const MAX_PROJECT_SCREENSHOT_BYTES: u64 = 20 * 1024 * 1024;
+static MANUAL_SCREENSHOT_SEQUENCE: std::sync::atomic::AtomicU64 =
+    std::sync::atomic::AtomicU64::new(0);
 static LOCALHOST_HTTP_CLIENT: std::sync::OnceLock<Result<reqwest::Client, String>> =
     std::sync::OnceLock::new();
 
@@ -71,6 +74,31 @@ pub(crate) struct ProjectLocalhostCandidate {
     pub port: u16,
     pub http_status: u16,
     pub verified_for_worktree: bool,
+}
+
+struct ProjectLocalhostDiscovery {
+    frontends: Vec<ProjectLocalhostCandidate>,
+    backend_ports: Vec<u16>,
+}
+
+fn associated_backend_ports(
+    listeners: &[LoopbackListener],
+    worktree_processes: &HashSet<u32>,
+    frontend_ports: &HashSet<u16>,
+    http_service_ports: &HashSet<u16>,
+) -> Vec<u16> {
+    let mut ports = listeners
+        .iter()
+        .filter(|listener| {
+            worktree_processes.contains(&listener.process_id)
+                && !frontend_ports.contains(&listener.port)
+                && http_service_ports.contains(&listener.port)
+        })
+        .map(|listener| listener.port)
+        .collect::<Vec<_>>();
+    ports.sort_unstable();
+    ports.dedup();
+    ports
 }
 
 #[derive(Debug, Clone, Copy, PartialEq, Eq, Hash)]
@@ -150,6 +178,9 @@ impl ProjectEnvironmentService {
 }
 
 fn invalid_managed_frontend_error(error: &str) -> bool {
+    if error.contains("API/backend") {
+        return false;
+    }
     if error.contains("HTTP 404") {
         return true;
     }
@@ -168,7 +199,10 @@ fn invalid_managed_frontend_error(error: &str) -> bool {
 }
 
 fn managed_root_404_needs_target_route_probe(server: &ProjectDevServerInfo, error: &str) -> bool {
-    server.script_name.is_some() && server.verified_for_worktree && error.contains("HTTP 404")
+    server.script_name.is_some()
+        && server.verified_for_worktree
+        && error.contains("HTTP 404")
+        && !error.contains("API/backend")
 }
 
 fn take_managed_server_if_current(
@@ -545,38 +579,231 @@ fn preview_modified_at(metadata: &fs::Metadata) -> u64 {
         .unwrap_or(0)
 }
 
+fn append_local_screenshots(
+    root: &Path,
+    screenshots_root: &Path,
+    entries_seen: &mut usize,
+    images: &mut Vec<ProjectPreviewImage>,
+    warnings: &mut Vec<String>,
+    omitted_warnings: &mut usize,
+) -> Result<(), String> {
+    let mut pages = fs::read_dir(screenshots_root)
+        .map_err(|_| "Não foi possível listar screenshots locais da worktree.".to_string())?
+        .collect::<Result<Vec<_>, _>>()
+        .map_err(|_| "Uma entrada de screenshots locais mudou durante a leitura.".to_string())?;
+    pages.sort_by_key(|entry| entry.file_name().to_string_lossy().to_ascii_lowercase());
+    for page in pages {
+        *entries_seen += 1;
+        if *entries_seen > MAX_PREVIEW_UI_SCAN_ENTRIES {
+            return Err(format!("As capturas excedem o limite de {MAX_PREVIEW_UI_SCAN_ENTRIES} entradas; a galeria não exibirá um inventário parcial."));
+        }
+        let page_name = page.file_name().to_string_lossy().into_owned();
+        if page_name.is_empty() || page_name.starts_with('.') || page_name.chars().any(char::is_control) {
+            continue;
+        }
+        let page_path = page.path();
+        let page_metadata = fs::symlink_metadata(&page_path)
+            .map_err(|_| "Uma pasta de screenshots locais mudou durante a leitura.".to_string())?;
+        if !page_metadata.is_dir() || page_metadata.file_type().is_symlink() {
+            continue;
+        }
+        let canonical_page = page_path.canonicalize()
+            .map_err(|_| "Uma pasta de screenshots locais não pôde ser normalizada.".to_string())?;
+        if !canonical_page.starts_with(screenshots_root) || !canonical_page.starts_with(root) {
+            return Err("Uma pasta de screenshots locais saiu da worktree ativa.".into());
+        }
+        let mut files = fs::read_dir(&canonical_page)
+            .map_err(|_| "Não foi possível listar arquivos de screenshots locais.".to_string())?
+            .collect::<Result<Vec<_>, _>>()
+            .map_err(|_| "Um arquivo de screenshot local mudou durante a leitura.".to_string())?;
+        files.sort_by_key(|entry| entry.file_name().to_string_lossy().to_ascii_lowercase());
+        for file in files {
+            *entries_seen += 1;
+            if *entries_seen > MAX_PREVIEW_UI_SCAN_ENTRIES {
+                return Err(format!("As capturas excedem o limite de {MAX_PREVIEW_UI_SCAN_ENTRIES} entradas; a galeria não exibirá um inventário parcial."));
+            }
+            let name = file.file_name().to_string_lossy().into_owned();
+            if name.is_empty() || name.starts_with('.') || name.chars().any(char::is_control) {
+                continue;
+            }
+            let file_path = file.path();
+            let metadata = fs::symlink_metadata(&file_path)
+                .map_err(|_| "Um arquivo de screenshot local mudou durante a leitura.".to_string())?;
+            if !metadata.is_file() || metadata.file_type().is_symlink() {
+                continue;
+            }
+            let Some(mime) = preview_image_mime(&file_path) else { continue; };
+            if metadata.len() == 0 || metadata.len() > MAX_PREVIEW_UI_IMAGE_BYTES {
+                if warnings.len() < 20 {
+                    warnings.push(format!("`{name}` foi ignorado por estar vazio ou exceder 20 MiB."));
+                } else {
+                    *omitted_warnings += 1;
+                }
+                continue;
+            }
+            let canonical = file_path.canonicalize()
+                .map_err(|_| "Um arquivo de screenshot local não pôde ser normalizado.".to_string())?;
+            if !canonical.starts_with(screenshots_root) || !canonical.starts_with(root) {
+                return Err("Um arquivo de screenshot local saiu da worktree ativa.".into());
+            }
+            images.push(ProjectPreviewImage {
+                filename: name,
+                relative_path: canonical.strip_prefix(root)
+                    .map_err(|_| "Um arquivo de screenshot local saiu da worktree ativa.".to_string())?
+                    .to_string_lossy().replace('\\', "/"),
+                mime: mime.into(),
+                size: metadata.len(),
+                modified_at: preview_modified_at(&metadata),
+            });
+            if images.len() > MAX_PREVIEW_UI_IMAGES {
+                return Err(format!("As pastas de capturas contêm mais de {MAX_PREVIEW_UI_IMAGES} imagens suportadas; organize-as para abrir a galeria."));
+            }
+        }
+    }
+    Ok(())
+}
+
+fn append_global_screenshots(
+    screenshots_root: &Path,
+    entries_seen: &mut usize,
+    images: &mut Vec<ProjectPreviewImage>,
+    warnings: &mut Vec<String>,
+    omitted_warnings: &mut usize,
+) -> Result<(), String> {
+    let mut files = fs::read_dir(screenshots_root)
+        .map_err(|_| "Não foi possível listar a biblioteca global de screenshots.".to_string())?
+        .collect::<Result<Vec<_>, _>>()
+        .map_err(|_| "Uma entrada da biblioteca global mudou durante a leitura.".to_string())?;
+    files.sort_by_key(|entry| entry.file_name().to_string_lossy().to_ascii_lowercase());
+    for file in files {
+        *entries_seen += 1;
+        if *entries_seen > MAX_PREVIEW_UI_SCAN_ENTRIES {
+            return Err(format!("A biblioteca global excede o limite de {MAX_PREVIEW_UI_SCAN_ENTRIES} entradas; a galeria não exibirá um inventário parcial."));
+        }
+        let name = file.file_name().to_string_lossy().into_owned();
+        if name.is_empty() || name.starts_with('.') || name.chars().any(char::is_control) {
+            continue;
+        }
+        let path = file.path();
+        let metadata = fs::symlink_metadata(&path)
+            .map_err(|_| "Um arquivo da biblioteca global mudou durante a leitura.".to_string())?;
+        if !metadata.is_file() || metadata.file_type().is_symlink() {
+            continue;
+        }
+        let Some(mime) = preview_image_mime(&path) else { continue; };
+        if metadata.len() == 0 || metadata.len() > MAX_PREVIEW_UI_IMAGE_BYTES {
+            if warnings.len() < 20 {
+                warnings.push(format!("`{name}` foi ignorado por estar vazio ou exceder 20 MiB."));
+            } else {
+                *omitted_warnings += 1;
+            }
+            continue;
+        }
+        let canonical = path.canonicalize()
+            .map_err(|_| "Um arquivo da biblioteca global não pôde ser normalizado.".to_string())?;
+        if !canonical.starts_with(screenshots_root) {
+            return Err("Um arquivo saiu da biblioteca global de screenshots.".into());
+        }
+        images.push(ProjectPreviewImage {
+            filename: name.clone(),
+            relative_path: format!("global-screenshots/{name}"),
+            mime: mime.into(),
+            size: metadata.len(),
+            modified_at: preview_modified_at(&metadata),
+        });
+        if images.len() > MAX_PREVIEW_UI_IMAGES {
+            return Err(format!("A galeria contém mais de {MAX_PREVIEW_UI_IMAGES} imagens suportadas; organize as capturas para continuar."));
+        }
+    }
+    Ok(())
+}
+
+fn optional_global_screenshots_root(path: &Path) -> Result<Option<PathBuf>, String> {
+    match fs::symlink_metadata(path) {
+        Ok(metadata) if metadata.is_dir() && !metadata.file_type().is_symlink() => {
+            let canonical = path.canonicalize()
+                .map_err(|_| "A biblioteca global de screenshots não pôde ser normalizada.".to_string())?;
+            let parent = path.parent()
+                .ok_or("A biblioteca global de screenshots não possui uma raiz válida.")?
+                .canonicalize()
+                .map_err(|_| "A raiz da biblioteca global não pôde ser normalizada.".to_string())?;
+            if !canonical.starts_with(parent) {
+                return Err("A biblioteca global de screenshots saiu de sua raiz de dados.".into());
+            }
+            Ok(Some(canonical))
+        }
+        Ok(_) => Err("A biblioteca global de screenshots não é um diretório regular seguro.".into()),
+        Err(error) if error.kind() == std::io::ErrorKind::NotFound => Ok(None),
+        Err(_) => Err("Não foi possível validar a biblioteca global de screenshots.".into()),
+    }
+}
+
 fn project_previews_ui_list_sync(
     worktree_directory: String,
+    global_screenshots_path: PathBuf,
 ) -> Result<ProjectPreviewImagesListing, String> {
     let (root, previews_path) = previews_ui_directory(&worktree_directory)?;
-    let directory = display_path(&previews_path);
-    match fs::symlink_metadata(&previews_path) {
-        Ok(metadata) if metadata.is_dir() && !metadata.file_type().is_symlink() => {}
+    let global_screenshots_root = optional_global_screenshots_root(&global_screenshots_path)?;
+    let previews_root = match fs::symlink_metadata(&previews_path) {
+        Ok(metadata) if metadata.is_dir() && !metadata.file_type().is_symlink() => {
+            let canonical = previews_path
+                .canonicalize()
+                .map_err(|_| "A pasta previews-ui não pôde ser normalizada.".to_string())?;
+            if !canonical.starts_with(&root) {
+                return Err("A pasta previews-ui saiu dos limites da worktree ativa.".into());
+            }
+            Some(canonical)
+        }
         Ok(_) => return Err("A pasta previews-ui não é um diretório regular seguro.".into()),
-        Err(error) if error.kind() == std::io::ErrorKind::NotFound => {
-            return Ok(ProjectPreviewImagesListing {
-                directory,
-                exists: false,
-                images: Vec::new(),
-                warnings: Vec::new(),
-            });
+        Err(error) if error.kind() == std::io::ErrorKind::NotFound => None,
+        Err(_) => return Err("Não foi possível validar a pasta previews-ui da worktree ativa.".into()),
+    };
+    let screenshots_path = root.join(".normandy").join("screenshots");
+    let screenshots_root = match fs::symlink_metadata(&screenshots_path) {
+        Ok(metadata) if metadata.is_dir() && !metadata.file_type().is_symlink() => {
+            let canonical = screenshots_path
+                .canonicalize()
+                .map_err(|_| "A pasta local de screenshots não pôde ser normalizada.".to_string())?;
+            if !canonical.starts_with(&root) {
+                return Err("A pasta local de screenshots saiu dos limites da worktree ativa.".into());
+            }
+            Some(canonical)
         }
-        Err(_) => {
-            return Err("Não foi possível validar a pasta previews-ui da worktree ativa.".into())
+        Ok(_) => return Err("A pasta .normandy/screenshots não é um diretório regular seguro.".into()),
+        Err(error) if error.kind() == std::io::ErrorKind::NotFound => None,
+        Err(_) => return Err("Não foi possível validar as screenshots locais da worktree ativa.".into()),
+    };
+    let project_screenshots_path = root.join("screenshots");
+    let project_screenshots_root = match fs::symlink_metadata(&project_screenshots_path) {
+        Ok(metadata) if metadata.is_dir() && !metadata.file_type().is_symlink() => {
+            let canonical = project_screenshots_path.canonicalize()
+                .map_err(|_| "A pasta screenshots do projeto não pôde ser normalizada.".to_string())?;
+            if !canonical.starts_with(&root) {
+                return Err("A pasta screenshots saiu dos limites da worktree ativa.".into());
+            }
+            Some(canonical)
         }
+        Ok(_) => return Err("A pasta screenshots do projeto não é um diretório regular seguro.".into()),
+        Err(error) if error.kind() == std::io::ErrorKind::NotFound => None,
+        Err(_) => return Err("Não foi possível validar a pasta screenshots do projeto.".into()),
+    };
+    if previews_root.is_none() && screenshots_root.is_none()
+        && project_screenshots_root.is_none() && global_screenshots_root.is_none() {
+        return Ok(ProjectPreviewImagesListing {
+            directory: "Biblioteca global de screenshots e previews-ui".into(),
+            exists: false,
+            images: Vec::new(),
+            warnings: Vec::new(),
+        });
     }
-    let previews_root = previews_path
-        .canonicalize()
-        .map_err(|_| "A pasta previews-ui não pôde ser normalizada.".to_string())?;
-    if !previews_root.starts_with(&root) {
-        return Err("A pasta previews-ui saiu dos limites da worktree ativa.".into());
-    }
+    let directory = "Biblioteca global · screenshots e previews-ui da worktree ativa".into();
 
-    let mut pending = vec![(previews_root.clone(), 0usize)];
     let mut entries_seen = 0usize;
     let mut images = Vec::new();
     let mut warnings = Vec::new();
     let mut omitted_warnings = 0usize;
+    if let Some(previews_root) = previews_root.as_deref() {
+    let mut pending = vec![(previews_root.to_path_buf(), 0usize)];
     while let Some((folder, depth)) = pending.pop() {
         let mut entries = fs::read_dir(&folder)
             .map_err(|_| "Não foi possível listar imagens dentro de previews-ui.".to_string())?
@@ -653,6 +880,36 @@ fn project_previews_ui_list_sync(
             }
         }
     }
+    }
+    if let Some(screenshots_root) = screenshots_root.as_deref() {
+        append_local_screenshots(
+            &root,
+            screenshots_root,
+            &mut entries_seen,
+            &mut images,
+            &mut warnings,
+            &mut omitted_warnings,
+        )?;
+    }
+    if let Some(project_screenshots_root) = project_screenshots_root.as_deref() {
+        append_local_screenshots(
+            &root,
+            project_screenshots_root,
+            &mut entries_seen,
+            &mut images,
+            &mut warnings,
+            &mut omitted_warnings,
+        )?;
+    }
+    if let Some(global_screenshots_root) = global_screenshots_root.as_deref() {
+        append_global_screenshots(
+            global_screenshots_root,
+            &mut entries_seen,
+            &mut images,
+            &mut warnings,
+            &mut omitted_warnings,
+        )?;
+    }
     if omitted_warnings > 0 {
         warnings.push(format!(
             "… mais {omitted_warnings} arquivo(s) foram omitidos por limite de tamanho."
@@ -676,8 +933,12 @@ fn project_previews_ui_list_sync(
 #[tauri::command]
 pub(crate) async fn project_previews_ui_list(
     worktree_directory: String,
+    app: AppHandle,
 ) -> Result<ProjectPreviewImagesListing, String> {
-    tauri::async_runtime::spawn_blocking(move || project_previews_ui_list_sync(worktree_directory))
+    let global_screenshots_path = app.path().app_local_data_dir()
+        .map_err(|_| "A biblioteca local de screenshots não está disponível.".to_string())?
+        .join("screenshots");
+    tauri::async_runtime::spawn_blocking(move || project_previews_ui_list_sync(worktree_directory, global_screenshots_path))
         .await
         .map_err(|_| "A consulta da galeria previews-ui foi interrompida.".to_string())?
 }
@@ -697,24 +958,63 @@ fn valid_preview_image_signature(mime: &str, bytes: &[u8]) -> bool {
     }
 }
 
+fn normalize_preview_image_relative_path(relative: &str) -> Result<Vec<&str>, String> {
+    if let Some(local_path) = relative.strip_prefix(".normandy/screenshots/") {
+        let nested = normalize_project_file_relative_directory(local_path)?;
+        if nested.is_empty() {
+            return Err("O caminho da screenshot local está incompleto.".into());
+        }
+        let mut components = vec![".normandy", "screenshots"];
+        components.extend(nested);
+        return Ok(components);
+    }
+    normalize_project_file_relative_directory(relative)
+}
+
 fn project_previews_ui_image_read_sync(
     worktree_directory: String,
     relative_path: String,
     expected_size: u64,
     expected_modified_at: u64,
+    global_screenshots_path: PathBuf,
 ) -> Result<ProjectPreviewImageData, String> {
     let (root, previews_path) = previews_ui_directory(&worktree_directory)?;
-    let previews_root = previews_path.canonicalize().map_err(|_| {
-        "A pasta previews-ui não existe mais ou não pôde ser normalizada.".to_string()
-    })?;
-    if !previews_root.starts_with(&root) {
-        return Err("A pasta previews-ui saiu dos limites da worktree ativa.".into());
+    let components = normalize_preview_image_relative_path(&relative_path)?;
+    let global_screenshots_root = optional_global_screenshots_root(&global_screenshots_path)?;
+    let (allowed_root, global_image) = if components.len() >= 2 && components[0] == "previews-ui" {
+        (previews_path, false)
+    } else if components.len() >= 3 && components[0] == "screenshots" {
+        (root.join("screenshots"), false)
+    } else if components.len() >= 4 && components[0] == ".normandy" && components[1] == "screenshots" {
+        (root.join(".normandy").join("screenshots"), false)
+    } else if components.len() == 2 && components[0] == "global-screenshots" && !components[1].starts_with('.') {
+        (
+            global_screenshots_root.ok_or("A biblioteca global de screenshots não existe mais.")?,
+            true,
+        )
+    } else {
+        return Err("A imagem precisa estar em previews-ui ou em uma biblioteca Normandy de screenshots.".into());
+    };
+    if !global_image {
+        let root_metadata = fs::symlink_metadata(&allowed_root)
+            .map_err(|_| "A pasta da screenshot selecionada não existe mais.".to_string())?;
+        if !root_metadata.is_dir() || root_metadata.file_type().is_symlink() {
+            return Err("A pasta da screenshot selecionada não é segura.".into());
+        }
     }
-    let components = normalize_project_file_relative_directory(&relative_path)?;
-    if components.len() < 2 || components[0] != "previews-ui" {
-        return Err("A imagem solicitada precisa estar dentro de previews-ui.".into());
-    }
-    let candidate = root.join(components.iter().collect::<PathBuf>());
+    let images_root = if global_image { allowed_root.clone() } else {
+        let canonical = allowed_root.canonicalize()
+            .map_err(|_| "A pasta da screenshot selecionada não pôde ser normalizada.".to_string())?;
+        if !canonical.starts_with(&root) {
+            return Err("A pasta da screenshot selecionada saiu da worktree ativa.".into());
+        }
+        canonical
+    };
+    let candidate = if global_image {
+        images_root.join(&components[1])
+    } else {
+        root.join(components.iter().collect::<PathBuf>())
+    };
     let metadata = fs::symlink_metadata(&candidate)
         .map_err(|_| "A screenshot selecionada não existe mais.".to_string())?;
     if !metadata.is_file()
@@ -732,8 +1032,8 @@ fn project_previews_ui_image_read_sync(
     let canonical = candidate
         .canonicalize()
         .map_err(|_| "A screenshot selecionada não pôde ser normalizada.".to_string())?;
-    if !canonical.starts_with(&previews_root) || !canonical.starts_with(&root) {
-        return Err("A screenshot selecionada saiu de previews-ui ou da worktree ativa.".into());
+    if !canonical.starts_with(&images_root) || (!global_image && !canonical.starts_with(&root)) {
+        return Err("A screenshot selecionada saiu da pasta de capturas permitida.".into());
     }
     let bytes = fs::read(&canonical)
         .map_err(|_| "Não foi possível ler a screenshot selecionada.".to_string())?;
@@ -762,13 +1062,18 @@ pub(crate) async fn project_previews_ui_image_read(
     relative_path: String,
     expected_size: u64,
     expected_modified_at: u64,
+    app: AppHandle,
 ) -> Result<ProjectPreviewImageData, String> {
+    let global_screenshots_path = app.path().app_local_data_dir()
+        .map_err(|_| "A biblioteca local de screenshots não está disponível.".to_string())?
+        .join("screenshots");
     tauri::async_runtime::spawn_blocking(move || {
         project_previews_ui_image_read_sync(
             worktree_directory,
             relative_path,
             expected_size,
             expected_modified_at,
+            global_screenshots_path,
         )
     })
     .await
@@ -781,6 +1086,14 @@ pub(crate) fn project_previews_ui_open_folder(
     app: AppHandle,
 ) -> Result<(), String> {
     let (root, previews_path) = previews_ui_directory(&worktree_directory)?;
+    let global_screenshots_path = app.path().app_local_data_dir()
+        .map_err(|_| "A biblioteca local de screenshots não está disponível.".to_string())?
+        .join("screenshots");
+    if let Some(global_screenshots_root) = optional_global_screenshots_root(&global_screenshots_path)? {
+        return app.opener()
+            .open_path(global_screenshots_root.to_string_lossy().into_owned(), None::<&str>)
+            .map_err(|error| format!("Não foi possível abrir a biblioteca global de screenshots: {error}"));
+    }
     let metadata = fs::symlink_metadata(&previews_path)
         .map_err(|_| "A pasta previews-ui não existe nesta worktree.".to_string())?;
     if !metadata.is_dir() || metadata.file_type().is_symlink() {
@@ -1101,11 +1414,103 @@ fn loopback_listeners() -> Result<Vec<LoopbackListener>, String> {
     )))
 }
 
+#[cfg(any(windows, test))]
+fn is_opencode_process_name(name: &str) -> bool {
+    name.eq_ignore_ascii_case("opencode.exe") || name.eq_ignore_ascii_case("opencode")
+}
+
 #[cfg(windows)]
-fn worktree_listener_process_ids(worktree_path: &str, process_ids: &[u32]) -> HashSet<u32> {
+fn opencode_listener_process_ids(process_ids: &[u32]) -> Result<HashSet<u32>, String> {
+    if process_ids.is_empty() {
+        return Ok(HashSet::new());
+    }
+    let ids = process_ids
+        .iter()
+        .map(u32::to_string)
+        .collect::<Vec<_>>()
+        .join(",");
+    let script = format!(
+        r#"
+$processIds = @({ids})
+$processFilter = '(' + (($processIds | ForEach-Object {{ "ProcessId = $_" }}) -join ' OR ') + ')'
+$processes = Get-CimInstance -ClassName Win32_Process -Filter $processFilter -Property ProcessId,Name -ErrorAction SilentlyContinue
+foreach ($process in $processes) {{
+  if ($process.Name) {{ [Console]::Out.WriteLine("$($process.ProcessId)`t$($process.Name)") }}
+}}
+"#
+    );
+    let mut command = Command::new("powershell.exe");
+    command.args([
+        "-NoLogo",
+        "-NoProfile",
+        "-NonInteractive",
+        "-Command",
+        &script,
+    ]);
+    super::configure_hidden_console(&mut command);
+    let output = command.output().map_err(|error| {
+        format!("Não foi possível identificar serviços OpenCode locais: {error}")
+    })?;
+    if !output.status.success() || output.stdout.len() > 8_192 {
+        return Err("Não foi possível identificar os processos dos listeners localhost.".into());
+    }
+    Ok(String::from_utf8_lossy(&output.stdout)
+        .lines()
+        .filter_map(|line| {
+            let (process_id, name) = line.trim().split_once('\t')?;
+            if !is_opencode_process_name(name) {
+                return None;
+            }
+            process_id.parse::<u32>().ok()
+        })
+        .collect())
+}
+
+fn listener_process_ids_on_port(listeners: &[LoopbackListener], port: u16) -> Vec<u32> {
+    let mut process_ids = listeners
+        .iter()
+        .filter(|listener| listener.port == port)
+        .map(|listener| listener.process_id)
+        .collect::<Vec<_>>();
+    process_ids.sort_unstable();
+    process_ids.dedup();
+    process_ids
+}
+
+fn port_has_opencode_listener(
+    listeners: &[LoopbackListener],
+    port: u16,
+    opencode_processes: &HashSet<u32>,
+) -> bool {
+    listener_process_ids_on_port(listeners, port)
+        .iter()
+        .any(|process_id| opencode_processes.contains(process_id))
+}
+
+fn opencode_listener_on_port(port: u16) -> Result<bool, String> {
+    let listeners = loopback_listeners()?;
+    let process_ids = listener_process_ids_on_port(&listeners, port);
+    let opencode_processes = opencode_listener_process_ids(&process_ids)?;
+    Ok(port_has_opencode_listener(
+        &listeners,
+        port,
+        &opencode_processes,
+    ))
+}
+
+#[cfg(not(windows))]
+fn opencode_listener_process_ids(_process_ids: &[u32]) -> Result<HashSet<u32>, String> {
+    Ok(HashSet::new())
+}
+
+#[cfg(windows)]
+fn worktree_listener_process_ids(
+    worktree_path: &str,
+    process_ids: &[u32],
+) -> Result<HashSet<u32>, String> {
     use base64::Engine as _;
     if process_ids.is_empty() {
-        return HashSet::new();
+        return Ok(HashSet::new());
     }
     let root = base64::engine::general_purpose::STANDARD.encode(
         worktree_path
@@ -1122,10 +1527,30 @@ fn worktree_listener_process_ids(worktree_path: &str, process_ids: &[u32]) -> Ha
         r#"
 $root = [System.Text.Encoding]::UTF8.GetString([Convert]::FromBase64String('{root}')).TrimEnd([char]92)
 $pattern = '(?i)(?<![a-z0-9])' + [regex]::Escape($root) + '(?:\\|["''\s]|$)'
-$processIds = @({ids})
-foreach ($processId in $processIds) {{
-  $process = Get-CimInstance -ClassName Win32_Process -Filter ("ProcessId = $processId") -ErrorAction SilentlyContinue
-  if ($process.CommandLine -and ($process.CommandLine.Replace('/', '\') -match $pattern)) {{ [Console]::Out.WriteLine($process.ProcessId) }}
+$listenerProcessIds = @({ids})
+$processById = @{{}}
+$stopNames = '(?i)^(normandy-desktop|opencode|powershell|pwsh|cargo|rustc|normandy_desktop_lib(?:-[a-z0-9]+)?)\.exe$'
+foreach ($listenerProcessId in $listenerProcessIds) {{
+  $processId = $listenerProcessId
+  $matched = $false
+  $visited = @{{}}
+  for ($depth = 0; $processId -gt 0 -and $depth -lt 8; $depth++) {{
+    if ($visited.ContainsKey([string]$processId)) {{ break }}
+    $visited[[string]$processId] = $true
+    $process = $processById[[string]$processId]
+    if (-not $process) {{
+      $process = Get-CimInstance -ClassName Win32_Process -Filter ("ProcessId = $processId") -ErrorAction SilentlyContinue
+      if ($process) {{ $processById[[string]$processId] = $process }}
+    }}
+    if (-not $process) {{ break }}
+    if ($process.CommandLine -and ($process.CommandLine.Replace('/', '\') -match $pattern)) {{
+      $matched = $true
+      break
+    }}
+    if ($process.Name -match $stopNames) {{ break }}
+    $processId = $process.ParentProcessId
+  }}
+  if ($matched) {{ [Console]::Out.WriteLine($listenerProcessId) }}
 }}
 "#
     );
@@ -1140,23 +1565,25 @@ foreach ($processId in $processIds) {{
     super::configure_hidden_console(&mut command);
     let output = command.output();
     let Ok(output) = output else {
-        return HashSet::new();
+        return Err("Não foi possível identificar os processos dos listeners localhost.".into());
     };
     if !output.status.success() || output.stdout.len() > 8_192 {
-        return HashSet::new();
+        return Err("Não foi possível identificar os processos dos listeners localhost.".into());
     }
-    String::from_utf8_lossy(&output.stdout)
+    Ok(String::from_utf8_lossy(&output.stdout)
         .lines()
         .filter_map(|line| line.trim().parse::<u32>().ok())
-        .collect()
+        .collect())
 }
 
 #[cfg(not(windows))]
-fn worktree_listener_process_ids(_worktree_path: &str, _process_ids: &[u32]) -> HashSet<u32> {
-    HashSet::new()
+fn worktree_listener_process_ids(
+    _worktree_path: &str,
+    _process_ids: &[u32],
+) -> Result<HashSet<u32>, String> {
+    Ok(HashSet::new())
 }
 
-#[cfg(test)]
 fn probe_http_port(port: u16) -> Option<u16> {
     let address = format!("127.0.0.1:{port}").parse().ok()?;
     let mut stream = TcpStream::connect_timeout(&address, Duration::from_millis(180)).ok()?;
@@ -1222,21 +1649,49 @@ fn is_frontend_document(status: u16, headers: &str, body: &str) -> bool {
     content_type_is_html && has_html_document
 }
 
-fn project_localhost_candidates_sync(
+fn is_json_backend_response(content_type: &str, body: &str) -> bool {
+    let media_type = content_type
+        .split(';')
+        .next()
+        .unwrap_or_default()
+        .trim()
+        .to_ascii_lowercase();
+    media_type == "application/json"
+        || media_type.ends_with("+json")
+        || body.trim_start().starts_with('{')
+        || body.trim_start().starts_with('[')
+}
+
+fn project_localhost_discovery_sync(
     directory: String,
     exclude_url: Option<String>,
-) -> Result<Vec<ProjectLocalhostCandidate>, String> {
+) -> Result<ProjectLocalhostDiscovery, String> {
     let excluded_port = exclude_url
         .as_deref()
         .map(validate_localhost_url)
         .transpose()?
         .and_then(|url| url.port_or_known_default());
     let (worktree_path, _) = project_worktree_or_plain_directory(&directory)?;
-    let listeners = loopback_listeners()?
+    let mut listeners = loopback_listeners()?
         .into_iter()
         .filter(|listener| !excluded_localhost_port(listener.port, excluded_port))
-        .take(32)
         .collect::<Vec<_>>();
+    let listener_process_ids = listeners
+        .iter()
+        .map(|listener| listener.process_id)
+        .collect::<HashSet<_>>()
+        .into_iter()
+        .collect::<Vec<_>>();
+    let opencode_processes = opencode_listener_process_ids(&listener_process_ids)?;
+    listeners.retain(|listener| !opencode_processes.contains(&listener.process_id));
+    listeners.truncate(32);
+    let process_ids = listeners
+        .iter()
+        .map(|listener| listener.process_id)
+        .collect::<HashSet<_>>()
+        .into_iter()
+        .collect::<Vec<_>>();
+    let worktree_processes = worktree_listener_process_ids(&worktree_path, &process_ids)?;
     let valid_listeners = thread::scope(|scope| {
         let probes = listeners
             .iter()
@@ -1251,13 +1706,31 @@ fn project_localhost_candidates_sync(
             .filter_map(|probe| probe.join().ok().flatten())
             .collect::<Vec<_>>()
     });
-    let process_ids = valid_listeners
+    let frontend_ports = valid_listeners
         .iter()
-        .map(|(listener, _)| listener.process_id)
+        .map(|(listener, _)| listener.port)
         .collect::<HashSet<_>>()
-        .into_iter()
-        .collect::<Vec<_>>();
-    let worktree_processes = worktree_listener_process_ids(&worktree_path, &process_ids);
+        ;
+    let http_service_ports = thread::scope(|scope| {
+        let probes = listeners
+            .iter()
+            .filter(|listener| {
+                worktree_processes.contains(&listener.process_id)
+                    && !frontend_ports.contains(&listener.port)
+            })
+            .map(|listener| scope.spawn(move || probe_http_port(listener.port).map(|_| listener.port)))
+            .collect::<Vec<_>>();
+        probes
+            .into_iter()
+            .filter_map(|probe| probe.join().ok().flatten())
+            .collect::<HashSet<_>>()
+    });
+    let backend_ports = associated_backend_ports(
+        &listeners,
+        &worktree_processes,
+        &frontend_ports,
+        &http_service_ports,
+    );
     let mut candidates = HashMap::<u16, ProjectLocalhostCandidate>::new();
     for (listener, status) in valid_listeners {
         let port = listener.port;
@@ -1275,7 +1748,18 @@ fn project_localhost_candidates_sync(
     let mut candidates = candidates.into_values().collect::<Vec<_>>();
     candidates.sort_by_key(|candidate| candidate.port);
     candidates.truncate(32);
-    Ok(candidates)
+    Ok(ProjectLocalhostDiscovery {
+        frontends: candidates,
+        backend_ports,
+    })
+}
+
+fn project_localhost_candidates_sync(
+    directory: String,
+    exclude_url: Option<String>,
+) -> Result<Vec<ProjectLocalhostCandidate>, String> {
+    project_localhost_discovery_sync(directory, exclude_url)
+        .map(|discovery| discovery.frontends)
 }
 
 #[tauri::command]
@@ -1290,8 +1774,14 @@ pub(super) async fn project_localhost_candidates(
     .map_err(|_| "A descoberta de servidores localhost foi interrompida.".to_string())?
 }
 
-fn detected_worktree_frontend(worktree_path: &str) -> Option<ProjectDevServerInfo> {
-    let candidates = project_localhost_candidates_sync(worktree_path.to_string(), None).ok()?;
+fn detected_worktree_frontend(
+    worktree_path: &str,
+    exclude_url: Option<&str>,
+) -> Option<ProjectDevServerInfo> {
+    let candidates = project_localhost_candidates_sync(
+        worktree_path.to_string(),
+        exclude_url.map(str::to_string),
+    ).ok()?;
     verified_frontend_info(worktree_path, &candidates)
 }
 
@@ -1311,20 +1801,30 @@ fn stopped_server_info(worktree_path: &str) -> ProjectDevServerInfo {
 fn terminal_or_detected_status(
     worktree_path: &str,
     service: &ProjectEnvironmentService,
+    exclude_url: Option<&str>,
 ) -> Result<ProjectDevServerInfo, String> {
-    if let Some(status) = service
+    let terminal = service
         .terminal_status
         .lock()
         .map_err(|_| "O estado final do servidor local está indisponível.".to_string())?
         .get(worktree_path)
-        .cloned()
-    {
-        return Ok(status);
-    }
-    if let Some(detected) = detected_worktree_frontend(worktree_path) {
-        return Ok(detected);
-    }
-    Ok(stopped_server_info(worktree_path))
+        .cloned();
+    let detected = detected_worktree_frontend(worktree_path, exclude_url);
+    Ok(prefer_detected_frontend_status(
+        worktree_path,
+        detected,
+        terminal,
+    ))
+}
+
+fn prefer_detected_frontend_status(
+    worktree_path: &str,
+    detected: Option<ProjectDevServerInfo>,
+    terminal: Option<ProjectDevServerInfo>,
+) -> ProjectDevServerInfo {
+    detected
+        .or(terminal)
+        .unwrap_or_else(|| stopped_server_info(worktree_path))
 }
 
 fn remember_terminal_status(
@@ -1448,19 +1948,31 @@ fn start_server_for_worktree(
         .lock()
         .map_err(|_| "O estado final do servidor local está indisponível.".to_string())?
         .remove(worktree_path);
-    let candidates = project_localhost_candidates_sync(
+    let discovery = project_localhost_discovery_sync(
         worktree_path.to_string(),
         exclude_url.map(str::to_string),
     )?;
-    let verified_count = candidates
+    let verified_count = discovery
+        .frontends
         .iter()
         .filter(|candidate| candidate.verified_for_worktree)
         .count();
     if verified_count > 1 {
         return Err("Mais de um frontend ativo foi atribuído a esta worktree. Escolha a URL correta manualmente antes de iniciar outro script.".into());
     }
-    if let Some(server) = verified_frontend_info(worktree_path, &candidates) {
+    if let Some(server) = verified_frontend_info(worktree_path, &discovery.frontends) {
         return Ok(server);
+    }
+    if !discovery.backend_ports.is_empty() {
+        let ports = discovery
+            .backend_ports
+            .iter()
+            .map(u16::to_string)
+            .collect::<Vec<_>>()
+            .join(", ");
+        return Err(format!(
+            "Já há serviço(s) HTTP/API associado(s) a esta worktree nas portas {ports}, mas nenhum frontend HTML foi confirmado. O script não foi iniciado para evitar duplicar o backend."
+        ));
     }
     let script = package_script(directory, script_name)?;
     let command_line = command_for_script(&script.package_manager, &script.name)?;
@@ -1530,6 +2042,7 @@ fn start_server_for_worktree(
 #[tauri::command]
 pub(crate) async fn project_dev_server_status(
     directory: String,
+    exclude_url: Option<String>,
     service: State<'_, ProjectEnvironmentService>,
 ) -> Result<ProjectDevServerInfo, String> {
     let worktree_path = tauri::async_runtime::spawn_blocking(move || {
@@ -1537,11 +2050,19 @@ pub(crate) async fn project_dev_server_status(
     })
     .await
     .map_err(|_| "A consulta da worktree ativa foi interrompida.".to_string())??;
-    dev_server_status_for_worktree(&worktree_path, &service).await
+    dev_server_status_for_worktree_excluding(&worktree_path, exclude_url.as_deref(), &service).await
 }
 
 async fn dev_server_status_for_worktree(
     worktree_path: &str,
+    service: &ProjectEnvironmentService,
+) -> Result<ProjectDevServerInfo, String> {
+    dev_server_status_for_worktree_excluding(worktree_path, None, service).await
+}
+
+async fn dev_server_status_for_worktree_excluding(
+    worktree_path: &str,
+    exclude_url: Option<&str>,
     service: &ProjectEnvironmentService,
 ) -> Result<ProjectDevServerInfo, String> {
     let gate = service.operation_gate(worktree_path)?;
@@ -1556,7 +2077,7 @@ async fn dev_server_status_for_worktree(
         if !servers.contains_key(worktree_path) {
             drop(servers);
             drop(_operation);
-            return terminal_or_detected_status(worktree_path, service);
+            return terminal_or_detected_status(worktree_path, service, exclude_url);
         }
         let managed = servers
             .get_mut(worktree_path)
@@ -1603,7 +2124,7 @@ async fn dev_server_status_for_worktree(
             drop(info);
             remember_terminal_status(worktree_path, finished_info, service)?;
             drop(_operation);
-            return terminal_or_detected_status(worktree_path, service);
+            return terminal_or_detected_status(worktree_path, service, exclude_url);
         }
         if managed
             .info
@@ -1652,8 +2173,9 @@ async fn dev_server_status_for_worktree(
         .clone();
     if info.url.is_none() && probe_listeners {
         let candidate_path = worktree_path.to_string();
+        let candidate_exclude_url = exclude_url.map(str::to_string);
         let discovery = tauri::async_runtime::spawn_blocking(move || {
-            project_localhost_candidates_sync(candidate_path, None)
+            project_localhost_candidates_sync(candidate_path, candidate_exclude_url)
         })
         .await
         .map_err(|_| "A descoberta de portas localhost foi interrompida.".to_string())?;
@@ -1685,7 +2207,7 @@ async fn dev_server_status_for_worktree(
             .is_some_and(|server| Arc::ptr_eq(&server.info, &info_ref))
         {
             drop(servers);
-            return terminal_or_detected_status(worktree_path, service);
+            return terminal_or_detected_status(worktree_path, service, exclude_url);
         }
         let mut latest = info_ref
             .lock()
@@ -1751,7 +2273,7 @@ async fn dev_server_status_for_worktree(
                 info.clone();
             remember_terminal_status(worktree_path, info, service)?;
             drop(_operation);
-            return terminal_or_detected_status(worktree_path, service);
+            return terminal_or_detected_status(worktree_path, service, exclude_url);
         } else {
             if let Some(managed) = servers.get(worktree_path) {
                 return managed
@@ -1762,7 +2284,7 @@ async fn dev_server_status_for_worktree(
             }
             drop(servers);
             drop(_operation);
-            return terminal_or_detected_status(worktree_path, service);
+            return terminal_or_detected_status(worktree_path, service, exclude_url);
         }
     }
     let servers = service
@@ -1775,7 +2297,7 @@ async fn dev_server_status_for_worktree(
     else {
         drop(servers);
         drop(_operation);
-        return terminal_or_detected_status(worktree_path, service);
+        return terminal_or_detected_status(worktree_path, service, exclude_url);
     };
     let _ = managed;
     let mut latest = info_ref
@@ -1812,11 +2334,6 @@ async fn probe_frontend_url(value: &str) -> Result<u16, String> {
         .and_then(|value| value.to_str().ok())
         .unwrap_or_default()
         .to_string();
-    if status == 404 {
-        return Err(
-            "O localhost respondeu HTTP 404; não foi conectado como frontend válido.".into(),
-        );
-    }
     let mut body = Vec::with_capacity(8_192);
     while body.len() < 8_192 {
         let Some(chunk) = response.chunk().await.map_err(|_| {
@@ -1828,8 +2345,19 @@ async fn probe_frontend_url(value: &str) -> Result<u16, String> {
         let remaining = 8_192 - body.len();
         body.extend_from_slice(&chunk[..chunk.len().min(remaining)]);
     }
+    let body = String::from_utf8_lossy(&body);
+    if is_json_backend_response(&content_type, &body) {
+        return Err(format!(
+            "O localhost respondeu como API/backend JSON (HTTP {status}); informe a URL do frontend HTML, não a porta do backend."
+        ));
+    }
+    if status == 404 {
+        return Err(
+            "O localhost respondeu HTTP 404; não foi conectado como frontend válido.".into(),
+        );
+    }
     let headers = format!("HTTP/1.1 {status} response\r\nContent-Type: {content_type}");
-    if !is_frontend_document(status, &headers, &String::from_utf8_lossy(&body)) {
+    if !is_frontend_document(status, &headers, &body) {
         return Err(format!("O localhost respondeu HTTP {status}, mas não entregou um documento HTML frontend válido."));
     }
     Ok(status)
@@ -1855,6 +2383,14 @@ pub(super) async fn project_localhost_connect(
     .await
     .map_err(|_| "A consulta da worktree ativa foi interrompida.".to_string())??;
     let safe_url = validate_localhost_url(&url)?.to_string();
+    let port = validate_localhost_url(&safe_url)?
+        .port_or_known_default()
+        .ok_or("A URL localhost não possui uma porta válida.")?;
+    if opencode_listener_on_port(port)? {
+        return Err(format!(
+            "A porta localhost :{port} pertence a um serviço OpenCode; use a conexão OpenCode, não o frontend do projeto."
+        ));
+    }
     let http_status = probe_frontend_url(&safe_url).await?;
     let managed_url = service
         .servers
@@ -2327,11 +2863,21 @@ fn screenshot_file(
     Ok(page_dir.join(format!("{date}-{suffix}.png")))
 }
 
-fn run_project_screenshot_script(arguments: &[&str]) -> Result<(), String> {
-    let script = PathBuf::from(env!("CARGO_MANIFEST_DIR"))
+fn run_project_screenshot_script(app: &AppHandle, arguments: &[&str]) -> Result<(), String> {
+    let filename = arguments
+        .first()
+        .filter(|name| matches!(**name, "capture-visual-preview.mjs" | "create-visual-comparison.mjs"))
+        .ok_or("O capturador local solicitado não é permitido.")?;
+    let packaged_script = app.path().resource_dir().ok()
+        .map(|directory| directory.join("scripts").join(filename));
+    let source_script = PathBuf::from(env!("CARGO_MANIFEST_DIR"))
         .join("..")
         .join("scripts")
-        .join(arguments[0]);
+        .join(filename);
+    let script = packaged_script.filter(|path| path.is_file()).unwrap_or(source_script);
+    if !script.is_file() {
+        return Err("O script de captura não está disponível nesta instalação.".into());
+    }
     let mut command = Command::new("node.exe");
     command.arg(script).args(&arguments[1..]);
     super::configure_hidden_console(&mut command);
@@ -2358,13 +2904,14 @@ pub(crate) fn project_screenshot_capture(
     date: String,
     phase: String,
     interactive_auth: bool,
+    app: AppHandle,
 ) -> Result<(), String> {
     let url = validate_localhost_url(&url)?.to_string();
     if !["antes", "depois"].contains(&phase.as_str()) {
         return Err("A fase da captura precisa ser antes ou depois.".into());
     }
-    let destination = screenshot_file(&directory, &page, &date, &phase)?;
-    let destination = destination.to_string_lossy().into_owned();
+    let destination_path = screenshot_file(&directory, &page, &date, &phase)?;
+    let destination = destination_path.to_string_lossy().into_owned();
     let mut arguments = vec![
         "capture-visual-preview.mjs",
         "--url",
@@ -2378,7 +2925,296 @@ pub(crate) fn project_screenshot_capture(
     if interactive_auth {
         arguments.push("--interactive");
     }
-    run_project_screenshot_script(&arguments)
+    run_project_screenshot_script(&app, &arguments)?;
+    publish_project_screenshot(&app, &directory, &destination_path).map(|_| ())
+}
+
+fn global_screenshots_directory(app: &AppHandle) -> Result<PathBuf, String> {
+    let app_data = app.path().app_local_data_dir()
+        .map_err(|_| "A pasta local de dados da Normandy não está disponível.".to_string())?;
+    fs::create_dir_all(&app_data)
+        .map_err(|_| "Não foi possível preparar a biblioteca global de screenshots.".to_string())?;
+    let app_data = app_data.canonicalize()
+        .map_err(|_| "A pasta local de dados da Normandy não pôde ser normalizada.".to_string())?;
+    let screenshots = ensure_regular_directory(&app_data, "screenshots")?;
+    let screenshots = screenshots.canonicalize()
+        .map_err(|_| "A biblioteca global de screenshots não pôde ser normalizada.".to_string())?;
+    if !screenshots.starts_with(&app_data) {
+        return Err("A biblioteca global de screenshots saiu da pasta de dados da Normandy.".into());
+    }
+    Ok(screenshots)
+}
+
+fn screenshot_name_component(value: &str, limit: usize) -> String {
+    let mut component = String::new();
+    for character in value.chars().flat_map(char::to_lowercase) {
+        if character.is_ascii_alphanumeric() {
+            component.push(character);
+        } else if !component.is_empty() && !component.ends_with('-') {
+            component.push('-');
+        }
+        if component.len() >= limit { break; }
+    }
+    component.trim_matches('-').to_string()
+}
+
+fn copy_validated_screenshot(
+    source: &Path,
+    destination_directory: &Path,
+    filename: &str,
+    temporary_prefix: &str,
+    sequence: u64,
+) -> Result<PathBuf, String> {
+    let destination = destination_directory.join(filename);
+    if fs::symlink_metadata(&destination).is_ok() {
+        return Err("A screenshot de destino já existe e não será sobrescrita.".into());
+    }
+    let temporary = destination_directory.join(format!(".{temporary_prefix}-{sequence}-{}.png", std::process::id()));
+    let result = (|| {
+        fs::copy(source, &temporary)
+            .map_err(|_| "A screenshot não pôde ser copiada para o destino.".to_string())?;
+        manual_screenshot_is_valid(&temporary)?;
+        fs::rename(&temporary, &destination)
+            .map_err(|_| "A screenshot validada não pôde ser publicada no destino.".to_string())?;
+        Ok(destination.clone())
+    })();
+    if result.is_err() {
+        let _ = fs::remove_file(&temporary);
+    }
+    result
+}
+
+fn copy_project_screenshot_to_global(
+    project_root: &Path,
+    source: &Path,
+    global_screenshots: &Path,
+) -> Result<String, String> {
+    let project_root = project_root
+        .canonicalize()
+        .map_err(|_| "A raiz do projeto não pôde ser normalizada para compartilhar a screenshot.".to_string())?;
+    let project_screenshots = project_root.join(".normandy").join("screenshots")
+        .canonicalize()
+        .map_err(|_| "A pasta local da screenshot não existe mais.".to_string())?;
+    let source_metadata = fs::symlink_metadata(source)
+        .map_err(|_| "A screenshot automática não foi criada.".to_string())?;
+    if !source_metadata.is_file() || source_metadata.file_type().is_symlink() {
+        return Err("A screenshot automática não é um arquivo regular seguro.".into());
+    }
+    let source = source.canonicalize()
+        .map_err(|_| "A screenshot automática não pôde ser normalizada.".to_string())?;
+    if !project_screenshots.starts_with(&project_root) || !source.starts_with(&project_screenshots) {
+        return Err("A screenshot automática saiu da pasta Normandy do projeto.".into());
+    }
+    manual_screenshot_is_valid(&source)?;
+
+    let project_name = project_root.file_name().and_then(|name| name.to_str()).unwrap_or("projeto");
+    let project_slug = screenshot_name_component(project_name, 40);
+    let page = source.parent().and_then(Path::file_name).and_then(|name| name.to_str()).unwrap_or("pagina");
+    let stem = source.file_stem().and_then(|name| name.to_str()).unwrap_or("captura");
+    let page_slug = screenshot_name_component(page, 48);
+    let stem_slug = screenshot_name_component(stem, 64);
+    let sequence = MANUAL_SCREENSHOT_SEQUENCE.fetch_add(1, std::sync::atomic::Ordering::Relaxed);
+    let filename = format!(
+        "{}-auto-{}-{}-{}-{sequence}.png",
+        if project_slug.is_empty() { "projeto" } else { &project_slug },
+        if page_slug.is_empty() { "pagina" } else { &page_slug },
+        if stem_slug.is_empty() { "captura" } else { &stem_slug },
+        std::process::id(),
+    );
+    let global_screenshots = global_screenshots.canonicalize()
+        .map_err(|_| "A biblioteca global de screenshots não pôde ser normalizada.".to_string())?;
+    let project_screenshot_root = ensure_regular_directory(&project_root, "screenshots")?;
+    let project_page = ensure_regular_directory(&project_screenshot_root, &page_slug)?
+        .canonicalize()
+        .map_err(|_| "A pasta de screenshots do projeto não pôde ser normalizada.".to_string())?;
+    if !project_page.starts_with(&project_root) {
+        return Err("A pasta de screenshots saiu da raiz do projeto.".into());
+    }
+    copy_validated_screenshot(&source, &project_page, &filename, "auto-project", sequence)?;
+    copy_validated_screenshot(&source, &global_screenshots, &filename, "auto-global", sequence)?;
+    Ok(filename)
+}
+
+fn publish_project_screenshot(
+    app: &AppHandle,
+    project_directory: &str,
+    source: &Path,
+) -> Result<String, String> {
+    let project_root = PathBuf::from(super::project_catalog_directory(Some(project_directory.to_string()))?);
+    let global_screenshots = global_screenshots_directory(app)?;
+    copy_project_screenshot_to_global(&project_root, source, &global_screenshots)
+}
+
+fn manual_screenshot_destination(
+    app: &AppHandle,
+    worktree_directory: &str,
+    route: &str,
+) -> Result<(PathBuf, String), String> {
+    let (worktree_path, _) = project_worktree_or_plain_directory(worktree_directory)?;
+    let worktree = PathBuf::from(&worktree_path)
+        .canonicalize()
+        .map_err(|_| "A worktree ativa não pôde ser normalizada para a captura.".to_string())?;
+    let project_name = worktree.file_name().and_then(|name| name.to_str()).unwrap_or("projeto");
+    let slug = screenshot_name_component(project_name, 40);
+    let slug = if slug.is_empty() { "projeto" } else { &slug };
+    let scene = route.split(['?', '#']).next().unwrap_or(route)
+        .rsplit('/').find(|part| !part.is_empty()).unwrap_or("pagina-atual");
+    let scene = screenshot_name_component(scene, 48);
+    let scene = if scene.is_empty() { "pagina-atual" } else { &scene };
+    let screenshots = global_screenshots_directory(app)?;
+    let timestamp = std::time::SystemTime::now()
+        .duration_since(std::time::UNIX_EPOCH)
+        .map_err(|_| "O horário da captura não pôde ser determinado.".to_string())?
+        .as_millis();
+    let sequence = MANUAL_SCREENSHOT_SEQUENCE.fetch_add(1, std::sync::atomic::Ordering::Relaxed);
+    let name = format!("{slug}-manual-{scene}-{timestamp}-{}-{sequence}.png", std::process::id());
+    Ok((screenshots.join(&name), name))
+}
+
+fn copy_manual_screenshot_to_project(
+    worktree_directory: &str,
+    source: &Path,
+    route: &str,
+    filename: &str,
+) -> Result<PathBuf, String> {
+    let (worktree_path, _) = project_worktree_or_plain_directory(worktree_directory)?;
+    let worktree = PathBuf::from(worktree_path)
+        .canonicalize()
+        .map_err(|_| "A worktree ativa não pôde ser normalizada para salvar a screenshot.".to_string())?;
+    let scene = route.split(['?', '#']).next().unwrap_or(route)
+        .rsplit('/').find(|part| !part.is_empty()).unwrap_or("pagina-atual");
+    let scene = screenshot_name_component(scene, 48);
+    let scene = if scene.is_empty() { "pagina-atual" } else { &scene };
+    let screenshots = ensure_regular_directory(&worktree, "screenshots")?;
+    let page = ensure_regular_directory(&screenshots, scene)?
+        .canonicalize()
+        .map_err(|_| "A pasta screenshots da página não pôde ser normalizada.".to_string())?;
+    if !page.starts_with(&worktree) {
+        return Err("A pasta screenshots da página saiu da worktree ativa.".into());
+    }
+    let sequence = MANUAL_SCREENSHOT_SEQUENCE.fetch_add(1, std::sync::atomic::Ordering::Relaxed);
+    copy_validated_screenshot(source, &page, filename, "manual-project", sequence)
+}
+
+fn manual_screenshot_is_valid(path: &Path) -> Result<(), String> {
+    let metadata = fs::symlink_metadata(path)
+        .map_err(|_| "O navegador não criou o arquivo de screenshot.".to_string())?;
+    if !metadata.is_file() || metadata.file_type().is_symlink() || metadata.len() < 24
+        || metadata.len() > MAX_PROJECT_SCREENSHOT_BYTES {
+        return Err("A screenshot está vazia, inválida ou excede 20 MiB.".into());
+    }
+    let mut file = fs::File::open(path)
+        .map_err(|_| "A screenshot criada pelo navegador não pôde ser aberta.".to_string())?;
+    let mut header = [0_u8; 24];
+    file.read_exact(&mut header)
+        .map_err(|_| "O cabeçalho PNG da screenshot está incompleto.".to_string())?;
+    if !header.starts_with(b"\x89PNG\r\n\x1a\n") || &header[12..16] != b"IHDR" {
+        return Err("O capturador não produziu uma imagem PNG reconhecível.".into());
+    }
+    let width = u32::from_be_bytes(header[16..20].try_into().unwrap_or_default());
+    let height = u32::from_be_bytes(header[20..24].try_into().unwrap_or_default());
+    if width < 320 || width > 3840 || height < 240 || height > 2160 {
+        return Err("As dimensões da screenshot estão fora dos limites permitidos.".into());
+    }
+    Ok(())
+}
+
+fn project_screenshot_capture_manual_sync(
+    app: AppHandle,
+    worktree_directory: String,
+    url: String,
+    route: String,
+    viewport_only: bool,
+    interactive_auth: bool,
+    settle_ms: u64,
+) -> Result<String, String> {
+    let url = validate_localhost_url(&url)?.to_string();
+    let route = validate_manual_screenshot_route(&route)?;
+    if settle_ms > 15_000 {
+        return Err("O tempo de estabilização excede o limite de 15 segundos.".into());
+    }
+    let (destination, name) = manual_screenshot_destination(&app, &worktree_directory, &route)?;
+    let timestamp = MANUAL_SCREENSHOT_SEQUENCE.fetch_add(1, std::sync::atomic::Ordering::Relaxed);
+    let temporary = destination.with_file_name(format!(".manual-{timestamp}-{}.png", std::process::id()));
+    let temporary_path = temporary.to_string_lossy().into_owned();
+    let width = 1440_u16.to_string();
+    let height = 900_u16.to_string();
+    let settle_ms = settle_ms.to_string();
+    let mut arguments = vec![
+        "capture-visual-preview.mjs",
+        "--url",
+        &url,
+        "--route",
+        &route,
+        "--output",
+        &temporary_path,
+        "--width",
+        &width,
+        "--height",
+        &height,
+        "--settle-ms",
+        &settle_ms,
+    ];
+    if viewport_only {
+        arguments.push("--viewport-only");
+    }
+    if interactive_auth {
+        arguments.push("--interactive");
+    }
+    if let Err(error) = run_project_screenshot_script(&app, &arguments) {
+        let _ = fs::remove_file(&temporary);
+        return Err(error);
+    }
+    if let Err(error) = manual_screenshot_is_valid(&temporary) {
+        let _ = fs::remove_file(&temporary);
+        return Err(error);
+    }
+    fs::rename(&temporary, &destination)
+        .map_err(|_| "A screenshot verificada não pôde ser salva na worktree ativa.".to_string())?;
+    copy_manual_screenshot_to_project(&worktree_directory, &destination, &route, &name)?;
+    Ok(name)
+}
+
+fn validate_manual_screenshot_route(route: &str) -> Result<String, String> {
+    let route = route.trim();
+    if route.len() > 2_048 || route.contains(['?', '#']) {
+        return Err("A rota da captura precisa ser um caminho local sem query ou fragmento.".into());
+    }
+    if route.is_empty() {
+        return Ok("/".into());
+    }
+    if route.starts_with("/") && !route.starts_with("//") && !route.contains('\\')
+        && !route.chars().any(char::is_control)
+        && !["%2e", "%2f", "%5c"].iter().any(|encoded| route.to_ascii_lowercase().contains(encoded))
+        && !route.split('/').any(|segment| matches!(segment, "." | "..")) {
+        return Ok(route.to_string());
+    }
+    Err("A rota da captura precisa ser um caminho local absoluto sem traversal.".into())
+}
+
+#[tauri::command]
+pub(crate) async fn project_screenshot_capture_manual(
+    worktree_directory: String,
+    url: String,
+    route: String,
+    viewport_only: bool,
+    interactive_auth: bool,
+    settle_ms: u64,
+    app: AppHandle,
+) -> Result<String, String> {
+    tauri::async_runtime::spawn_blocking(move || {
+        project_screenshot_capture_manual_sync(
+            app,
+            worktree_directory,
+            url,
+            route,
+            viewport_only,
+            interactive_auth,
+            settle_ms,
+        )
+    })
+    .await
+    .map_err(|_| "A captura manual foi interrompida.".to_string())?
 }
 
 #[tauri::command]
@@ -2386,6 +3222,7 @@ pub(crate) fn project_screenshot_compare(
     directory: String,
     page: String,
     date: String,
+    app: AppHandle,
 ) -> Result<(), String> {
     let before = screenshot_file(&directory, &page, &date, "antes")?
         .to_string_lossy()
@@ -2396,7 +3233,7 @@ pub(crate) fn project_screenshot_compare(
     let output = screenshot_file(&directory, &page, &date, "comparacao")?
         .to_string_lossy()
         .into_owned();
-    run_project_screenshot_script(&[
+    run_project_screenshot_script(&app, &[
         "create-visual-comparison.mjs",
         "--before",
         &before,
@@ -2404,7 +3241,8 @@ pub(crate) fn project_screenshot_compare(
         &after,
         "--output",
         &output,
-    ])
+    ])?;
+    publish_project_screenshot(&app, &directory, Path::new(&output)).map(|_| ())
 }
 
 pub(super) fn validate_asset_library_directory(
@@ -2433,23 +3271,26 @@ pub(super) fn validate_asset_library_directory(
 #[cfg(test)]
 mod tests {
     use super::{
-        assign_managed_job, command_for_script, containing_worktree_root,
-        dev_server_status_for_worktree, display_path, excluded_localhost_port, git_text,
-        invalid_managed_frontend_error, is_frontend_document,
-        managed_root_404_needs_target_route_probe, parse_netstat_loopback_listeners,
-        parse_netstat_loopback_ports, parse_worktrees, probe_frontend_url, probe_http_port,
+        associated_backend_ports, assign_managed_job, command_for_script, containing_worktree_root,
+        copy_project_screenshot_to_global, dev_server_status_for_worktree, display_path,
+        excluded_localhost_port, git_text,
+        invalid_managed_frontend_error, is_frontend_document, is_json_backend_response,
+        is_opencode_process_name, listener_process_ids_on_port, managed_root_404_needs_target_route_probe,
+        parse_netstat_loopback_listeners,
+        parse_netstat_loopback_ports, parse_worktrees, port_has_opencode_listener, probe_frontend_url, probe_http_port,
+        prefer_detected_frontend_status,
         project_dev_scripts_sync, project_file_entries_sync, project_previews_ui_image_read_sync,
         project_previews_ui_list_sync, project_worktree_or_plain_directory, project_worktrees_sync,
         start_server_for_worktree, startup_timed_out, stop_server_for_worktree,
         take_managed_server_if_current, terminate_child_tree, terminate_process_tree,
-        validate_asset_library_directory, validate_localhost_url, verified_frontend_info,
+        validate_asset_library_directory, validate_localhost_url, validate_manual_screenshot_route, verified_frontend_info,
         worktree_listener_process_ids, worktree_status, LoopbackListener, ManagedDevServer,
         ProjectDevServerInfo, ProjectEnvironmentService, ProjectFileEntryKind,
         ProjectLocalhostCandidate, SERVER_START_TIMEOUT,
     };
-    use std::collections::HashMap;
+    use std::collections::{HashMap, HashSet};
     use std::fs;
-    use std::io::{Read, Write};
+    use std::io::{BufRead, Read, Write};
     use std::net::{TcpListener, TcpStream};
     use std::path::{Path, PathBuf};
     use std::process::{Command, Stdio};
@@ -2510,6 +3351,14 @@ mod tests {
             "{}",
             String::from_utf8_lossy(&output.stderr)
         );
+    }
+
+    #[test]
+    fn recognizes_opencode_listener_process_names_case_insensitively() {
+        assert!(is_opencode_process_name("opencode.exe"));
+        assert!(is_opencode_process_name("OpenCode"));
+        assert!(!is_opencode_process_name("node.exe"));
+        assert!(!is_opencode_process_name("workerd.exe"));
     }
 
     #[test]
@@ -2653,15 +3502,20 @@ mod tests {
     #[test]
     fn previews_ui_listing_handles_missing_empty_and_sorts_recent_supported_images() {
         let project = TempDir::new();
-        let missing =
-            project_previews_ui_list_sync(project.0.to_string_lossy().into_owned()).unwrap();
+        let global = project.0.join("global-screenshots");
+        let missing = project_previews_ui_list_sync(
+            project.0.to_string_lossy().into_owned(),
+            global.clone(),
+        ).unwrap();
         assert!(!missing.exists);
         assert!(missing.images.is_empty());
 
         let previews = project.0.join("previews-ui");
         fs::create_dir_all(&previews).unwrap();
-        let empty =
-            project_previews_ui_list_sync(project.0.to_string_lossy().into_owned()).unwrap();
+        let empty = project_previews_ui_list_sync(
+            project.0.to_string_lossy().into_owned(),
+            global.clone(),
+        ).unwrap();
         assert!(empty.exists);
         assert!(empty.images.is_empty());
 
@@ -2670,8 +3524,10 @@ mod tests {
         std::thread::sleep(Duration::from_millis(25));
         fs::write(previews.join("recent.png"), image).unwrap();
         fs::write(previews.join("ignore.gif"), b"gif is not supported").unwrap();
-        let listing =
-            project_previews_ui_list_sync(project.0.to_string_lossy().into_owned()).unwrap();
+        let listing = project_previews_ui_list_sync(
+            project.0.to_string_lossy().into_owned(),
+            global.clone(),
+        ).unwrap();
         assert_eq!(
             listing
                 .images
@@ -2687,13 +3543,89 @@ mod tests {
     }
 
     #[test]
+    fn project_screenshot_directory_images_are_listed_and_readable_in_gallery() {
+        let project = TempDir::new();
+        let screenshots = project.0.join("screenshots").join("casino");
+        fs::create_dir_all(&screenshots).unwrap();
+        let bytes = include_bytes!("../../references/normandy-avatar.png");
+        fs::write(screenshots.join("grand-casino-facade.png"), bytes).unwrap();
+        let global = project.0.join("global-screenshots");
+
+        let listing = project_previews_ui_list_sync(
+            project.0.to_string_lossy().into_owned(), global.clone(),
+        ).unwrap();
+        let image = listing.images.iter().find(|item| item.filename == "grand-casino-facade.png")
+            .expect("project screenshots root is included in the gallery");
+        assert_eq!(image.relative_path, "screenshots/casino/grand-casino-facade.png");
+
+        let read = project_previews_ui_image_read_sync(
+            project.0.to_string_lossy().into_owned(), image.relative_path.clone(),
+            image.size, image.modified_at, global,
+        ).unwrap();
+        assert!(read.data_url.starts_with("data:image/png;base64,"));
+    }
+
+    #[test]
+    fn global_screenshots_are_visible_and_readable_from_another_project_worktree() {
+        let origin = TempDir::new();
+        let other_worktree = TempDir::new();
+        let global = TempDir::new();
+        let image = include_bytes!("../../references/normandy-avatar.png");
+        let filename = "sample-project-manual-1700000000000-123-0.png";
+        fs::write(global.0.join(filename), image).unwrap();
+
+        let origin_listing = project_previews_ui_list_sync(
+            origin.0.to_string_lossy().into_owned(),
+            global.0.clone(),
+        ).unwrap();
+        let other_listing = project_previews_ui_list_sync(
+            other_worktree.0.to_string_lossy().into_owned(),
+            global.0.clone(),
+        ).unwrap();
+        assert!(origin_listing.exists && other_listing.exists);
+        assert_eq!(origin_listing.images[0].relative_path, format!("global-screenshots/{filename}"));
+        assert_eq!(other_listing.images[0].filename, filename);
+
+        let image = project_previews_ui_image_read_sync(
+            other_worktree.0.to_string_lossy().into_owned(),
+            other_listing.images[0].relative_path.clone(),
+            other_listing.images[0].size,
+            other_listing.images[0].modified_at,
+            global.0.clone(),
+        ).unwrap();
+        assert!(image.data_url.starts_with("data:image/png;base64,"));
+    }
+
+    #[test]
+    fn automatic_project_screenshots_are_copied_to_the_shared_library_without_moving_the_original() {
+        let project = TempDir::new();
+        let another_worktree = TempDir::new();
+        let global = TempDir::new();
+        let local_directory = project.0.join(".normandy/screenshots/casino");
+        fs::create_dir_all(&local_directory).unwrap();
+        let source = local_directory.join("2026-11-21T12-34-56-depois.png");
+        let bytes = include_bytes!("../../references/normandy-avatar.png");
+        fs::write(&source, bytes).unwrap();
+
+        let filename = copy_project_screenshot_to_global(&project.0, &source, &global.0).unwrap();
+        assert!(filename.contains("-auto-casino-"));
+        assert!(source.is_file(), "the project-local source remains untouched");
+        let listing = project_previews_ui_list_sync(
+            another_worktree.0.to_string_lossy().into_owned(),
+            global.0.clone(),
+        ).unwrap();
+        assert!(listing.images.iter().any(|image| image.filename == filename));
+    }
+
+    #[test]
     fn previews_ui_image_read_revalidates_path_metadata_and_image_signature() {
         let project = TempDir::new();
         let previews = project.0.join("previews-ui");
         fs::create_dir_all(&previews).unwrap();
         let bytes = include_bytes!("../../references/normandy-avatar.png");
         fs::write(previews.join("screen.png"), bytes).unwrap();
-        let item = project_previews_ui_list_sync(project.0.to_string_lossy().into_owned())
+        let global = project.0.join("global-screenshots");
+        let item = project_previews_ui_list_sync(project.0.to_string_lossy().into_owned(), global.clone())
             .unwrap()
             .images
             .remove(0);
@@ -2702,6 +3634,7 @@ mod tests {
             item.relative_path.clone(),
             item.size,
             item.modified_at,
+            global.clone(),
         )
         .unwrap();
         assert!(image.data_url.starts_with("data:image/png;base64,"));
@@ -2709,14 +3642,16 @@ mod tests {
             project.0.to_string_lossy().into_owned(),
             "previews-ui/../screen.png".into(),
             item.size,
-            item.modified_at
+            item.modified_at,
+            global.clone(),
         )
         .is_err());
         assert!(project_previews_ui_image_read_sync(
             project.0.to_string_lossy().into_owned(),
             item.relative_path,
             item.size + 1,
-            item.modified_at
+            item.modified_at,
+            global,
         )
         .unwrap_err()
         .contains("mudou desde a listagem"));
@@ -2811,6 +3746,15 @@ mod tests {
     }
 
     #[test]
+    fn manual_screenshot_route_accepts_local_game_routes_and_rejects_traversal() {
+        assert_eq!(validate_manual_screenshot_route("/casino").unwrap(), "/casino");
+        assert_eq!(validate_manual_screenshot_route("").unwrap(), "/");
+        assert!(validate_manual_screenshot_route("../private").is_err());
+        assert!(validate_manual_screenshot_route("/%2e%2e/private").is_err());
+        assert!(validate_manual_screenshot_route("/casino?token=secret").is_err());
+    }
+
+    #[test]
     fn frontend_detection_rejects_not_found_redirects_and_non_html_http_services() {
         let headers = "HTTP/1.1 200 OK\r\nContent-Type: text/html; charset=utf-8";
         assert!(is_frontend_document(200, headers, "<!doctype html><html><body><div id=app></div><script src=app.js></script></body></html>"));
@@ -2834,6 +3778,60 @@ mod tests {
             "HTTP/1.1 200 OK\r\nContent-Type: application/json",
             "{\"ok\":true}"
         ));
+        assert!(is_json_backend_response("application/json; charset=utf-8", "{\"ok\":true}"));
+        assert!(is_json_backend_response("application/problem+json", "not-json"));
+        assert!(!is_json_backend_response("text/html", "<html><body>front</body></html>"));
+    }
+
+    #[test]
+    fn stale_terminal_failure_cannot_mask_a_live_frontend_for_the_worktree() {
+        let stale = ProjectDevServerInfo {
+            state: "failed".into(), url: Some("http://127.0.0.1:4096/".into()),
+            worktree_path: Some("C:/repo".into()), script_name: None,
+            verified_for_worktree: false, http_status: None,
+            error: Some("Falha anterior ao conectar".into()), logs: None,
+        };
+        let current = ProjectDevServerInfo {
+            state: "connected".into(), url: Some("http://127.0.0.1:5173/".into()),
+            worktree_path: Some("C:/repo".into()), script_name: None,
+            verified_for_worktree: true, http_status: Some(200), error: None, logs: None,
+        };
+
+        let status = prefer_detected_frontend_status("C:/repo", Some(current.clone()), Some(stale));
+
+        assert_eq!(status, current);
+    }
+
+    #[test]
+    fn backend_listener_guard_only_blocks_http_services_owned_by_this_worktree() {
+        let listeners = [
+            LoopbackListener { port: 5173, process_id: 10 },
+            LoopbackListener { port: 4096, process_id: 10 },
+            LoopbackListener { port: 4100, process_id: 20 },
+        ];
+        let owned_processes = HashSet::from([10]);
+        let frontend_ports = HashSet::from([5173]);
+        let http_services = HashSet::from([4096, 4100]);
+
+        assert_eq!(
+            associated_backend_ports(&listeners, &owned_processes, &frontend_ports, &http_services),
+            vec![4096],
+        );
+    }
+
+    #[test]
+    fn opencode_listener_ports_are_detected_by_pid_not_port_number() {
+        let listeners = [
+            LoopbackListener { port: 4096, process_id: 90 },
+            LoopbackListener { port: 4096, process_id: 91 },
+            LoopbackListener { port: 5173, process_id: 90 },
+        ];
+
+        assert_eq!(listener_process_ids_on_port(&listeners, 4096), vec![90, 91]);
+        assert!(is_opencode_process_name("opencode.exe"));
+        assert!(!is_opencode_process_name("node.exe"));
+        assert!(port_has_opencode_listener(&listeners, 4096, &HashSet::from([91])));
+        assert!(!port_has_opencode_listener(&listeners, 5173, &HashSet::from([91])));
     }
 
     #[tokio::test]
@@ -2856,6 +3854,11 @@ mod tests {
         let not_found = probe_frontend_url(&not_found_url).await;
         not_found_server.join().expect("404 fixture finished");
         assert!(not_found.unwrap_err().contains("HTTP 404"));
+
+        let (backend_url, backend_server) = serve_once(b"HTTP/1.1 404 Not Found\r\nContent-Type: application/json\r\nConnection: close\r\n\r\n{\"error\":\"route not found\"}");
+        let backend = probe_frontend_url(&backend_url).await;
+        backend_server.join().expect("backend fixture finished");
+        assert!(backend.unwrap_err().contains("API/backend JSON"));
 
         let (frontend_url, frontend_server) = serve_once(b"HTTP/1.1 200 OK\r\nContent-Type: text/html; charset=utf-8\r\nConnection: close\r\n\r\n<!doctype html><html><body><div id=app>Frontend</div></body></html>");
         assert_eq!(probe_frontend_url(&frontend_url).await.unwrap(), 200);
@@ -3208,12 +4211,57 @@ mod tests {
         let mut unrelated_process = spawn_process(&unrelated_root);
         let process_ids = [active_process.id(), unrelated_process.id()];
 
-        let verified = worktree_listener_process_ids(&active_root.to_string_lossy(), &process_ids);
+        let verified = worktree_listener_process_ids(&active_root.to_string_lossy(), &process_ids)
+            .expect("inspect listener process command paths");
 
         assert!(verified.contains(&active_process.id()));
         assert!(!verified.contains(&unrelated_process.id()));
         terminate_child_tree(&mut active_process);
         terminate_child_tree(&mut unrelated_process);
+    }
+
+    #[cfg(windows)]
+    #[test]
+    fn listener_process_verification_follows_a_project_wrapper_parent() {
+        use std::os::windows::process::CommandExt;
+
+        let worktree = std::env::current_dir().expect("read test worktree root");
+        let marker = worktree.to_string_lossy().replace('\'', "''");
+        let script = format!(
+            "$marker = '{marker}'; & node.exe -e 'console.log(process.pid); setTimeout(() => process.exit(0), 30000)'"
+        );
+        let mut wrapper = Command::new("powershell.exe")
+            .args([
+                "-NoLogo",
+                "-NoProfile",
+                "-NonInteractive",
+                "-Command",
+                &script,
+            ])
+            .stdin(Stdio::null())
+            .stdout(Stdio::piped())
+            .stderr(Stdio::null())
+            .creation_flags(windows_sys::Win32::System::Threading::CREATE_NO_WINDOW)
+            .spawn()
+            .expect("start isolated project wrapper process");
+        let mut line = String::new();
+        let child_id = wrapper.stdout.take().and_then(|stdout| {
+            std::io::BufReader::new(stdout)
+                .read_line(&mut line)
+                .ok()
+                .filter(|read| *read > 0)
+                .and_then(|_| line.trim().parse::<u32>().ok())
+        });
+        let verified = child_id.is_some_and(|child_id| {
+            worktree_listener_process_ids(&worktree.to_string_lossy(), &[child_id])
+                .is_ok_and(|processes| processes.contains(&child_id))
+        });
+        terminate_child_tree(&mut wrapper);
+
+        assert!(
+            verified,
+            "a listener child must inherit the project association from its wrapper; output={line:?}, pid={child_id:?}"
+        );
     }
 
     #[test]

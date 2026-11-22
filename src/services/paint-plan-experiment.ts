@@ -1,13 +1,46 @@
 import { openCode, type ModelSelection } from './opencode';
-import inputSchemaText from '../../references/normandy-5b-ai-paint/staging/run-20-real-paint-plan-first-call/schemas/paint-prompt-input.schema.json?raw';
-import outputSchemaText from '../../references/normandy-5b-ai-paint/staging/run-20-real-paint-plan-first-call/schemas/paint-plan-output.schema.json?raw';
-import interpreterPrompt from '../../references/normandy-5b-ai-paint/staging/run-20-real-paint-plan-first-call/prompt/paint-plan-interpreter-prompt.md?raw';
-import preparedRequestText from '../../references/normandy-5b-ai-paint/staging/run-20-real-paint-plan-first-call/input/request.json?raw';
 import type { OpenCodeSession } from '../types';
 
 type JsonValue = null | boolean | number | string | JsonValue[] | { [key: string]: JsonValue };
 type JsonObject = { [key: string]: JsonValue };
 type JsonSchema = { [key: string]: JsonValue };
+
+const originalArtifacts = import.meta.glob<string>([
+  '/references/normandy-5b-ai-paint/staging/run-20-real-paint-plan-first-call/schemas/*.json',
+  '/references/normandy-5b-ai-paint/staging/run-20-real-paint-plan-first-call/prompt/*.md',
+  '/references/normandy-5b-ai-paint/staging/run-20-real-paint-plan-first-call/input/request.json',
+], { eager: true, query: '?raw', import: 'default' });
+
+const inputSchemaText = originalArtifacts['/references/normandy-5b-ai-paint/staging/run-20-real-paint-plan-first-call/schemas/paint-prompt-input.schema.json'] ?? null;
+const outputSchemaText = originalArtifacts['/references/normandy-5b-ai-paint/staging/run-20-real-paint-plan-first-call/schemas/paint-plan-output.schema.json'] ?? null;
+const interpreterPrompt = originalArtifacts['/references/normandy-5b-ai-paint/staging/run-20-real-paint-plan-first-call/prompt/paint-plan-interpreter-prompt.md'] ?? null;
+const preparedRequestText = originalArtifacts['/references/normandy-5b-ai-paint/staging/run-20-real-paint-plan-first-call/input/request.json'] ?? null;
+
+function parseSchemaArtifact(text: string | null): JsonSchema | null {
+  if (text === null) return null;
+  try {
+    const value: unknown = JSON.parse(text);
+    return value !== null && typeof value === 'object' && !Array.isArray(value) ? value as JsonSchema : null;
+  } catch {
+    return null;
+  }
+}
+
+function parseRequestArtifact(text: string | null): JsonObject | null {
+  if (text === null) return null;
+  try {
+    const value: unknown = JSON.parse(text);
+    return value !== null && typeof value === 'object' && !Array.isArray(value) ? value as JsonObject : null;
+  } catch {
+    return null;
+  }
+}
+
+const inputSchema = parseSchemaArtifact(inputSchemaText);
+const outputSchema = parseSchemaArtifact(outputSchemaText);
+const preparedRequest = parseRequestArtifact(preparedRequestText);
+const paintPlanArtifactsAvailable = Boolean(inputSchema && outputSchema && interpreterPrompt?.trim() && preparedRequest);
+const paintPlanArtifactsUnavailableError = 'Os artefatos originais do experimento 5B.2.1C estão ausentes ou inválidos. Restaure-os localmente; nenhum pedido foi enviado.';
 
 interface PaintPlanInput {
   schemaVersion: 'normandy.paint-input.v1';
@@ -33,9 +66,6 @@ export interface PaintPlanValidationResult {
   errors: string[];
 }
 
-const inputSchema = JSON.parse(inputSchemaText) as JsonSchema;
-const outputSchema = JSON.parse(outputSchemaText) as JsonSchema;
-const preparedRequest = JSON.parse(preparedRequestText) as JsonObject;
 const supportedSchemaKeywords = new Set([
   '$defs', '$ref', '$schema', 'additionalProperties', 'anyOf', 'const', 'enum', 'exclusiveMinimum', 'items',
   'maxItems', 'maxLength', 'maximum', 'minLength', 'minimum', 'pattern', 'properties', 'required', 'title', 'type',
@@ -59,8 +89,12 @@ function assertSupportedSchema(schema: JsonSchema): void {
   }
 }
 
-assertSupportedSchema(inputSchema);
-assertSupportedSchema(outputSchema);
+if (inputSchema) assertSupportedSchema(inputSchema);
+if (outputSchema) assertSupportedSchema(outputSchema);
+
+export function paintPlanExperimentArtifactsAvailableLocally(): boolean {
+  return paintPlanArtifactsAvailable;
+}
 
 function asObject(value: JsonValue, context: string): JsonObject {
   if (value === null || Array.isArray(value) || typeof value !== 'object') {
@@ -149,6 +183,9 @@ function validateValue(value: JsonValue, schema: JsonSchema, root: JsonSchema, p
 }
 
 export function validatePaintPlanJson(text: string): PaintPlanValidationResult {
+  if (!outputSchema) {
+    return { valid: false, errors: [paintPlanArtifactsUnavailableError] };
+  }
   let parsed: JsonValue;
   try {
     parsed = JSON.parse(text) as JsonValue;
@@ -161,6 +198,10 @@ export function validatePaintPlanJson(text: string): PaintPlanValidationResult {
 }
 
 function buildExperimentPrompt(): string {
+  if (!paintPlanArtifactsAvailable || !inputSchema || !outputSchema || !interpreterPrompt || !preparedRequest
+    || !inputSchemaText || !outputSchemaText) {
+    throw new Error(paintPlanArtifactsUnavailableError);
+  }
   const input = asObject(preparedRequest, 'Pedido preparado');
   if (input.language !== 'pt-BR' || typeof input.prompt !== 'string' || !Array.isArray(input.images)) {
     throw new Error('O pedido preparado não possui os campos esperados; nenhuma sessão foi criada.');
@@ -217,7 +258,7 @@ export async function runPaintPlanExperiment(
   onSessionCreated(session);
 
   const rawResponse = personal
-    ? await openCode.personalSend(session.id, requestText, model, [], false)
+    ? await openCode.personalSend(session.id, requestText, model, [], null, null, false)
     : await openCode.send(projectDirectory, session.id, requestText, model, [], null);
   const response = parseSendResponse(rawResponse);
   if (response.sessionId !== session.id) throw new Error('A resposta do OpenCode pertence a uma sessão diferente da sessão dedicada; o resultado foi rejeitado.');

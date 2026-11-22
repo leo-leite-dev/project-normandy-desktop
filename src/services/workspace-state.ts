@@ -28,6 +28,7 @@ export interface OperationReference {
   status: 'preparing' | 'running' | 'unconfirmed' | 'cancelling' | 'completed' | 'failed' | 'interrupted' | 'cancelled';
   monitoringReady: boolean;
   progress: TaskProgressSnapshot | null;
+  lastEventTimestamp: number | null;
   startedAt: number;
   finishedAt: number | null;
   error: string | null;
@@ -183,7 +184,7 @@ export class WorkspaceStateStore {
 
   beginOperation(
     context: WorkspaceContext,
-    operation: Omit<OperationReference, 'projectId' | 'worktreeId' | 'sessionId' | 'instance' | 'directory' | 'status' | 'startedAt' | 'finishedAt' | 'error' | 'monitoringReady' | 'progress' | 'result'> & { sessionId: string | null },
+    operation: Omit<OperationReference, 'projectId' | 'worktreeId' | 'sessionId' | 'instance' | 'directory' | 'status' | 'startedAt' | 'finishedAt' | 'error' | 'monitoringReady' | 'progress' | 'lastEventTimestamp' | 'result'> & { sessionId: string | null },
   ): OperationReference {
     const workspace = this.get(context);
     const reference: OperationReference = {
@@ -198,6 +199,7 @@ export class WorkspaceStateStore {
       status: 'preparing',
       monitoringReady: false,
       progress: null,
+      lastEventTimestamp: null,
       startedAt: Date.now(),
       finishedAt: null,
       error: null,
@@ -257,7 +259,30 @@ export class WorkspaceStateStore {
     const previous = this.get(context).sessionStates[event.sessionId] ?? emptyWorkspaceSessionState();
     if (previous.events.some((item) => item.eventId === event.eventId)) return;
     const events = [...previous.events, event].slice(-2_000);
-    const messages = event.textDelta && event.assistantMessageId
+    const latestOperation = [...previous.operations]
+      .filter((operation) => operation.sessionId === event.sessionId)
+      .at(-1);
+    const eventRequestId = event.taskProgressRequestId ?? event.requestId;
+    const terminal = event.eventType === 'session.idle' || event.eventType === 'session.error'
+      || (event.eventType === 'session.status' && event.activityStatus === 'completed');
+    const terminalRequiresHistoryConfirmation = event.eventType === 'session.idle'
+      || (event.eventType === 'session.status' && event.activityStatus === 'completed');
+    const operationAlreadyTerminal = Boolean(latestOperation
+      && ['completed', 'failed', 'interrupted', 'cancelled'].includes(latestOperation.status));
+    const eventPredatesOperation = Boolean(latestOperation && event.eventTimestamp !== undefined
+      && (event.eventTimestamp < latestOperation.startedAt
+        || (latestOperation.lastEventTimestamp !== null && event.eventTimestamp < latestOperation.lastEventTimestamp)));
+    const eventRequestMismatch = Boolean(latestOperation && eventRequestId && latestOperation.requestId !== eventRequestId);
+    const eventRequestUncorrelated = Boolean(latestOperation
+      && event.eventType !== 'transport.connected' && event.eventType !== 'transport.reconnecting'
+      && (!latestOperation.requestId || eventRequestId !== latestOperation.requestId));
+    const uncorrelatedTerminalEvent = Boolean(latestOperation && terminal
+      && (!latestOperation.requestId || !eventRequestId || latestOperation.requestId !== eventRequestId));
+    const unconfirmedNonterminalEvent = latestOperation?.status === 'unconfirmed' && !terminal;
+    const preserveOperationState = Boolean(latestOperation && (operationAlreadyTerminal
+      || eventPredatesOperation || eventRequestMismatch || eventRequestUncorrelated
+      || terminalRequiresHistoryConfirmation || uncorrelatedTerminalEvent || unconfirmedNonterminalEvent));
+    const messages = preserveOperationState ? previous.messages : event.textDelta && event.assistantMessageId
       ? appendAssistantDelta(previous.messages, event, new Date(event.eventTimestamp ?? Date.now()).toLocaleTimeString('pt-BR', { hour: '2-digit', minute: '2-digit' }), event.sessionId)
       : event.eventType === 'session.idle'
         ? previous.messages.map((message) => message.sessionId === event.sessionId && message.role === 'assistant' && message.streaming
@@ -265,27 +290,17 @@ export class WorkspaceStateStore {
           : message)
         : previous.messages;
     const executionStatus = executionStatusFromRuntimeEvent(event) ?? previous.executionStatus;
-    const activities = event.activityKind
+    const activities = event.activityKind && !preserveOperationState
       ? mergeSessionActivity(previous.activities, event, event.sessionId)
       : previous.activities;
     const progressKey = workspaceSessionKey(context, event.sessionId);
     const currentProgress = previous.taskProgress ?? { steps: [], since: 0, updatedAt: null, activeToolSteps: {} };
     const progressByKey = mergeTaskProgressBySession({ [progressKey]: currentProgress }, progressKey, event, event.sessionId);
-    const taskProgress = progressByKey[progressKey] ?? null;
-    const terminal = event.eventType === 'session.idle' || event.eventType === 'session.error';
-    const latestOperation = [...previous.operations]
-      .filter((operation) => operation.sessionId === event.sessionId)
-      .sort((left, right) => right.startedAt - left.startedAt)[0];
-    const eventRequestId = event.taskProgressRequestId ?? event.requestId;
-    const eventPredatesOperation = Boolean(latestOperation && event.eventTimestamp !== undefined
-      && event.eventTimestamp < latestOperation.startedAt);
-    const eventRequestMismatch = Boolean(latestOperation?.requestId && eventRequestId
-      && latestOperation.requestId !== eventRequestId);
-    const uncorrelatedBeforeRequest = Boolean(latestOperation?.requestId && !eventRequestId && event.eventTimestamp === undefined);
-    const operationAlreadyTerminal = Boolean(latestOperation
-      && ['completed', 'failed', 'interrupted', 'cancelled'].includes(latestOperation.status));
-    const preserveOperationState = Boolean(latestOperation && (operationAlreadyTerminal
-      || eventPredatesOperation || eventRequestMismatch || uncorrelatedBeforeRequest));
+    const progressMatchesOperation = Boolean(latestOperation?.requestId
+      && eventRequestId === latestOperation.requestId);
+    const taskProgress = latestOperation && !progressMatchesOperation
+      ? previous.taskProgress
+      : progressByKey[progressKey] ?? null;
     this.patchSession(context, event.sessionId, {
       events, messages, activities,
       taskProgress,

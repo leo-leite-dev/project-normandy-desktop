@@ -1,5 +1,5 @@
 import { ArrowUp, Bot, BrainCircuit, Check, Clipboard, Clock3, Eye, FileText, Flag, ImagePlus, LoaderCircle, Palette, Paperclip, Plus, RotateCcw, Square, UserRound, X, ZoomIn } from 'lucide-react';
-import { useContext, useEffect, useMemo, useRef, useState, type ClipboardEvent, type DragEvent, type FormEvent } from 'react';
+import { useContext, useEffect, useRef, useState, type ClipboardEvent, type DragEvent, type FormEvent } from 'react';
 import ReactMarkdown from 'react-markdown';
 import remarkGfm from 'remark-gfm';
 import { writeText } from '@tauri-apps/plugin-clipboard-manager';
@@ -19,10 +19,10 @@ import { ModelPicker } from './ModelPicker';
 import { parseOpenCodeQuestions } from '../services/opencode-question';
 import type { OpenCodeFormAnswer, OpenCodePendingForm } from '../services/opencode-forms';
 import { ChatQuestionForm } from './ChatQuestionForm';
-import { WorkspaceSectionContext } from './WorkspaceSectionContext';
+import { ExecutionPresentationContext, WorkspaceSectionContext } from './WorkspaceSectionContext';
 import { Model3DWorkspace } from './Model3DWorkspace';
 import { ProjectAssetsSection } from './ProjectAssetsSection';
-import { workspaceContextKey, workspaceStateStore } from '../services/workspace-state';
+import { workspaceContextKey, workspaceStateStore, type WorkspaceContext } from '../services/workspace-state';
 import { taskCoordinator } from '../services/task-coordinator';
 
 const MIN_DRAFT_HEIGHT = 52;
@@ -82,21 +82,37 @@ const connectionLabel: Record<ConnectionState, string> = {
 };
 
 export function ChatPanel({ messages, connection, sending: appSending, canCancel: appCanCancel, error: appError, onSend, onCancel, demoLabel, openReportOnMount, providers, connectedProviders = [], selectedModel, onSelectModel, executionLabel, executionStatus: appExecutionStatus, freeMode, personalPortraitUrl, canPrepareContinuation, onPrepareContinuation, draftPrefill, onDraftPrefillConsumed, draftScopeKey = 'legacy', draftValue, onDraftChange, assetDirectory = '', currentActivity = null, pendingQuestionForms = [], questionFormsEnabled = false, questionFormsConnected = false, onReplyToQuestionForm, onCancelQuestionForm, workMode = 'general', onWorkModeChange, activeSessionId = null, onAnalyzeVisual, onLoadVisualAnalyses, externalVisualAnalysis = null, onClearExternalVisualAnalysis, onDedicatedSessionCreated }: Props) {
-  const implicitWorkspace = useMemo(() => workspaceStateStore.resolveContext(freeMode
+  const workspaceSection = useContext(WorkspaceSectionContext);
+  const implicitWorkspace = workspaceSection?.workspaceContext ?? workspaceStateStore.resolveContext(freeMode
     ? { instance: 'personal', projectId: null, worktreeId: null, directory: '' }
-    : { instance: 'project', projectId: null, worktreeId: null, directory: assetDirectory }), [freeMode, assetDirectory]);
+    : { instance: 'project', projectId: null, worktreeId: null, directory: assetDirectory });
   const implicitDraftScope = draftScopeKey === 'legacy'
     ? JSON.stringify([workspaceContextKey(implicitWorkspace), activeSessionId ?? '__draft__'])
     : draftScopeKey;
   const visibleSessionState = workspaceStateStore.get(implicitWorkspace).sessionStates[activeSessionId ?? '__draft__'];
-  const activeOperation = taskCoordinator.getActiveOperation();
-  const operationBelongsHere = taskCoordinator.isActiveFor(implicitWorkspace)
-    && (!activeSessionId || !activeOperation?.sessionId || activeOperation.sessionId === activeSessionId);
+  const executionPresentation = useContext(ExecutionPresentationContext);
+  const activeOperation = taskCoordinator.getActiveFor(implicitWorkspace);
+  const operationBelongsHere = Boolean(activeOperation
+    && (!activeSessionId || !activeOperation.sessionId || activeOperation.sessionId === activeSessionId));
+  const activeOperations = taskCoordinator.getActiveOperations();
   const operationElsewhere = Boolean(activeOperation && !operationBelongsHere);
-  const sending = operationElsewhere ? visibleSessionState?.sending ?? false : appSending;
-  const canCancel = operationElsewhere ? visibleSessionState?.canCancel ?? false : appCanCancel;
-  const executionStatus = operationElsewhere ? visibleSessionState?.executionStatus ?? 'idle' : appExecutionStatus;
-  const error = operationElsewhere ? visibleSessionState?.error ?? null : appError;
+  const otherVisibleOperations = activeOperations.some((operation) => {
+    const operationContext: WorkspaceContext = {
+      instance: operation.instance,
+      projectId: operation.projectId,
+      worktreeId: operation.worktreeId,
+      directory: operation.directory,
+    };
+    return workspaceContextKey(operationContext) !== workspaceContextKey(implicitWorkspace)
+      || Boolean(activeSessionId && operation.sessionId && operation.sessionId !== activeSessionId);
+  });
+  const preferSessionState = operationElsewhere || otherVisibleOperations;
+  const sending = preferSessionState ? visibleSessionState?.sending ?? false : appSending;
+  const canCancel = preferSessionState ? visibleSessionState?.canCancel ?? false : appCanCancel;
+  const executionStatus = executionPresentation.status
+    ?? (preferSessionState ? visibleSessionState?.executionStatus ?? 'idle' : appExecutionStatus);
+  const error = executionPresentation.error
+    ?? (preferSessionState ? visibleSessionState?.error ?? null : appError);
   const [draft, setDraft] = useState(() => workspaceStateStore.get(implicitWorkspace).sessionStates[activeSessionId ?? '__draft__']?.draft ?? '');
   const draftScopeRef = useRef(implicitDraftScope);
   const draftScopeInitializedRef = useRef(false);
@@ -394,7 +410,7 @@ export function ChatPanel({ messages, connection, sending: appSending, canCancel
   async function submit(event: FormEvent<HTMLFormElement>) {
     event.preventDefault();
     if (operationElsewhere) {
-      setAttachmentError(`Outra tarefa está ativa no projeto ${activeOperation?.projectId ?? 'pessoal'}. O limite de uma execução por vez permanece aplicado.`);
+      setAttachmentError(`A sessão ${activeOperation?.sessionId ?? ''} ainda tem uma operação ativa. Aguarde a confirmação do resultado ou cancele essa operação.`);
       return;
     }
     const text = draft.trim();
@@ -749,9 +765,8 @@ export function ChatPanel({ messages, connection, sending: appSending, canCancel
     }
   }
 
-  const workspaceContext = useContext(WorkspaceSectionContext);
-  if (workspaceContext?.section === 'models3d') return <Model3DWorkspace projectDirectory={freeMode ? '' : assetDirectory} nativeAvailable={isTauri()} personalMode={freeMode} connection={connection} connectedProviders={connectedProviders} selectedModel={selectedModel} selectedModelConfigured={Boolean(selectedCatalogModel)} selectedModelSupportsTextInput={selectedModelSupportsTextInput} selectedModelSupportsTextOutput={selectedModelSupportsTextOutput} selectedVariantConfigured={selectedVariantConfigured} onConfigureProfile={() => workspaceContext.navigate('settings')} onDedicatedSessionCreated={onDedicatedSessionCreated} />;
-  if (workspaceContext && workspaceContext.section !== 'chat') return null;
+  if (workspaceSection?.section === 'models3d') return <Model3DWorkspace projectDirectory={freeMode ? '' : assetDirectory} nativeAvailable={isTauri()} personalMode={freeMode} connection={connection} connectedProviders={connectedProviders} selectedModel={selectedModel} selectedModelConfigured={Boolean(selectedCatalogModel)} selectedModelSupportsTextInput={selectedModelSupportsTextInput} selectedModelSupportsTextOutput={selectedModelSupportsTextOutput} selectedVariantConfigured={selectedVariantConfigured} onConfigureProfile={() => workspaceSection.navigate('settings')} onDedicatedSessionCreated={onDedicatedSessionCreated} />;
+  if (workspaceSection && workspaceSection.section !== 'chat') return null;
 
   return (
     <section className={`panel chat${pendingQuestionForms.length > 0 ? ' chat--awaiting-question' : ''}`} aria-label="Conversa com Normandy" onDragOver={(event) => { if (event.dataTransfer.types.includes('Files')) { event.preventDefault(); setDragTarget(workMode === 'visual_analysis' && attachmentMode === 'compare' ? (!currentImage ? 'current' : 'target') : null); } }} onDragLeave={(event) => { if (event.currentTarget === event.target) setDragTarget(null); }} onDrop={(event) => onDrop(event)}>
@@ -888,7 +903,7 @@ export function ChatPanel({ messages, connection, sending: appSending, canCancel
           <span aria-hidden="true" />
         </div>
         <textarea id="chat-message-draft" value={draft} onChange={(event) => setDraft(event.target.value)} onPaste={onPaste} placeholder={connected ? 'Escreva para Normandy…' : freeMode ? 'Conecte um provedor pessoal para enviar mensagens' : 'Conecte ao OpenCode para enviar mensagens'} disabled={!connected || sending} rows={4} style={{ height: `${Math.min(draftHeight, draftHeightMax)}px` }} onKeyDown={(event) => { if (event.key === 'Enter' && (event.ctrlKey || event.metaKey)) { event.preventDefault(); event.currentTarget.form?.requestSubmit(); } }} aria-label="Mensagem" />
-          <div className="composer__footer"><span>{operationElsewhere ? 'Outra operação usa o limite global de execução' : sending ? 'Acompanhe o estado em Atividades' : freeMode && !selectedModel ? 'Selecione um modelo pessoal' : freeMode && !selectedCatalogModel ? 'Modelo não configurado no perfil pessoal' : connected ? 'Ctrl + Enter para enviar' : freeMode ? 'Aguardando conexão pessoal' : 'Aguardando conexão local'}</span>{canPrepareContinuation && workMode !== 'visual' && <button className="secondary-button" type="button" disabled={continuationBusy || sending || operationElsewhere} onClick={() => void prepareContinuation()}><RotateCcw size={13} />{continuationBusy ? 'Verificando…' : 'Preparar continuação'}</button>}{canCancel ? <button className="cancel-button" type="button" onClick={() => void onCancel()} aria-label="Cancelar execução" title="Cancelar execução"><Square size={14} /></button> : <button className="send-button" type="submit" disabled={!connected || operationElsewhere || (freeMode && (!selectedModel || !selectedCatalogModel)) || (!draft.trim() && outgoingSourceAttachments.length === 0 && !activeVisualAnalysis) || sending || attachmentBusy || (workMode === 'visual_analysis' && attachmentMode === 'compare' && (!currentImage || !targetImage)) || (outgoingSourceAttachments.length > 0 && !modelAttachmentCompatible)} aria-label="Enviar mensagem"><ArrowUp size={19} /></button>}</div>
+          <div className="composer__footer"><span>{operationElsewhere ? 'Outra sessão deste worktree está em execução' : sending ? 'Acompanhe o estado em Atividades' : freeMode && !selectedModel ? 'Selecione um modelo pessoal' : freeMode && !selectedCatalogModel ? 'Modelo não configurado no perfil pessoal' : connected ? 'Ctrl + Enter para enviar' : freeMode ? 'Aguardando conexão pessoal' : 'Aguardando conexão local'}</span>{canPrepareContinuation && workMode !== 'visual' && <button className="secondary-button" type="button" disabled={continuationBusy || sending || operationElsewhere} onClick={() => void prepareContinuation()}><RotateCcw size={13} />{continuationBusy ? 'Verificando…' : 'Preparar continuação'}</button>}{canCancel ? <button className="cancel-button" type="button" onClick={() => void onCancel()} aria-label="Cancelar execução" title="Cancelar execução"><Square size={14} /></button> : <button className="send-button" type="submit" disabled={!connected || operationElsewhere || (freeMode && (!selectedModel || !selectedCatalogModel)) || (!draft.trim() && outgoingSourceAttachments.length === 0 && !activeVisualAnalysis) || sending || attachmentBusy || (workMode === 'visual_analysis' && attachmentMode === 'compare' && (!currentImage || !targetImage)) || (outgoingSourceAttachments.length > 0 && !modelAttachmentCompatible)} aria-label="Enviar mensagem"><ArrowUp size={19} /></button>}</div>
       </form>
       {freeMode && personalAssetsOpen && <div className="asset-preview-backdrop" role="presentation" onMouseDown={(event) => { if (event.target === event.currentTarget) setPersonalAssetsOpen(false); }}>
         <section className="personal-assets-dialog" role="dialog" aria-modal="true" aria-label="Biblioteca de Assets pessoais">

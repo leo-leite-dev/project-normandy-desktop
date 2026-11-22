@@ -3,6 +3,7 @@ import { useContext } from 'react';
 import type { ConnectionState, SessionExecutionStatus, TaskProgressSnapshot, TaskProgressStatus } from '../types';
 import { executionStatusLabel } from '../services/opencode-events';
 import { ActivityTaskLabelContext } from './ActivityPanel';
+import { ExecutionPresentationContext } from './WorkspaceSectionContext';
 
 interface Props {
   progress: TaskProgressSnapshot;
@@ -32,6 +33,8 @@ function stepIcon(status: TaskProgressStatus) {
 
 export function TaskProgressPanel({ progress, executionStatus, sessionId, connection, taskLabel }: Props) {
   const contextualTaskLabel = useContext(ActivityTaskLabelContext);
+  const executionPresentation = useContext(ExecutionPresentationContext);
+  const displayedStatus = executionPresentation.status ?? executionStatus;
   const completed = progress.steps.filter((step) => step.status === 'completed').length;
   const percentage = progress.steps.length > 0 ? Math.round(completed / progress.steps.length * 100) : null;
   const sourceLabel = progress.source === 'todowrite' || progress.source === 'todowrite_draft'
@@ -43,10 +46,10 @@ export function TaskProgressPanel({ progress, executionStatus, sessionId, connec
   return <section className="panel task-progress-panel" aria-label="Tarefas">
     <header className="task-progress-panel__header">
       <div><h2><ListTodo size={15} /> Tasks</h2>{sessionId && (taskLabel ?? contextualTaskLabel) && <small title={taskLabel ?? contextualTaskLabel ?? undefined}>{taskLabel ?? contextualTaskLabel}</small>}</div>
-      <span className={`task-progress-panel__state task-progress-panel__state--${executionStatus}`} role="status">
-        {executionStatus === 'running' || executionStatus === 'running_tool' || executionStatus === 'testing' || executionStatus === 'processing'
+      <span className={`task-progress-panel__state task-progress-panel__state--${displayedStatus}`} role="status">
+        {displayedStatus === 'running' || displayedStatus === 'running_tool' || displayedStatus === 'testing' || displayedStatus === 'processing'
           ? <LoaderCircle size={11} className="spin" /> : <i />}
-        {connection === 'connected' ? executionStatusLabel(executionStatus) : 'OpenCode desconectado'}
+        {connection === 'connected' ? executionStatusLabel(displayedStatus) : 'OpenCode desconectado'}
       </span>
     </header>
     {percentage !== null && <div className="task-progress-panel__progress">

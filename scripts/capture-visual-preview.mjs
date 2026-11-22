@@ -154,7 +154,17 @@ async function main() {
   const dependencies = argument('--dependencies');
   const packageDirectory = argument('--package-directory');
   const interactive = process.argv.includes('--interactive');
+  const openRpGuestName = argument('--openrp-guest-name');
   const output = argument('--output');
+  const width = Number(argument('--width') ?? 1440);
+  const height = Number(argument('--height') ?? 900);
+  const settleMs = Number(argument('--settle-ms') ?? 350);
+  const openRpGrandCasinoFacade = process.argv.includes('--openrp-grand-casino-facade');
+  if (!Number.isSafeInteger(width) || width < 320 || width > 3840
+    || !Number.isSafeInteger(height) || height < 240 || height > 2160
+    || !Number.isSafeInteger(settleMs) || settleMs < 0 || settleMs > 15_000) {
+    throw new Error('As dimensões ou o tempo de estabilização da captura estão fora dos limites permitidos.');
+  }
   if (process.argv.includes('--link-dependencies')) {
     if (!project || !dependencies || !packageDirectory) throw new Error('staging, dependências ou package.json ausentes');
     await linkPreviewDependencies(project, dependencies, packageDirectory);
@@ -162,6 +172,15 @@ async function main() {
   }
   if ((!project && !baseUrl) || !output) throw new Error('projeto/URL ou saída ausente');
   const target = baseUrl ? localTargetUrl(baseUrl, route) : null;
+  if (openRpGuestName !== undefined) {
+    if (!target || target.origin !== 'http://127.0.0.1:8787' || target.pathname !== '/' || target.search
+      || !/^[A-Za-z0-9][A-Za-z0-9_.-]{1,23}$/.test(openRpGuestName) || interactive) {
+      throw new Error('A entrada Guest só pode ser solicitada explicitamente para OpenRP em http://127.0.0.1:8787/ com um nome válido.');
+    }
+  }
+  if (openRpGrandCasinoFacade && openRpGuestName === undefined) {
+    throw new Error('A navegação até a fachada do Grand Casino exige a entrada Guest explícita do OpenRP.');
+  }
   let closeStatic;
   try {
     let targetUrl;
@@ -199,7 +218,7 @@ async function main() {
     if (!target) await waitForUrl(targetUrl, 10_000, () => null);
     const browser = await launchBrowser(interactive);
     try {
-      const page = await browser.newPage({ viewport: { width: 1440, height: 900 }, deviceScaleFactor: 1 });
+      const page = await browser.newPage({ viewport: { width, height }, deviceScaleFactor: 1 });
       const renderErrors = [];
       const failedLocalAssets = [];
       page.on('pageerror', (error) => renderErrors.push(`Erro JavaScript: ${error.message}`));
@@ -236,21 +255,87 @@ async function main() {
         if ([401, 403].includes(response?.status() ?? 0)) throw new Error(`AUTH_REQUIRED: o localhost respondeu HTTP ${response?.status()} para ${new URL(targetUrl).pathname}.`);
         throw new Error(`A rota ${new URL(targetUrl).pathname} respondeu HTTP ${response?.status() ?? 'sem resposta'}.`);
       }
+      if (openRpGuestName !== undefined) {
+        await page.locator('[data-action="entry-guest"]').click({ timeout: 10_000 });
+        await page.locator('#player-name').fill(openRpGuestName);
+        if (await page.locator('#password-row').isVisible()) {
+          throw new Error('OpenRP solicita a senha do servidor; a entrada Guest foi interrompida sem preencher credenciais.');
+        }
+        await page.locator('#join-button').click();
+        try {
+          await page.waitForFunction(() => {
+            const entry = document.querySelector('#entry');
+            const hud = document.querySelector('#hud');
+            const canvas = document.querySelector('canvas');
+            return entry instanceof HTMLElement && entry.hidden
+              && hud instanceof HTMLElement && !hud.hidden
+              && canvas instanceof HTMLCanvasElement && canvas.width > 0 && canvas.height > 0;
+          }, undefined, { timeout: 60_000 });
+        } catch {
+          const status = await page.locator('#join-status').textContent().catch(() => '');
+          throw new Error(`OpenRP não confirmou a entrada Guest no mundo. ${status?.trim() ?? ''}`);
+        }
+        await page.waitForTimeout(2_000);
+        await page.locator('[data-action="resume"]').click({ timeout: 10_000 });
+        await page.locator('#overlay').waitFor({ state: 'hidden', timeout: 10_000 });
+        await page.keyboard.down('Shift');
+        await page.keyboard.down('s');
+        await page.waitForTimeout(5_500);
+        await page.keyboard.up('s');
+        await page.keyboard.down('d');
+        await page.waitForTimeout(10_000);
+        await page.keyboard.up('d');
+        await page.keyboard.down('s');
+        await page.waitForTimeout(4_000);
+        await page.keyboard.up('s');
+        await page.keyboard.up('Shift');
+        await page.mouse.move(700, Math.floor(height / 2));
+        await page.mouse.move(-870, Math.floor(height / 2));
+        if (openRpGrandCasinoFacade) {
+          await page.keyboard.down('Shift');
+          await page.keyboard.down('a');
+          await page.waitForTimeout(3_000);
+          await page.keyboard.up('a');
+          await page.keyboard.down('s');
+          await page.waitForTimeout(5_500);
+          await page.keyboard.up('s');
+          await page.keyboard.down('d');
+          await page.waitForTimeout(3_000);
+          await page.keyboard.up('d');
+          await page.keyboard.up('Shift');
+          await page.mouse.move(-690, Math.floor(height / 2));
+        }
+        await page.waitForTimeout(1_500);
+      }
       if (!interactive && new URL(page.url()).origin !== new URL(targetUrl).origin) {
         throw new Error(`AUTH_REQUIRED: a rota ${new URL(targetUrl).pathname} redirecionou para outra origem; a screenshot foi cancelada.`);
       }
       if (interactive) page.on('domcontentloaded', () => { void installInteractiveCapturePrompt(page).catch(() => undefined); });
       await page.waitForLoadState('networkidle', { timeout: 8_000 }).catch(() => undefined);
-      await page.waitForTimeout(350);
+      if (await page.locator('canvas').count() > 0) {
+        await page.waitForFunction(() => Array.from(document.querySelectorAll('canvas')).some((canvas) => {
+          const bounds = canvas.getBoundingClientRect();
+          const style = getComputedStyle(canvas);
+          return canvas.width > 0 && canvas.height > 0 && bounds.width > 0 && bounds.height > 0
+            && style.display !== 'none' && style.visibility !== 'hidden';
+        }), { timeout: 10_000 }).catch(() => undefined);
+      }
+      await page.waitForTimeout(settleMs);
       const initialAuthState = await page.evaluate((requestedUrl) => {
         const requested = new URL(requestedUrl);
         const current = new URL(location.href);
         const authPath = /\/(?:login|signin|sign-in|auth|oauth)(?:\/|$)/i;
         const redirectedToAuth = current.pathname !== requested.pathname && authPath.test(current.pathname);
-        const loginForm = Boolean(document.querySelector('input[type="password"]'));
+        const isVisible = (element) => {
+          const style = getComputedStyle(element);
+          const bounds = element.getBoundingClientRect();
+          return style.display !== 'none' && style.visibility !== 'hidden' && bounds.width > 0 && bounds.height > 0;
+        };
+        const visibleForms = Array.from(document.forms).filter(isVisible);
+        const loginForm = Array.from(document.querySelectorAll('input[type="password"]')).some(isVisible);
         const unauthorizedPage = /\b(?:unauthorized|not authenticated|authentication required|acesso não autorizado|sessão expirada)\b/i.test(document.body?.innerText ?? '');
-        const authForm = Array.from(document.forms).some((form) => /\b(?:sign in|log in|login|entrar|autenticar|password|senha)\b/i.test(form.innerText ?? ''));
-        const authTitle = document.forms.length > 0 && /\b(?:sign in|log in|login|authentication|autenticação|entrar)\b/i.test(document.title);
+        const authForm = visibleForms.some((form) => /\b(?:sign in|log in|login|entrar|autenticar|password|senha)\b/i.test(form.innerText ?? ''));
+        const authTitle = visibleForms.length > 0 && /\b(?:sign in|log in|login|authentication|autenticação|entrar)\b/i.test(document.title);
         return redirectedToAuth || loginForm || unauthorizedPage || authForm || authTitle;
       }, targetUrl);
       if (initialAuthState && !interactive) throw new Error(`AUTH_REQUIRED: a rota ${new URL(targetUrl).pathname} redirecionou para autenticação ou exibiu uma página de login. A screenshot foi cancelada para não registrar a tela de acesso.`);
@@ -277,22 +362,35 @@ async function main() {
           const rect = element.getBoundingClientRect();
           return style.display !== 'none' && style.visibility !== 'hidden' && rect.width > 0 && rect.height > 0;
         }).length;
+        const visibleCanvasCount = Array.from(document.querySelectorAll('canvas')).filter((canvas) => {
+          const style = getComputedStyle(canvas);
+          const bounds = canvas.getBoundingClientRect();
+          return canvas.width > 0 && canvas.height > 0 && style.display !== 'none'
+            && style.visibility !== 'hidden' && bounds.width > 0 && bounds.height > 0;
+        }).length;
         return {
           overlay: overlay?.tagName.toLowerCase() ?? null,
           title: document.title,
           bodyText: bodyText.slice(0, 1_000),
           visibleBodyChildren,
+          visibleCanvasCount,
           brokenImages,
         };
       });
       if (renderState.overlay) throw new Error(`Overlay de erro ${renderState.overlay} presente na página. ${renderState.bodyText}`);
-      if (await page.locator('input[type="password"]').count() > 0) throw new Error(`AUTH_REQUIRED: a rota ${new URL(targetUrl).pathname} apresenta formulário de autenticação; a screenshot não foi salva.`);
+      const visiblePasswordInput = await page.locator('input[type="password"]').evaluateAll((inputs) => inputs.some((input) => {
+        const style = getComputedStyle(input);
+        const bounds = input.getBoundingClientRect();
+        return style.display !== 'none' && style.visibility !== 'hidden' && bounds.width > 0 && bounds.height > 0;
+      }));
+      if (visiblePasswordInput) throw new Error(`AUTH_REQUIRED: a rota ${new URL(targetUrl).pathname} ainda apresenta um campo de senha visível; a screenshot não foi salva.`);
       if (renderErrors.length) throw new Error(renderErrors.slice(0, 8).join('\n'));
       if (failedLocalAssets.length) throw new Error(`Falha ao carregar arquivos locais da aplicação:\n${failedLocalAssets.slice(0, 12).join('\n')}`);
       if (renderState.brokenImages.length) throw new Error(`Imagens visíveis não renderizaram:\n${renderState.brokenImages.slice(0, 8).join('\n')}`);
-      if (renderState.visibleBodyChildren === 0 || (renderState.bodyText.length < 2 && renderState.brokenImages.length > 0)) {
+      if (renderState.visibleBodyChildren === 0 && renderState.visibleCanvasCount === 0) {
         throw new Error(`Página sem conteúdo visível após a inicialização. Título: ${renderState.title || '(vazio)'}`);
       }
+      await fs.mkdir(path.dirname(path.resolve(output)), { recursive: true });
       await page.screenshot({ path: output, fullPage: !process.argv.includes('--viewport-only') });
     } finally { await browser.close(); }
   } finally {

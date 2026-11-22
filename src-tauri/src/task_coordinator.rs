@@ -3,6 +3,9 @@ use std::collections::HashMap;
 use std::sync::{Arc, Mutex};
 use std::time::{SystemTime, UNIX_EPOCH};
 
+const DEFAULT_MAX_CONCURRENT_OPERATIONS: usize = 2;
+const MAX_SUPPORTED_CONCURRENT_OPERATIONS: usize = 2;
+
 #[derive(Debug, Clone, Copy, Serialize, Deserialize, PartialEq, Eq)]
 #[serde(rename_all = "snake_case")]
 pub(crate) enum OperationStatus {
@@ -69,6 +72,8 @@ pub(crate) struct TaskOperationResult {
 #[serde(rename_all = "camelCase")]
 pub(crate) struct TaskOperationSnapshot {
     pub active_operation: Option<TaskOperation>,
+    pub active_operations: Vec<TaskOperation>,
+    pub max_concurrent_operations: usize,
     pub operations: Vec<TaskOperation>,
 }
 
@@ -90,9 +95,24 @@ pub(crate) struct BeginOperationInput {
     pub agent_id: Option<String>,
 }
 
-#[derive(Clone, Default)]
+#[derive(Clone)]
 pub(crate) struct TaskCoordinator {
     operations: Arc<Mutex<HashMap<String, TaskOperation>>>,
+    max_concurrent_operations: usize,
+}
+
+impl Default for TaskCoordinator {
+    fn default() -> Self {
+        let max_concurrent_operations = std::env::var("NORMANDY_MAX_CONCURRENT_OPERATIONS")
+            .ok()
+            .and_then(|value| value.parse::<usize>().ok())
+            .filter(|value| (1..=MAX_SUPPORTED_CONCURRENT_OPERATIONS).contains(value))
+            .unwrap_or(DEFAULT_MAX_CONCURRENT_OPERATIONS);
+        Self {
+            operations: Arc::new(Mutex::new(HashMap::new())),
+            max_concurrent_operations,
+        }
+    }
 }
 
 pub(crate) fn now_millis() -> u64 {
@@ -117,6 +137,15 @@ fn same_directory(left: &str, right: &str) -> bool {
 }
 
 impl TaskCoordinator {
+    #[cfg(test)]
+    fn with_max_concurrent_operations(max_concurrent_operations: usize) -> Self {
+        assert!((1..=MAX_SUPPORTED_CONCURRENT_OPERATIONS).contains(&max_concurrent_operations));
+        Self {
+            operations: Arc::new(Mutex::new(HashMap::new())),
+            max_concurrent_operations,
+        }
+    }
+
     pub(crate) fn begin(&self, input: BeginOperationInput) -> Result<TaskOperation, String> {
         if !valid_token(&input.operation_id, 128)
             || !valid_token(&input.instance_id, 128)
@@ -147,14 +176,24 @@ impl TaskCoordinator {
         if operations.contains_key(&input.operation_id) {
             return Err("O OperationId já foi registrado.".into());
         }
-        if let Some(active) = operations
+        let active_operations = operations
             .values()
-            .find(|operation| operation.status.is_active())
+            .filter(|operation| operation.status.is_active())
+            .collect::<Vec<_>>();
+        if let Some(active) = active_operations
+            .iter()
+            .find(|operation| same_directory(&operation.directory, &input.directory))
         {
             return Err(format!(
-                "A operação {} ainda está ativa ({}); nenhuma nova execução foi iniciada.",
+                "A operação {} ainda está ativa ({}); outra execução na mesma worktree foi bloqueada.",
                 active.operation_id,
                 status_name(active.status)
+            ));
+        }
+        if active_operations.len() >= self.max_concurrent_operations {
+            return Err(format!(
+                "O limite de {} operações simultâneas foi atingido.",
+                self.max_concurrent_operations
             ));
         }
         let operation = TaskOperation {
@@ -191,13 +230,16 @@ impl TaskCoordinator {
             .map_err(|_| "O coordenador de operações está indisponível.".to_string())?;
         let mut list = operations.values().cloned().collect::<Vec<_>>();
         list.sort_by_key(|operation| operation.started_at);
-        let active_operation = list
+        let active_operations = list
             .iter()
-            .rev()
-            .find(|operation| operation.status.is_active())
-            .cloned();
+            .filter(|operation| operation.status.is_active())
+            .cloned()
+            .collect::<Vec<_>>();
+        let active_operation = active_operations.last().cloned();
         Ok(TaskOperationSnapshot {
             active_operation,
+            active_operations,
+            max_concurrent_operations: self.max_concurrent_operations,
             operations: list,
         })
     }
@@ -211,17 +253,28 @@ impl TaskCoordinator {
         if !valid_token(session_id, 256) {
             return Err("O SessionId informado é inválido.".into());
         }
-        self.update(operation_id, instance_id, |operation| {
-            if operation
-                .session_id
-                .as_deref()
-                .is_some_and(|existing| existing != session_id)
-            {
-                return Err("A operação já está associada a outra sessão.".into());
-            }
-            operation.session_id = Some(session_id.to_string());
-            Ok(())
-        })
+        let mut operations = self
+            .operations
+            .lock()
+            .map_err(|_| "O coordenador de operações está indisponível.".to_string())?;
+        let current = operations
+            .get(operation_id)
+            .ok_or("A operação não existe no coordenador nativo.")?;
+        if current.instance_id != instance_id {
+            return Err("A InstanceId não corresponde à operação registrada.".into());
+        }
+        if current
+            .session_id
+            .as_deref()
+            .is_some_and(|existing| existing != session_id)
+        {
+            return Err("A operação já está associada a outra sessão.".into());
+        }
+        let operation = operations
+            .get_mut(operation_id)
+            .ok_or("A operação não existe no coordenador nativo.")?;
+        operation.session_id = Some(session_id.to_string());
+        Ok(operation.clone())
     }
 
     pub(crate) fn associate_request(
@@ -357,7 +410,7 @@ impl TaskCoordinator {
                     && operation.session_id.as_deref() == Some(session_id)
                     && same_directory(&operation.directory, directory)
             })
-            .max_by_key(|operation| operation.started_at)?;
+            .max_by_key(|operation| (operation.started_at, operation.operation_id.clone()))?;
         if event_timestamp.is_some_and(|timestamp| {
             timestamp < operation.started_at
                 || operation
@@ -366,34 +419,53 @@ impl TaskCoordinator {
         }) {
             return None;
         }
+        let terminal_event = matches!(
+            event_type,
+            "session.error" | "session.idle" | "session.status.completed"
+        );
         if let Some(request_id) = request_id {
-            if operation
-                .request_id
-                .as_deref()
-                .is_some_and(|expected| expected != request_id)
-            {
-                return None;
-            }
-            if operation.request_id.is_none() {
-                let Some(event_timestamp) = event_timestamp else {
-                    return None;
-                };
-                if event_timestamp < operation.started_at {
+            if operation.request_id.as_deref() != Some(request_id) {
+                if operation.request_id.is_some() || !terminal_event {
                     return None;
                 }
-                operation.request_id = Some(request_id.to_string());
+                operation.status = OperationStatus::Unconfirmed;
+                operation.error = Some(
+                    "O evento terminal não corresponde a um RequestId associado à operação.".into(),
+                );
+                operation.last_event_timestamp = event_timestamp;
+                return Some(operation.clone());
             }
+        } else if terminal_event {
+            operation.status = OperationStatus::Unconfirmed;
+            operation.error =
+                Some("O evento terminal não identificou o RequestId da operação.".into());
+            operation.last_event_timestamp = event_timestamp;
+            return Some(operation.clone());
+        } else if !matches!(event_type, "transport.connected" | "transport.reconnecting") {
+            return None;
         }
         if event_timestamp.is_some() {
             operation.last_event_timestamp = event_timestamp;
         }
-        if progress.is_some() {
+        let progress_is_correlated = progress
+            .as_ref()
+            .and_then(|snapshot| snapshot.get("requestId"))
+            .and_then(serde_json::Value::as_str)
+            .is_some_and(|request_id| operation.request_id.as_deref() == Some(request_id));
+        if progress_is_correlated {
             operation.progress = progress;
         }
         match event_type {
             "transport.connected" => operation.monitoring_ready = true,
             "transport.reconnecting" => operation.monitoring_ready = false,
-            "session.next.text.started" => operation.status = OperationStatus::Running,
+            "session.next.text.started"
+                if !matches!(
+                    operation.status,
+                    OperationStatus::Unconfirmed | OperationStatus::Cancelling
+                ) =>
+            {
+                operation.status = OperationStatus::Running
+            }
             "session.error" => {
                 if request_id.is_some() && operation.request_id.as_deref() == request_id {
                     let status = match activity_status {
@@ -494,12 +566,88 @@ mod tests {
     }
 
     #[test]
-    fn enforces_one_global_active_operation_and_preserves_context() {
-        let coordinator = TaskCoordinator::default();
+    fn allows_two_independent_worktrees_and_preserves_context() {
+        let coordinator = TaskCoordinator::with_max_concurrent_operations(2);
         let first = coordinator.begin(operation("operation-a")).unwrap();
         assert_eq!(first.project_id.as_deref(), Some("project-a"));
         assert_eq!(first.worktree_id.as_deref(), Some("worktree-a"));
-        assert!(coordinator.begin(operation("operation-b")).is_err());
+
+        let mut second_input = operation("operation-b");
+        second_input.project_id = Some("project-b".into());
+        second_input.worktree_id = Some("worktree-b".into());
+        second_input.session_id = Some("ses-b".into());
+        second_input.directory = "C:\\projects\\b".into();
+        let second = coordinator.begin(second_input).unwrap();
+        assert_eq!(second.project_id.as_deref(), Some("project-b"));
+        assert_eq!(coordinator.snapshot().unwrap().active_operations.len(), 2);
+
+        let mut third_input = operation("operation-c");
+        third_input.project_id = Some("project-c".into());
+        third_input.worktree_id = Some("worktree-c".into());
+        third_input.session_id = Some("ses-c".into());
+        third_input.directory = "C:\\projects\\c".into();
+        assert!(coordinator
+            .begin(third_input)
+            .unwrap_err()
+            .contains("limite de 2"));
+    }
+
+    #[test]
+    fn blocks_the_same_worktree_but_isolates_equal_session_ids_across_worktrees() {
+        let coordinator = TaskCoordinator::with_max_concurrent_operations(2);
+        coordinator.begin(operation("operation-a")).unwrap();
+
+        let mut same_worktree = operation("operation-b");
+        same_worktree.session_id = Some("ses-b".into());
+        assert!(coordinator
+            .begin(same_worktree)
+            .unwrap_err()
+            .contains("mesma worktree"));
+
+        let mut same_session = operation("operation-c");
+        same_session.project_id = Some("project-b".into());
+        same_session.worktree_id = Some("worktree-b".into());
+        same_session.session_id = Some("ses-a".into());
+        same_session.directory = "C:\\projects\\b".into();
+        assert!(coordinator.begin(same_session).is_ok());
+    }
+
+    #[test]
+    fn honors_a_configured_single_operation_limit() {
+        let coordinator = TaskCoordinator::with_max_concurrent_operations(1);
+        coordinator.begin(operation("operation-a")).unwrap();
+
+        let mut second = operation("operation-b");
+        second.project_id = Some("project-b".into());
+        second.worktree_id = Some("worktree-b".into());
+        second.session_id = Some("ses-b".into());
+        second.directory = "C:\\projects\\b".into();
+        assert!(coordinator
+            .begin(second)
+            .unwrap_err()
+            .contains("limite de 1"));
+    }
+
+    #[test]
+    fn attaches_equal_session_ids_independently_per_worktree() {
+        let coordinator = TaskCoordinator::with_max_concurrent_operations(2);
+        let mut first = operation("operation-a");
+        first.session_id = None;
+        coordinator.begin(first).unwrap();
+
+        let mut second = operation("operation-b");
+        second.project_id = Some("project-b".into());
+        second.worktree_id = Some("worktree-b".into());
+        second.session_id = None;
+        second.directory = "C:\\projects\\b".into();
+        coordinator.begin(second).unwrap();
+
+        coordinator
+            .attach_session("operation-a", "instance-a", "ses-shared")
+            .unwrap();
+        assert!(coordinator
+            .attach_session("operation-b", "instance-a", "ses-shared")
+            .is_ok());
     }
 
     #[test]
@@ -578,6 +726,22 @@ mod tests {
             unchanged.result.unwrap().assistant_message_id.as_deref(),
             Some("assistant-a")
         );
+        assert!(coordinator
+            .observe_event(
+                "C:\\projects\\a",
+                "ses-a",
+                Some("request-a"),
+                "session.error",
+                Some("failed"),
+                Some(now_millis() + 1),
+                Some("late terminal SSE failure".into()),
+                None,
+            )
+            .is_none());
+        assert_eq!(
+            coordinator.snapshot().unwrap().operations[0].status,
+            OperationStatus::Completed
+        );
     }
 
     #[test]
@@ -638,6 +802,108 @@ mod tests {
                 .unwrap()
                 .request_id,
             None
+        );
+    }
+
+    #[test]
+    fn an_unassociated_terminal_request_id_is_unconfirmed_not_adopted_from_its_timestamp() {
+        let coordinator = TaskCoordinator::with_max_concurrent_operations(2);
+        let mut input = operation("operation-a");
+        input.request_id = None;
+        coordinator.begin(input).unwrap();
+
+        let event = coordinator
+            .observe_event(
+                "C:\\projects\\a",
+                "ses-a",
+                Some("request-from-another-turn"),
+                "session.error",
+                Some("failed"),
+                Some(now_millis() + 1),
+                Some("late event".into()),
+                None,
+            )
+            .unwrap();
+
+        assert_eq!(event.status, OperationStatus::Unconfirmed);
+        assert_eq!(event.request_id, None);
+        assert!(event.error.unwrap().contains("não corresponde"));
+    }
+
+    #[test]
+    fn an_old_request_error_does_not_fail_a_newer_request_in_the_same_session() {
+        let coordinator = TaskCoordinator::with_max_concurrent_operations(2);
+        let mut input = operation("operation-a");
+        input.request_id = None;
+        coordinator.begin(input).unwrap();
+        coordinator
+            .associate_request("operation-a", "instance-a", "request-current")
+            .unwrap();
+
+        assert!(coordinator
+            .observe_event(
+                "C:\\projects\\a",
+                "ses-a",
+                Some("request-old"),
+                "session.error",
+                Some("failed"),
+                Some(now_millis() + 1),
+                Some("old failure".into()),
+                None,
+            )
+            .is_none());
+        assert_eq!(
+            coordinator
+                .snapshot()
+                .unwrap()
+                .active_operation
+                .unwrap()
+                .status,
+            OperationStatus::Preparing
+        );
+    }
+
+    #[test]
+    fn an_out_of_order_terminal_event_cannot_replace_a_newer_event_for_the_same_request() {
+        let coordinator = TaskCoordinator::with_max_concurrent_operations(2);
+        let operation = coordinator.begin(operation("operation-a")).unwrap();
+        coordinator
+            .associate_request("operation-a", "instance-a", "request-a")
+            .unwrap();
+        let started_at = operation.started_at;
+        assert_eq!(
+            coordinator
+                .observe_event(
+                    "C:\\projects\\a",
+                    "ses-a",
+                    Some("request-a"),
+                    "session.next.text.started",
+                    None,
+                    Some(started_at + 20),
+                    None,
+                    None,
+                )
+                .unwrap()
+                .status,
+            OperationStatus::Running
+        );
+
+        assert!(coordinator
+            .observe_event(
+                "C:\\projects\\a",
+                "ses-a",
+                Some("request-a"),
+                "session.error",
+                Some("failed"),
+                Some(started_at + 10),
+                Some("out-of-order error".into()),
+                None,
+            )
+            .is_none());
+        let snapshot = coordinator.snapshot().unwrap();
+        assert_eq!(
+            snapshot.active_operation.unwrap().status,
+            OperationStatus::Running
         );
     }
 

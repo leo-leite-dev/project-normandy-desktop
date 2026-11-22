@@ -1066,6 +1066,7 @@ async fn managed_server_status<R: tauri::Runtime>(
 ) -> Result<super::project_environment::ProjectDevServerInfo, String> {
     super::project_environment::project_dev_server_status(
         directory.to_string_lossy().into_owned(),
+        None,
         app.state::<super::project_environment::ProjectEnvironmentService>(),
     )
     .await

@@ -1,6 +1,6 @@
 import { describe, expect, it } from 'vitest';
 import type { OpenCodeRuntimeEvent, SessionActivity } from '../types';
-import { isProgrammingConclusion, preserveCapturedTaskChanges, taskChangeRequestIdsFromHistory, taskConclusionStatus, taskConclusionsFromHistory } from './task-conclusions';
+import { isProgrammingConclusion, preserveCapturedTaskChanges, taskChangeRequestIdsFromHistory, taskChangeRequiresVisualCapture, taskConclusionStatus, taskConclusionsFromHistory } from './task-conclusions';
 
 const user = (id: string, sessionId = 'ses_one', created = 1_000) => ({
   info: { id, sessionID: sessionId, role: 'user', time: { created } },
@@ -229,6 +229,51 @@ describe('conclusões derivadas do histórico OpenCode', () => {
       taskProgressRequestId: 'msg_non_code', taskProgressMode: 'committed', taskProgress: [{ content: 'Resumir a leitura', status: 'pending' }],
     }]);
     expect(isProgrammingConclusion(conclusion!)).toBe(false);
+  });
+
+  it('detecta alterações visuais em UI, modelos, texturas, cenários e animações sem capturar mudanças técnicas', () => {
+    const pathsThatRequireCapture = [
+      'src/components/Button.tsx',
+      'styles/theme.scss',
+      'public/images/logo.svg',
+      'Assets/Models/vehicle.glb',
+      'assets/props/chair.fbx',
+      'Game/Models/character.blend',
+      'Assets/Textures/terrain.dds',
+      'assets/materials/normal.ktx2',
+      'Assets/Scenes/World.tscn',
+      'Assets/Levels/level.umap',
+      'Content/Materials/Blue.uasset',
+      'Content/Materials/Blue.mat',
+      'content/scenarios/intro.json',
+      'Assets/Animations/walk.bvh',
+      'client/UI/HudController.lua',
+      'src/renderer/LightingSystem.rs',
+      'Assets/Shaders/water.hlsl',
+    ];
+    for (const path of pathsThatRequireCapture) {
+      expect(taskChangeRequiresVisualCapture({ captureStatus: 'captured', changes: [{ path, kind: 'modified' }] }), path).toBe(true);
+    }
+
+    const technicalPaths = [
+      'src/services/workspace.ts',
+      'README.md',
+      'package.json',
+      'vite.config.ts',
+      'src/app/api/health.ts',
+      'src/app/services/themeLoader.ts',
+      'src/components/Button.test.tsx',
+      'src/components/Button.tsx.map',
+      'tests/fixtures/models/vehicle.glb',
+      'Content/BuildTools/BuildPipeline.uasset',
+      'assets/audio/collection.tres',
+    ];
+    for (const path of technicalPaths) {
+      expect(taskChangeRequiresVisualCapture({ captureStatus: 'captured', changes: [{ path, kind: 'modified' }] }), path).toBe(false);
+    }
+    expect(taskChangeRequiresVisualCapture({ captureStatus: 'unavailable', changes: [
+      { path: 'src/App.tsx', kind: 'modified' },
+    ] })).toBe(false);
   });
 
   it('reconstrói checklists independentes para cada conclusão ao reabrir a sessão', () => {

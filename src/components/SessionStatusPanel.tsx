@@ -1,6 +1,8 @@
 import { Activity, Bot, FolderClosed, MessageSquare, Radio, Workflow } from 'lucide-react';
 import type { ConnectionState, SessionExecutionStatus } from '../types';
 import { executionStatusLabel } from '../services/opencode-events';
+import { ExecutionPresentationContext } from './WorkspaceSectionContext';
+import { useContext } from 'react';
 
 const connectionLabel: Record<ConnectionState, string> = {
   checking: 'Conectando', connected: 'Conectado', disconnected: 'Desconectado', error: 'Falha', web_preview: 'Prévia web',
@@ -17,7 +19,9 @@ export function SessionStatusPanel({ project, worktree, session, model, mode, co
   executionStatus: SessionExecutionStatus;
   messageCount: number;
 }) {
-  const active = connection === 'connected' && !['idle', 'completed', 'failed', 'cancelled', 'interrupted'].includes(executionStatus);
+  const presentation = useContext(ExecutionPresentationContext);
+  const displayedStatus = presentation.status ?? executionStatus;
+  const active = connection === 'connected' && !['idle', 'completed', 'failed', 'cancelled', 'interrupted'].includes(displayedStatus);
   const rows = [
     { label: 'Model', value: model ?? 'Nenhum modelo selecionado', icon: Bot },
     { label: 'OpenCode', value: `${connectionLabel[connection]}${version ? ` · ${version}` : ''}`, icon: Radio, live: connection === 'connected' },
@@ -28,7 +32,7 @@ export function SessionStatusPanel({ project, worktree, session, model, mode, co
   ];
 
   return <section className="panel session-status-panel" aria-label="Session Status">
-    <header className="session-status-panel__header"><div><Activity size={15} /><h2>Session Status</h2></div><span className={`session-status-panel__badge${active ? ' session-status-panel__badge--active' : ''}`}><i />{connection === 'connected' ? executionStatusLabel(executionStatus) : connectionLabel[connection]}</span></header>
+     <header className="session-status-panel__header"><div><Activity size={15} /><h2>Session Status</h2></div><span className={`session-status-panel__badge${active ? ' session-status-panel__badge--active' : ''}`}><i />{connection === 'connected' ? executionStatusLabel(displayedStatus) : connectionLabel[connection]}</span></header>
     <dl className="session-status-panel__rows">{rows.map(({ label, value, icon: Icon, live, detail }) => <div className="session-status-panel__row" key={label}>
       <dt><Icon size={13} />{label}</dt>
       <dd title={value}><span className={live ? 'session-status-panel__live' : undefined}>{live && <i />}{value}</span>{detail && <small title={detail}>{detail}</small>}</dd>
