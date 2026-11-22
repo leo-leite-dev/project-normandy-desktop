@@ -190,11 +190,19 @@ function parseWorktree(value: unknown): ProjectWorktree | null {
   const projectDirectory = pathString(item['projectDirectory']);
   const branch = item['branch'];
   const head = item['head'];
+  const versionControl = item['versionControl'];
   const changedFiles = item['changedFiles'];
   const prunable = item['prunable'];
+  const gitlessDirectory = versionControl === 'none'
+    && branch === null && head === '' && item['detached'] === false && prunable === false
+    && item['projectDirectoryAvailable'] === true && item['dirty'] === false
+    && item['locked'] === false && changedFiles === 0;
+  const gitHead = (versionControl === undefined || versionControl === 'git')
+    && typeof head === 'string'
+    && (prunable === true && head === '' || /^(?:[a-f0-9]{40}|[a-f0-9]{64})$/i.test(head));
   if (!path || !projectDirectory
     || !(branch === null || (typeof branch === 'string' && branch.length <= 1_024))
-    || typeof head !== 'string' || !(prunable === true && head === '' || /^(?:[a-f0-9]{40}|[a-f0-9]{64})$/i.test(head))
+    || !(gitlessDirectory || gitHead)
     || typeof changedFiles !== 'number' || !Number.isSafeInteger(changedFiles) || changedFiles < 0 || changedFiles > 1_000_000
     || typeof item['projectDirectoryAvailable'] !== 'boolean'
     || typeof item['current'] !== 'boolean' || typeof item['detached'] !== 'boolean' || typeof item['dirty'] !== 'boolean'
@@ -203,6 +211,7 @@ function parseWorktree(value: unknown): ProjectWorktree | null {
     path,
     projectDirectory,
     projectDirectoryAvailable: item['projectDirectoryAvailable'],
+    ...(versionControl === 'git' || versionControl === 'none' ? { versionControl } : {}),
     branch,
     head,
     current: item['current'],

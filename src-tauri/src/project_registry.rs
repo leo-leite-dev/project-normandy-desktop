@@ -453,6 +453,19 @@ fn atomic_replace(temporary: &Path, destination: &Path) -> Result<(), String> {
 }
 
 impl ProjectRegistryService {
+    pub(crate) fn validate_selected_visual_context<R: tauri::Runtime>(
+        &self,
+        app: &AppHandle<R>,
+        project_id: &str,
+        worktree_id: &str,
+        session_id: &str,
+        directory: &str,
+    ) -> Result<String, String> {
+        self.with_file(app, |file| {
+            validate_selected_visual_context(file, project_id, worktree_id, session_id, directory)
+        })
+    }
+
     pub(crate) fn validate_worktree_directory<R: tauri::Runtime>(
         &self,
         app: &AppHandle<R>,
@@ -577,6 +590,47 @@ impl ProjectRegistryService {
                 .collect(),
         }
     }
+}
+
+fn validate_selected_visual_context(
+    file: &RegistryFile,
+    project_id: &str,
+    worktree_id: &str,
+    session_id: &str,
+    directory: &str,
+) -> Result<String, String> {
+    let project = file
+        .projects
+        .iter()
+        .find(|project| project.id == project_id)
+        .ok_or("O projeto da associação visual não existe mais no catálogo.")?;
+    if file.selected_project_id.as_deref() != Some(project_id)
+        || !file
+            .open_project_ids
+            .iter()
+            .any(|open_id| open_id == project_id)
+    {
+        return Err("O projeto da associação visual não está selecionado e aberto.".into());
+    }
+    if project.selected_worktree_id != worktree_id {
+        return Err("A worktree da associação visual não está selecionada no projeto.".into());
+    }
+    let worktree = project
+        .worktrees
+        .iter()
+        .find(|worktree| worktree.id == worktree_id)
+        .ok_or("A worktree da associação visual não pertence ao projeto informado.")?;
+    if worktree.selected_session_id.as_deref() != Some(session_id) {
+        return Err("A sessão da associação visual não está selecionada nessa worktree.".into());
+    }
+    let canonical = valid_project_directory(project, directory)
+        .ok_or("O diretório da associação visual não corresponde a uma worktree validada.")?;
+    let registered = canonical_directory(&worktree.directory)
+        .map_err(|_| "A worktree registrada não está disponível.")?;
+    if normalize_path(&canonical) != normalize_path(&registered) {
+        return Err("O diretório canônico não corresponde à worktree identificada.".into());
+    }
+    Ok(catalog_directory(&canonical))
 }
 
 fn register_project_directory(
@@ -922,6 +976,53 @@ mod tests {
             created_at: 1,
             updated_at: 1,
         }
+    }
+
+    #[test]
+    fn visual_context_requires_exact_selected_project_worktree_and_session() {
+        let nonce = now_millis();
+        let directory = std::env::temp_dir().join(format!("normandy-visual-context-{nonce}"));
+        std::fs::create_dir(&directory).expect("create isolated project fixture");
+        let path = directory.canonicalize().expect("canonicalize fixture");
+        let project_id = "00000000-0000-4000-8000-000000000041";
+        let worktree_id = "00000000-0000-4000-8000-000000000042";
+        let mut project = record(project_id, &path.to_string_lossy());
+        project.worktrees[0].id = worktree_id.into();
+        project.worktrees[0].selected_session_id = Some("ses_visual_fixture".into());
+        project.selected_worktree_id = worktree_id.into();
+        let file = RegistryFile {
+            schema_version: SCHEMA_VERSION,
+            projects: vec![project],
+            open_project_ids: vec![project_id.into()],
+            selected_project_id: Some(project_id.into()),
+        };
+
+        let validated = validate_selected_visual_context(
+            &file,
+            project_id,
+            worktree_id,
+            "ses_visual_fixture",
+            &path.to_string_lossy(),
+        )
+        .expect("exact selected context should validate");
+        assert_eq!(normalize_path(Path::new(&validated)), normalize_path(&path));
+        assert!(validate_selected_visual_context(
+            &file,
+            project_id,
+            worktree_id,
+            "ses_other",
+            &path.to_string_lossy(),
+        )
+        .is_err());
+        assert!(validate_selected_visual_context(
+            &file,
+            project_id,
+            "00000000-0000-4000-8000-000000000043",
+            "ses_visual_fixture",
+            &path.to_string_lossy(),
+        )
+        .is_err());
+        let _ = std::fs::remove_dir_all(directory);
     }
 
     #[test]

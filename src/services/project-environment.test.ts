@@ -109,6 +109,36 @@ it('valida worktrees reais, branch/status e diretório relativo do subprojeto', 
   expect(() => parseProjectWorktreeSnapshot({ ...snapshot, worktrees: snapshot.worktrees.map((item) => ({ ...item, current: true })) })).toThrow(/única/);
 });
 
+it('aceita uma raiz de projeto cadastrada sem Git sem falsificar branch ou HEAD', () => {
+  const path = 'C:/projects/klondike';
+  const snapshot = parseProjectWorktreeSnapshot({
+    repositoryRoot: path,
+    selectedDirectory: path,
+    projectRelativePath: '',
+    worktrees: [{
+      path,
+      projectDirectory: path,
+      projectDirectoryAvailable: true,
+      versionControl: 'none',
+      branch: null,
+      head: '',
+      current: true,
+      detached: false,
+      dirty: false,
+      changedFiles: 0,
+      locked: false,
+      prunable: false,
+    }],
+  });
+
+  expect(snapshot.selectedDirectory).toBe(path);
+  expect(snapshot.worktrees).toEqual([expect.objectContaining({ path, projectDirectory: path, versionControl: 'none', current: true, branch: null, head: '' })]);
+  expect(() => parseProjectWorktreeSnapshot({
+    ...snapshot,
+    worktrees: [{ ...snapshot.worktrees[0]!, versionControl: 'none', head: 'a'.repeat(40) }],
+  })).toThrow(/completo|worktree/i);
+});
+
 it('aceita a worktree ativa com caixa, separadores ou prefixo verbatim diferentes do diretório selecionado', () => {
   const base = {
     repositoryRoot: '\\\\?\\C:\\Repo',

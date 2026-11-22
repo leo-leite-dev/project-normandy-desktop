@@ -41,10 +41,20 @@ fn excluded_localhost_port(port: u16, requested_exclusion: Option<u16>) -> bool 
 
 #[derive(Debug, Clone, Serialize, PartialEq, Eq)]
 #[serde(rename_all = "camelCase")]
+pub(crate) enum ProjectVersionControl {
+    Git,
+    #[serde(rename = "none")]
+    NoGit,
+}
+
+#[derive(Debug, Clone, Serialize, PartialEq, Eq)]
+#[serde(rename_all = "camelCase")]
 pub(crate) struct ProjectWorktree {
     pub path: String,
     pub project_directory: String,
     pub project_directory_available: bool,
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub version_control: Option<ProjectVersionControl>,
     pub branch: Option<String>,
     pub head: String,
     pub current: bool,
@@ -357,7 +367,9 @@ fn blocked_project_file_directory(name: &str) -> bool {
     .any(|blocked| name.eq_ignore_ascii_case(blocked))
 }
 
-fn normalize_project_file_relative_directory(relative: &str) -> Result<Vec<&str>, String> {
+pub(super) fn normalize_project_file_relative_directory(
+    relative: &str,
+) -> Result<Vec<&str>, String> {
     if relative.len() > MAX_PROJECT_FILE_RELATIVE_PATH_BYTES
         || relative.starts_with('/')
         || relative.starts_with('\\')
@@ -388,7 +400,7 @@ fn normalize_project_file_relative_directory(relative: &str) -> Result<Vec<&str>
     Ok(components)
 }
 
-fn project_file_entries_sync(
+pub(super) fn project_file_entries_sync(
     worktree_directory: String,
     relative_directory: String,
 ) -> Result<ProjectFileListing, String> {
@@ -1976,7 +1988,7 @@ struct WorktreeEntry {
     prunable: bool,
 }
 
-fn git_output(directory: &Path, args: &[&str]) -> Result<Output, String> {
+fn git_command(directory: &Path, args: &[&str]) -> Command {
     let mut command = Command::new("git");
     command
         .arg("-c")
@@ -1987,9 +1999,45 @@ fn git_output(directory: &Path, args: &[&str]) -> Result<Output, String> {
         .args(args);
     command.env("GIT_OPTIONAL_LOCKS", "0");
     super::configure_hidden_console(&mut command);
+    command
+}
+
+fn git_output(directory: &Path, args: &[&str]) -> Result<Output, String> {
+    let mut command = git_command(directory, args);
     command.output().map_err(|error| {
         format!("Não foi possível iniciar Git para inspecionar o projeto: {error}")
     })
+}
+
+fn git_repository_root(directory: &Path) -> Result<Option<PathBuf>, String> {
+    let output = match git_command(directory, &["rev-parse", "--show-toplevel"]).output() {
+        Ok(output) => output,
+        Err(error) if error.kind() == std::io::ErrorKind::NotFound => return Ok(None),
+        Err(error) => {
+            return Err(format!(
+                "Não foi possível iniciar Git para inspecionar o projeto: {error}"
+            ))
+        }
+    };
+    if !output.status.success() {
+        let stderr = String::from_utf8_lossy(&output.stderr);
+        if stderr.to_ascii_lowercase().contains("not a git repository") {
+            return Ok(None);
+        }
+        return Err(format!(
+            "Git não conseguiu inspecionar a worktree: {}",
+            stderr.trim()
+        ));
+    }
+    if output.stdout.len() > MAX_GIT_OUTPUT_BYTES {
+        return Err("A saída de Git excedeu o limite seguro de inspeção.".into());
+    }
+    let root = String::from_utf8(output.stdout)
+        .map_err(|_| "Git retornou dados inválidos ao inspecionar as worktrees.".to_string())?;
+    PathBuf::from(root.trim())
+        .canonicalize()
+        .map(Some)
+        .map_err(|_| "A raiz retornada pelo Git não pôde ser normalizada.".to_string())
 }
 
 fn git_text(directory: &Path, args: &[&str]) -> Result<String, String> {
@@ -2086,10 +2134,38 @@ fn project_worktrees_sync(directory: String) -> Result<ProjectWorktreeSnapshot, 
     let selected_path = PathBuf::from(selected)
         .canonicalize()
         .map_err(|_| "O diretório ativo do projeto não pôde ser normalizado.".to_string())?;
-    let current_worktree_root = git_text(&selected_path, &["rev-parse", "--show-toplevel"])?;
-    let current_worktree_root = PathBuf::from(current_worktree_root.trim())
-        .canonicalize()
-        .map_err(|_| "A raiz retornada pelo Git não pôde ser normalizada.".to_string())?;
+    project_worktrees_sync_selected(&selected_path)
+}
+
+fn plain_directory_worktree_snapshot(selected_path: &Path) -> ProjectWorktreeSnapshot {
+    let selected_directory = display_path(selected_path);
+    ProjectWorktreeSnapshot {
+        repository_root: selected_directory.clone(),
+        selected_directory: selected_directory.clone(),
+        project_relative_path: String::new(),
+        worktrees: vec![ProjectWorktree {
+            path: selected_directory.clone(),
+            project_directory: selected_directory,
+            project_directory_available: true,
+            version_control: Some(ProjectVersionControl::NoGit),
+            branch: None,
+            head: String::new(),
+            current: true,
+            detached: false,
+            dirty: false,
+            changed_files: 0,
+            locked: false,
+            prunable: false,
+        }],
+    }
+}
+
+fn project_worktrees_sync_selected(
+    selected_path: &Path,
+) -> Result<ProjectWorktreeSnapshot, String> {
+    let Some(current_worktree_root) = git_repository_root(selected_path)? else {
+        return Ok(plain_directory_worktree_snapshot(selected_path));
+    };
     let worktree_output = git_text(&current_worktree_root, &["worktree", "list", "--porcelain"])?;
     let mut entries = parse_worktrees(&worktree_output);
     let repository_root = entries
@@ -2118,6 +2194,7 @@ fn project_worktrees_sync(directory: String) -> Result<ProjectWorktreeSnapshot, 
                     path: display.clone(),
                     project_directory: display,
                     project_directory_available: false,
+                    version_control: Some(ProjectVersionControl::Git),
                     branch: entry.branch,
                     head: entry.head.unwrap_or_default(),
                     current: false,
@@ -2152,6 +2229,7 @@ fn project_worktrees_sync(directory: String) -> Result<ProjectWorktreeSnapshot, 
             path: display_path(&canonical),
             project_directory: display_path(&project_directory),
             project_directory_available,
+            version_control: Some(ProjectVersionControl::Git),
             branch: entry.branch,
             head: entry.head.unwrap_or_default(),
             detached: entry.detached,
@@ -2327,7 +2405,7 @@ fn screenshot_file(
     Ok(page_dir.join(format!("{date}-{suffix}.png")))
 }
 
-fn run_project_screenshot_script(arguments: &[&str]) -> Result<(), String> {
+pub(super) fn run_project_screenshot_script(arguments: &[&str]) -> Result<(), String> {
     let script = PathBuf::from(env!("CARGO_MANIFEST_DIR"))
         .join("..")
         .join("scripts")
@@ -2440,12 +2518,12 @@ mod tests {
         parse_netstat_loopback_ports, parse_worktrees, probe_frontend_url, probe_http_port,
         project_dev_scripts_sync, project_file_entries_sync, project_previews_ui_image_read_sync,
         project_previews_ui_list_sync, project_worktree_or_plain_directory, project_worktrees_sync,
-        start_server_for_worktree, startup_timed_out, stop_server_for_worktree,
-        take_managed_server_if_current, terminate_child_tree, terminate_process_tree,
-        validate_asset_library_directory, validate_localhost_url, verified_frontend_info,
-        worktree_listener_process_ids, worktree_status, LoopbackListener, ManagedDevServer,
-        ProjectDevServerInfo, ProjectEnvironmentService, ProjectFileEntryKind,
-        ProjectLocalhostCandidate, SERVER_START_TIMEOUT,
+        project_worktrees_sync_selected, start_server_for_worktree, startup_timed_out,
+        stop_server_for_worktree, take_managed_server_if_current, terminate_child_tree,
+        terminate_process_tree, validate_asset_library_directory, validate_localhost_url,
+        verified_frontend_info, worktree_listener_process_ids, worktree_status, LoopbackListener,
+        ManagedDevServer, ProjectDevServerInfo, ProjectEnvironmentService, ProjectFileEntryKind,
+        ProjectLocalhostCandidate, ProjectVersionControl, SERVER_START_TIMEOUT,
     };
     use std::collections::HashMap;
     use std::fs;
@@ -2496,6 +2574,33 @@ mod tests {
             root,
             nested.canonicalize().expect("canonicalize nested root")
         );
+    }
+
+    #[test]
+    fn registered_plain_project_gets_a_gitless_worktree_context_without_git_mutations() {
+        let project = TempDir::new();
+        let root = project.0.join("paciência");
+        std::fs::create_dir_all(&root).expect("create plain project directory");
+        std::fs::write(root.join("preserve.txt"), "keep").expect("write plain project fixture");
+        let selected = root
+            .canonicalize()
+            .expect("canonicalize plain project root");
+
+        let snapshot = project_worktrees_sync_selected(&selected)
+            .expect("a registered directory without Git remains a selectable project root");
+
+        assert_eq!(snapshot.repository_root, display_path(&selected));
+        assert_eq!(snapshot.selected_directory, display_path(&selected));
+        assert_eq!(snapshot.project_relative_path, "");
+        assert_eq!(snapshot.worktrees.len(), 1);
+        assert_eq!(snapshot.worktrees[0].path, display_path(&selected));
+        assert_eq!(
+            snapshot.worktrees[0].version_control,
+            Some(ProjectVersionControl::NoGit)
+        );
+        assert!(snapshot.worktrees[0].current);
+        assert_eq!(snapshot.worktrees[0].head, "");
+        assert_eq!(std::fs::read(root.join("preserve.txt")).unwrap(), b"keep");
     }
 
     fn git(path: &std::path::Path, args: &[&str]) {

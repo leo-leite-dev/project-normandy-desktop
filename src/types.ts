@@ -476,6 +476,7 @@ export interface ProjectWorktree {
   path: string;
   projectDirectory: string;
   projectDirectoryAvailable: boolean;
+  versionControl?: 'git' | 'none';
   branch: string | null;
   head: string;
   current: boolean;
@@ -740,6 +741,98 @@ export interface ProjectVisualAnalysisDelivery {
   deliveredAt: number;
 }
 
+export interface ReferenceLayoutBounds {
+  /** Normalized image coordinate in the inclusive range 0..1. */
+  x: number;
+  y: number;
+  width: number;
+  height: number;
+}
+
+export type ReferenceComponentRole =
+  | 'panel' | 'title' | 'text' | 'label' | 'value' | 'field' | 'portrait' | 'statistic'
+  | 'reward' | 'description' | 'action_button' | 'icon' | 'decoration' | 'other';
+
+export interface ReferenceLayoutRegion {
+  regionId: string;
+  /** Present in schema v2; describes visual function, never source-code identity. */
+  componentRole?: ReferenceComponentRole;
+  parentRegionId?: string | null;
+  targetBounds: ReferenceLayoutBounds;
+  correspondence: 'matched' | 'ambiguous' | 'unmatched';
+  /** Visual description only; project identifiers require later project inspection. */
+  existingComponentVisualDescription: string | null;
+  currentBounds: ReferenceLayoutBounds | null;
+  evidence: string;
+  confidence: 'high' | 'medium' | 'low';
+  visualDifferences?: ReferenceVisualDifferences;
+  /** Computed from targetBounds/currentBounds by Rust; never trusted from model output. */
+  geometryDelta?: NormalizedGeometryDelta | null;
+}
+
+export interface ReferenceVisualAspect {
+  relation: 'unchanged' | 'different' | 'not_applicable' | 'uncertain';
+  evidence: string;
+}
+
+export interface ReferenceVisualDifferences {
+  typography: ReferenceVisualAspect;
+  spacing: ReferenceVisualAspect;
+  /** Legacy model annotations; schema v2 does not trust or return these. */
+  alignment?: ReferenceVisualAspect | null;
+  scale?: ReferenceVisualAspect | null;
+}
+
+export interface NormalizedGeometryDelta {
+  /** Target center minus current center, normalized to each image's width/height. */
+  centerDx: number;
+  centerDy: number;
+  widthDelta: number;
+  heightDelta: number;
+  alignmentChange: 'unverified' | 'unchanged' | 'different';
+  scaleChange: 'unverified' | 'unchanged' | 'different';
+}
+
+export interface UnmatchedCurrentVisualComponent {
+  visualDescription: string;
+  currentBounds: ReferenceLayoutBounds;
+  evidence: string;
+  componentRole?: ReferenceComponentRole;
+}
+
+export interface ReferenceLayoutMap {
+  schemaVersion: 1 | 2;
+  coordinateSpace: 'normalized_0_1';
+  regions: ReferenceLayoutRegion[];
+  unmatchedCurrentComponents: UnmatchedCurrentVisualComponent[];
+  observations: AnalysisEvidence[];
+  estimates: AnalysisEvidence[];
+  uncertainties: AnalysisEvidence[];
+  projectIdentityStatus: 'pending_project_inspection';
+}
+
+export interface AnalysisEvidence {
+  statement: string;
+  evidence: string;
+}
+
+export interface RejectedReferenceMap {
+  analysisId: string;
+  projectId: string;
+  sessionId: string;
+  originalResponse: string;
+  candidateJson: string;
+  diagnostic: string;
+  sourceKind: 'attachments' | 'screenshot';
+  sources: ProjectVisualAnalysisSource[];
+  modelId: string;
+  providerId: string | null;
+  modelVariant: string | null;
+  analysisSessionId: string | null;
+  elapsedMs: number;
+  createdAt: number;
+}
+
 export interface ProjectVisualAnalysis {
   schemaVersion: number;
   analysisId: string;
@@ -749,6 +842,7 @@ export interface ProjectVisualAnalysis {
   sourceKind: 'attachments' | 'screenshot';
   sources: ProjectVisualAnalysisSource[];
   response: string;
+  referenceLayoutMap?: ReferenceLayoutMap | null;
   modelId: string;
   providerId?: string | null;
   modelVariant?: string | null;
@@ -763,6 +857,104 @@ export interface ProjectVisualAnalysis {
   promptSha256: string;
   deliveryMessageIds: string[];
   deliveryEvidence: ProjectVisualAnalysisDelivery[];
+}
+
+export interface ProjectSourceFile {
+  relativePath: string;
+  size: number;
+  sha256: string;
+  lineCount: number;
+}
+
+export interface ProjectSourceIndex {
+  root: string;
+  files: ProjectSourceFile[];
+  omittedFiles: number;
+}
+
+export type VisualCodeAssociationStatus = 'matched' | 'ambiguous' | 'unmapped' | 'unsupported';
+export type RenderedVisualCodeAssociationStatus = 'confirmed' | 'probable' | 'ambiguous' | 'unmapped' | 'unsupported';
+
+export interface VisualCodeCandidateEvidence {
+  kind: string;
+  name: string;
+  relativePath: string;
+  line: number;
+  endLine: number;
+  fileSha256: string;
+  selector: string | null;
+  styleDeclarations: string[];
+  styleSources: Array<{
+    relativePath: string;
+    line: number;
+    endLine: number;
+    fileSha256: string;
+    selector: string;
+    declarations: string[];
+  }>;
+  bindings: string[];
+  evidence: string;
+  confidence: 'high' | 'medium' | 'low';
+}
+
+export interface RegionCodeAssociation {
+  regionId: string;
+  status: VisualCodeAssociationStatus;
+  candidates: VisualCodeCandidateEvidence[];
+  renderedStatus?: RenderedVisualCodeAssociationStatus | null;
+  renderedElements?: RenderedCodeElementEvidence[];
+}
+
+export interface RenderedCodeElementEvidence {
+  elementIndex: number;
+  parentIndex: number | null;
+  tagName: string;
+  id: string | null;
+  classes: string[];
+  testId: string | null;
+  role: string | null;
+  bounds: ReferenceLayoutBounds;
+  geometryOverlap: number | null;
+  computedStyle: {
+    display: string;
+    position: string;
+    flexDirection: string;
+    gap: string;
+    width: string;
+    height: string;
+    fontSize: string;
+    textAlign: string;
+  };
+  selector: string;
+  relativePath: string;
+  line: number;
+  endLine: number;
+  fileSha256: string;
+  evidence: string;
+}
+
+export interface RenderedVisualPageEvidence {
+  origin: string;
+  route: string;
+  worktreeId: string;
+  verifiedForWorktree: boolean;
+  capturedAt: number;
+  viewportWidth: number;
+  viewportHeight: number;
+  blockedExternalRequests: number;
+  truncated: boolean;
+}
+
+export interface ProjectVisualCodeAssociations {
+  schemaVersion: number;
+  projectId: string;
+  worktreeId: string;
+  sessionId: string;
+  analysisId: string;
+  createdAt: number;
+  index: ProjectSourceIndex;
+  regions: RegionCodeAssociation[];
+  renderedPage?: RenderedVisualPageEvidence | null;
 }
 
 export interface LocalMirrorGenerationProgress {

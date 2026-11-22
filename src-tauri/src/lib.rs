@@ -27,6 +27,7 @@ mod project_assets;
 mod project_environment;
 mod project_finish_stage;
 mod project_registry;
+mod project_source_index;
 mod project_visual_analysis;
 mod studio3d_generation;
 mod studio3d_multiview;
@@ -3434,10 +3435,12 @@ fn validate_attachment(input: ChatAttachmentInput) -> Result<ValidatedAttachment
         }
         Some(_) => return Err("O tipo de uso declarado para o anexo não é permitido.".into()),
     };
+    let is_visual_library_reference =
+        matches!(role.as_deref(), Some("reference" | "current" | "target"))
+            && usage.as_deref() == Some("visual_reference");
     if input.asset_id.is_some()
         && !((role.is_none() && usage.as_deref() == Some("exact_asset"))
-            || (role.as_deref() == Some("reference")
-                && usage.as_deref() == Some("visual_reference")))
+            || is_visual_library_reference)
     {
         return Err("Somente assets exatos ou referências visuais genéricas podem referenciar a biblioteca.".into());
     }
@@ -9649,7 +9652,7 @@ async fn project_visual_analysis_run(
             "A interpretação visual falhou com {provider_id}/{model_id} na sessão dedicada: {error}"
         )
     })?;
-    let response_text = response["parts"]
+    let model_response_text = response["parts"]
         .as_array()
         .into_iter()
         .flatten()
@@ -9659,16 +9662,64 @@ async fn project_visual_analysis_run(
         .join("\n")
         .trim()
         .to_string();
-    if response_text.is_empty() {
+    if model_response_text.is_empty() {
         return Err("O modelo selecionado concluiu sem produzir uma resposta textual de interpretação visual.".into());
     }
-    project_visual_analysis::validate_response(&response_text)?;
     let response_provider = response["info"]["model"]["providerID"].as_str();
     let response_model = response["info"]["model"]["modelID"].as_str();
     if response_provider != Some(provider_id.as_str()) || response_model != Some(model_id.as_str())
     {
         return Err("O OpenCode respondeu com um modelo diferente do selecionado; a interpretação não foi salva.".into());
     }
+    let has_reference_pair = sources
+        .iter()
+        .any(|source| source.role.as_deref() == Some("current"))
+        && sources
+            .iter()
+            .any(|source| source.role.as_deref() == Some("target"));
+    let (response_text, reference_layout_map) = if has_reference_pair {
+        let map = match project_visual_analysis::parse_reference_layout_map(&model_response_text) {
+            Ok(map) => map,
+            Err(diagnostic) => {
+                let candidate_json = model_response_text
+                    .split_once("<reference_layout_map>")
+                    .and_then(|(_, tail)| tail.split_once("</reference_layout_map>"))
+                    .map(|(json, _)| json.trim().to_string())
+                    .unwrap_or_default();
+                let storage_root = app
+                    .path()
+                    .app_local_data_dir()
+                    .map_err(|_| "O armazenamento local do Normandy não está disponível para preservar o mapa rejeitado.".to_string())?;
+                project_visual_analysis::save_rejected_map(
+                    &storage_root,
+                    &project_visual_analysis::RejectedReferenceMap {
+                        analysis_id: analysis_id.clone(),
+                        project_id: project_id.clone(),
+                        session_id: session_id.clone(),
+                        original_response: model_response_text.clone(),
+                        candidate_json,
+                        diagnostic: diagnostic.clone(),
+                        source_kind: source_kind.clone(),
+                        sources: sources.clone(),
+                        model_id: model_id.clone(),
+                        provider_id: Some(provider_id.clone()),
+                        model_variant: variant.clone(),
+                        analysis_session_id: Some(analysis_session.id.clone()),
+                        elapsed_ms: started_at.elapsed().as_millis().min(u64::MAX as u128) as u64,
+                        created_at: now_millis(),
+                    },
+                )?;
+                return Err(format!(
+                    "Mapa JSON rejeitado e preservado para correção/replay local (análise {analysis_id}). Diagnóstico: {diagnostic}"
+                ));
+            }
+        };
+        let presentation = project_visual_analysis::render_reference_layout_report(&map);
+        (presentation, Some(map))
+    } else {
+        project_visual_analysis::validate_response(&model_response_text)?;
+        (model_response_text, None)
+    };
     let mut record = project_visual_analysis::ProjectVisualAnalysis {
         schema_version: 1,
         analysis_id: analysis_id.clone(),
@@ -9678,6 +9729,7 @@ async fn project_visual_analysis_run(
         source_kind,
         sources,
         response: response_text,
+        reference_layout_map,
         model_id,
         provider_id: Some(provider_id),
         model_variant: variant,
@@ -9734,6 +9786,63 @@ fn project_visual_analysis_get(
         .app_local_data_dir()
         .map_err(|_| "O armazenamento local do Normandy não está disponível.".to_string())?;
     project_visual_analysis::load(&root, &project_id, &session_id, &analysis_id)
+}
+
+#[tauri::command]
+fn project_visual_analysis_rejected_get(
+    directory: String,
+    session_id: String,
+    analysis_id: String,
+    app: AppHandle,
+) -> Result<project_visual_analysis::RejectedReferenceMap, String> {
+    let directory = project_catalog_directory(Some(directory))?;
+    let project_id = task_changes::project_id(Path::new(&directory))
+        .ok_or("Não foi possível identificar o projeto do mapa rejeitado.")?;
+    let root = app
+        .path()
+        .app_local_data_dir()
+        .map_err(|_| "O armazenamento local do Normandy não está disponível.".to_string())?;
+    project_visual_analysis::load_rejected_map(&root, &project_id, &session_id, &analysis_id)
+}
+
+#[tauri::command]
+fn project_visual_analysis_rejected_list(
+    directory: String,
+    session_id: String,
+    app: AppHandle,
+) -> Result<Vec<project_visual_analysis::RejectedReferenceMap>, String> {
+    let directory = project_catalog_directory(Some(directory))?;
+    let project_id = task_changes::project_id(Path::new(&directory))
+        .ok_or("Não foi possível identificar o projeto dos mapas rejeitados.")?;
+    let root = app
+        .path()
+        .app_local_data_dir()
+        .map_err(|_| "O armazenamento local do Normandy não está disponível.".to_string())?;
+    project_visual_analysis::list_rejected_maps(&root, &project_id, &session_id)
+}
+
+#[tauri::command]
+fn project_visual_analysis_replay_rejected(
+    directory: String,
+    session_id: String,
+    analysis_id: String,
+    corrected_json: String,
+    app: AppHandle,
+) -> Result<project_visual_analysis::ProjectVisualAnalysis, String> {
+    let directory = project_catalog_directory(Some(directory))?;
+    let project_id = task_changes::project_id(Path::new(&directory))
+        .ok_or("Não foi possível identificar o projeto do mapa rejeitado.")?;
+    let root = app
+        .path()
+        .app_local_data_dir()
+        .map_err(|_| "O armazenamento local do Normandy não está disponível.".to_string())?;
+    project_visual_analysis::replay_rejected_map(
+        &root,
+        &project_id,
+        &session_id,
+        &analysis_id,
+        &corrected_json,
+    )
 }
 
 fn project_visual_analysis_context_for_send(
@@ -11169,6 +11278,10 @@ pub fn run() {
             project_assets::project_asset_delete_everywhere,
             project_environment::project_worktrees,
             project_environment::project_file_entries,
+            project_source_index::project_source_index,
+            project_source_index::project_visual_code_associations,
+            project_source_index::project_visual_code_associations_list,
+            project_source_index::project_visual_code_associations_rendered,
             project_environment::project_previews_ui_list,
             project_environment::project_previews_ui_image_read,
             project_environment::project_previews_ui_open_folder,
@@ -11294,6 +11407,9 @@ pub fn run() {
             project_visual_analysis_run,
             project_visual_analysis_list,
             project_visual_analysis_get,
+            project_visual_analysis_rejected_get,
+            project_visual_analysis_rejected_list,
+            project_visual_analysis_replay_rejected,
             personal_mirror_image_generators,
             personal_mirror_set_autonomy,
             personal_mirror_set_local_autonomy,
@@ -14218,6 +14334,54 @@ mod tests {
         }
     }
 
+    fn fake_jpeg_attachment(role: Option<&str>, filename: &str) -> ChatAttachmentInput {
+        let bytes = b"\xff\xd8\xff\xdb\x01\xff\xd9";
+        let data = base64::engine::general_purpose::STANDARD.encode(bytes);
+        ChatAttachmentInput {
+            id: format!("fixture-{}", filename),
+            filename: filename.into(),
+            mime: "image/jpeg".into(),
+            size: bytes.len(),
+            data_url: format!("data:image/jpeg;base64,{data}"),
+            role: role.map(str::to_string),
+            asset_id: None,
+            usage: role
+                .map(|_| "visual_reference".to_string())
+                .or(Some("exact_asset".into())),
+            reference_label: None,
+        }
+    }
+
+    #[test]
+    fn validates_png_and_jpeg_asset_imports_and_actual_target_roles() {
+        let png_current = fake_image_attachment(Some("current"), "atual.png");
+        let jpeg_target = fake_jpeg_attachment(Some("target"), "objetivo.jpg");
+
+        let (png_name, png_mime, png_bytes) =
+            super::validated_asset_attachment_file(png_current.clone()).unwrap();
+        let (jpeg_name, jpeg_mime, jpeg_bytes) =
+            super::validated_asset_attachment_file(jpeg_target.clone()).unwrap();
+        assert_eq!((png_name.as_str(), png_mime.as_str()), ("atual.png", "image/png"));
+        assert!(png_bytes.starts_with(b"\x89PNG\r\n\x1a\n"));
+        assert_eq!((jpeg_name.as_str(), jpeg_mime.as_str()), ("objetivo.jpg", "image/jpeg"));
+        assert!(jpeg_bytes.starts_with(&[0xff, 0xd8, 0xff]));
+
+        let validated_png = super::validate_attachment(png_current.clone()).unwrap();
+        let validated_jpeg = super::validate_attachment(jpeg_target.clone()).unwrap();
+        assert_eq!(validated_png.role.as_deref(), Some("current"));
+        assert_eq!(validated_png.mime, "image/png");
+        assert_eq!(validated_jpeg.role.as_deref(), Some("target"));
+        assert_eq!(validated_jpeg.mime, "image/jpeg");
+
+        let parts = super::build_message_parts("Compare", vec![png_current, jpeg_target]).unwrap();
+        assert_eq!(parts[1]["text"], "ATUAL — Como está hoje — imagem anexada abaixo.");
+        assert_eq!(parts[2]["mime"], "image/png");
+        assert!(parts[2]["url"].as_str().unwrap().starts_with("data:image/png;base64,"));
+        assert_eq!(parts[3]["text"], "OBJETIVO — Como quero que fique — imagem anexada abaixo.");
+        assert_eq!(parts[4]["mime"], "image/jpeg");
+        assert!(parts[4]["url"].as_str().unwrap().starts_with("data:image/jpeg;base64,"));
+    }
+
     #[test]
     fn validates_wav_assets_and_keeps_library_import_limits_separate_from_chat_attachment_limits() {
         let mut bytes = vec![0_u8; super::MAX_ATTACHMENT_TOTAL_BYTES + 1];
@@ -14287,6 +14451,28 @@ mod tests {
         let mut wrong_role = fake_image_attachment(Some("current"), "current.png");
         wrong_role.reference_label = Some("Current".into());
         assert!(super::validate_attachment(wrong_role).is_err());
+
+        let image_bytes = b"\x89PNG\r\n\x1a\nsynthetic-png-fixture";
+        let asset_id = super::sha256_bytes(image_bytes);
+        for role in ["current", "target"] {
+            let mut comparison_image = fake_image_attachment(Some(role), &format!("{role}.png"));
+            comparison_image.asset_id = Some(asset_id.clone());
+            let validated = super::validate_attachment(comparison_image)
+                .expect("library-backed Atual/Objetivo images remain visual references");
+            assert_eq!(validated.role.as_deref(), Some(role));
+            assert_eq!(validated.usage.as_deref(), Some("visual_reference"));
+            assert_eq!(validated.asset_id.as_deref(), Some(asset_id.as_str()));
+        }
+
+        let mut reference_without_visual_role = fake_image_attachment(None, "not-a-reference.png");
+        reference_without_visual_role.asset_id = Some(asset_id.clone());
+        reference_without_visual_role.usage = Some("visual_reference".into());
+        assert!(super::validate_attachment(reference_without_visual_role).is_err());
+
+        let mut comparison_as_exact_asset = fake_image_attachment(Some("current"), "current.png");
+        comparison_as_exact_asset.asset_id = Some(asset_id);
+        comparison_as_exact_asset.usage = Some("exact_asset".into());
+        assert!(super::validate_attachment(comparison_as_exact_asset).is_err());
     }
 
     #[test]

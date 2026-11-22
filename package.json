@@ -9,6 +9,7 @@
     "build:desktop2": "tsc -b && vite build --mode desktop2 && node scripts/check-production-isolation.mjs",
     "typecheck": "tsc -b --pretty",
     "test": "vitest run",
+    "test:visual-reference": "node scripts/test-visual-reference.mjs",
     "provision:opencode-v2": "node scripts/provision-opencode-v2.mjs",
     "test:migration-tool": "vitest run scripts/migrate-opencode-v2.test.mjs",
     "migrate:opencode-v2": "node scripts/migrate-opencode-v2.mjs",

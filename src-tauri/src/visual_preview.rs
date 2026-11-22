@@ -840,7 +840,7 @@ fn screenshot_retry_available(
     failed && (change_count > 0 || *status == task_changes::TaskChangeCaptureStatus::Unavailable)
 }
 
-fn validate_screenshot_route(route: &str) -> Result<String, String> {
+pub(super) fn validate_screenshot_route(route: &str) -> Result<String, String> {
     let route = route.trim();
     let lower = route.to_ascii_lowercase();
     if route.is_empty()

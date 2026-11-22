@@ -6,6 +6,8 @@ export type WorkspaceSection = 'chat' | 'project' | 'sessions' | 'assets' | 'mod
 
 export interface WorkspaceSectionContextValue {
   section: WorkspaceSection;
+  projectId?: string | null;
+  worktreeId?: string | null;
   mirror: MirrorReadResult | null;
   portraitUrl: string | null;
   mirrorLoading: boolean;

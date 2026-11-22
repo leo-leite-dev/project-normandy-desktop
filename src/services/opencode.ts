@@ -1,7 +1,7 @@
 import { invoke } from '@tauri-apps/api/core';
 import { INSTRUCTION_STATUS_TIMEOUT_MS, parseInstructionContextStatus, withInstructionStatusTimeout } from './instruction-context';
 import { parsePendingOpenCodeForms, type OpenCodeFormAnswer } from './opencode-forms';
-import type { ActivityDismissal, ActivityDismissalKind, ChatAttachment, InstructionAgentEvidence, LocalMirrorGenerationResult, LocalMirrorGeneratorStatus, LocalMirrorVisionRunResult, LocalMirrorVisionStatus, ManualTaskCompletion, MirrorAutonomyRun, MirrorGeneratedChoiceDraft, MirrorGeneratedImage, MirrorImageGeneratorCatalog, MirrorImagePreview, MirrorImageResult, MirrorObservationDraft, MirrorReadResult, OpenCodeHealth, OpenCodeRuntimeEvent, OpenCodeSession, ProjectAsset, ProjectAssetDeletionPlan, ProjectAssetDeletionResult, ProjectAssetExportResult, ProjectAssetFile, ProjectAssetImportResult, ProjectFileListing, ProjectVisualAnalysis, ProjectVisualAssetSelection, ProjectWorktreeAssetInventory, ProjectWorktreeImageFile, StructuredPlanningSettings, TaskChangeRecord, VisualPreviewConversation, VisualPreviewRecord, VisualPreviewSessionReference } from '../types';
+import type { ActivityDismissal, ActivityDismissalKind, ChatAttachment, InstructionAgentEvidence, LocalMirrorGenerationResult, LocalMirrorGeneratorStatus, LocalMirrorVisionRunResult, LocalMirrorVisionStatus, ManualTaskCompletion, MirrorAutonomyRun, MirrorGeneratedChoiceDraft, MirrorGeneratedImage, MirrorImageGeneratorCatalog, MirrorImagePreview, MirrorImageResult, MirrorObservationDraft, MirrorReadResult, OpenCodeHealth, OpenCodeRuntimeEvent, OpenCodeSession, ProjectAsset, ProjectAssetDeletionPlan, ProjectAssetDeletionResult, ProjectAssetExportResult, ProjectAssetFile, ProjectAssetImportResult, ProjectFileListing, ProjectVisualAnalysis, ProjectVisualAssetSelection, ProjectVisualCodeAssociations, ProjectSourceIndex, ProjectWorktreeAssetInventory, ProjectWorktreeImageFile, RejectedReferenceMap, StructuredPlanningSettings, TaskChangeRecord, VisualPreviewConversation, VisualPreviewRecord, VisualPreviewSessionReference } from '../types';
 
 export const ACTIVITY_STREAM_RECONNECT_EVENT = 'normandy:activity-stream-reconnect';
 
@@ -212,6 +212,20 @@ export const openCode = {
     invoke<ProjectVisualAnalysis[]>('project_visual_analysis_list', { directory, sessionId }),
   projectVisualAnalysis: (directory: string, sessionId: string, analysisId: string) =>
     invoke<ProjectVisualAnalysis>('project_visual_analysis_get', { directory, sessionId, analysisId }),
+  projectSourceIndex: (projectId: string, worktreeId: string, sessionId: string, directory: string) =>
+    invoke<ProjectSourceIndex>('project_source_index', { projectId, worktreeId, sessionId, directory }),
+  projectVisualCodeAssociations: (projectId: string, worktreeId: string, sessionId: string, analysisId: string, directory: string) =>
+    invoke<ProjectVisualCodeAssociations>('project_visual_code_associations', { projectId, worktreeId, sessionId, analysisId, directory }),
+  projectVisualCodeAssociationsRendered: (projectId: string, worktreeId: string, sessionId: string, analysisId: string, directory: string, route: string) =>
+    invoke<ProjectVisualCodeAssociations>('project_visual_code_associations_rendered', { projectId, worktreeId, sessionId, analysisId, directory, route }),
+  projectVisualCodeAssociationHistory: (projectId: string, worktreeId: string, sessionId: string, directory: string) =>
+    invoke<ProjectVisualCodeAssociations[]>('project_visual_code_associations_list', { projectId, worktreeId, sessionId, directory }),
+  rejectedProjectVisualAnalysis: (directory: string, sessionId: string, analysisId: string) =>
+    invoke<RejectedReferenceMap>('project_visual_analysis_rejected_get', { directory, sessionId, analysisId }),
+  rejectedProjectVisualAnalyses: (directory: string, sessionId: string) =>
+    invoke<RejectedReferenceMap[]>('project_visual_analysis_rejected_list', { directory, sessionId }),
+  replayRejectedProjectVisualAnalysis: (directory: string, sessionId: string, analysisId: string, correctedJson: string) =>
+    invoke<ProjectVisualAnalysis>('project_visual_analysis_replay_rejected', { directory, sessionId, analysisId, correctedJson }),
   setApiKey: (providerID: string, apiKey: string, directory: string | null) => invoke<void>('opencode_auto_set_api_key', { providerId: providerID, apiKey, directory }),
   activateAccount: (providerID: string, credentialId: string, directory: string | null) => invoke<void>('opencode_auto_activate_account', { providerId: providerID, credentialId, directory }),
   removeAccount: (providerID: string, credentialId: string, directory: string | null) => invoke<boolean>('opencode_auto_remove_account', { providerId: providerID, credentialId, directory }),
