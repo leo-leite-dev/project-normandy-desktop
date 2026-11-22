@@ -1,8 +1,13 @@
 import { describe, expect, it } from 'vitest';
 import { MULTIVIEW_ENGINE_STATE } from './studio3d-face-topology';
 import { parseStudio3DMultiViewFaceEvidenceCsv, parseStudio3DRawSemanticVotesCsv } from './studio3d-topology-evidence';
-import v3SemanticVotesCsv from '../../references/normandy-5b-ai-paint/staging/run-02-visual-refinement/masks/face-component-decisions.csv?raw';
-import v3MultiViewDecisionsCsv from '../../references/normandy-5b-ai-paint/staging/run-13-sam-multiview-proof/masks/5b15-multiview-face-decisions.csv?raw';
+
+const originalFixtures = import.meta.glob<string>([
+  '/references/normandy-5b-ai-paint/staging/run-02-visual-refinement/masks/face-component-decisions.csv',
+  '/references/normandy-5b-ai-paint/staging/run-13-sam-multiview-proof/masks/5b15-multiview-face-decisions.csv',
+], { eager: true, query: '?raw', import: 'default' });
+const v3SemanticVotesCsv = originalFixtures['/references/normandy-5b-ai-paint/staging/run-02-visual-refinement/masks/face-component-decisions.csv'] ?? null;
+const v3MultiViewDecisionsCsv = originalFixtures['/references/normandy-5b-ai-paint/staging/run-13-sam-multiview-proof/masks/5b15-multiview-face-decisions.csv'] ?? null;
 
 const sourceSha = 'a'.repeat(64);
 const csvSha = 'b'.repeat(64);
@@ -43,7 +48,8 @@ describe('evidência geométrica multivista 5B', () => {
     expect(() => parseStudio3DMultiViewFaceEvidenceCsv(multiview, sourceSha, csvSha, [1])).toThrow('face/evidência inválida');
   });
 
-  it('lê a evidência multivista real V3 sem alterar a associação original 5B.1.1', () => {
+  it.skipIf(v3SemanticVotesCsv === null || v3MultiViewDecisionsCsv === null)('lê a evidência multivista real V3 sem alterar a associação original 5B.1.1', () => {
+    if (v3SemanticVotesCsv === null || v3MultiViewDecisionsCsv === null) return;
     const sourceV3 = '8847eccb1c4a575e9a3621c3323e6cf6ecf40a7db927546be317f495ae07eb69';
     const raw = parseStudio3DRawSemanticVotesCsv(
       v3SemanticVotesCsv, sourceV3, '42df8b7ded513bf33f1d3883ca187a968261c34f6e6f4730c652598853790165', [137_919],

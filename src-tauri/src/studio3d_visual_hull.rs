@@ -9,6 +9,7 @@ const MAX_VIEWS: usize = 10;
 const MAX_IMAGE_BYTES: usize = 5 * 1024 * 1024;
 const MAX_IMAGE_DIMENSION: u32 = 4096;
 const DEFAULT_MAX_WORLD_EXTENT: f64 = 3.0;
+const MAX_BASELINE_REPORT_BYTES: u64 = 8 * 1024 * 1024;
 
 #[derive(Debug, Clone, Deserialize)]
 #[serde(rename_all = "camelCase", deny_unknown_fields)]
@@ -129,6 +130,37 @@ struct CameraReport {
 struct BaselineNote {
     training_iou_by_view: serde_json::Value,
     warning: &'static str,
+}
+
+fn read_optional_phase2a_baseline(project_root: &std::path::Path) -> serde_json::Value {
+    let Ok(project_root) = project_root.canonicalize() else {
+        return serde_json::Value::Null;
+    };
+    let report_path = project_root
+        .join("references")
+        .join("normandy-4e4k2-visual-hull-poc")
+        .join("output")
+        .join("poc-report.json");
+    let Ok(metadata) = std::fs::symlink_metadata(&report_path) else {
+        return serde_json::Value::Null;
+    };
+    if !metadata.is_file()
+        || metadata.file_type().is_symlink()
+        || metadata.len() > MAX_BASELINE_REPORT_BYTES
+    {
+        return serde_json::Value::Null;
+    }
+    let Ok(report_path) = report_path.canonicalize() else {
+        return serde_json::Value::Null;
+    };
+    if !report_path.starts_with(&project_root) {
+        return serde_json::Value::Null;
+    }
+    std::fs::read_to_string(report_path)
+        .ok()
+        .and_then(|text| serde_json::from_str::<serde_json::Value>(&text).ok())
+        .and_then(|value| value.get("silhouette_comparison").cloned())
+        .unwrap_or(serde_json::Value::Null)
 }
 
 #[derive(Clone)]
@@ -1287,12 +1319,10 @@ fn perform_reconstruction<R: tauri::Runtime>(
             )?,
         });
     }
-    let baseline_metrics = serde_json::from_str::<serde_json::Value>(include_str!(
-        "../../references/normandy-4e4k2-visual-hull-poc/output/poc-report.json"
-    ))
-    .ok()
-    .and_then(|value| value.get("silhouette_comparison").cloned())
-    .unwrap_or(serde_json::Value::Null);
+    let baseline_metrics = std::path::Path::new(env!("CARGO_MANIFEST_DIR"))
+        .parent()
+        .map(read_optional_phase2a_baseline)
+        .unwrap_or(serde_json::Value::Null);
     let report = ReconstructionReport {
         schema: "normandy.studio3d.visual-hull-report.v1", backend: "visual_hull_cpu_experimental",
         training_asset_ids: request.references.iter().map(|view| view.asset_id.clone()).collect(), held_out_asset_id: request.evaluation_asset_id.clone(),
@@ -1439,6 +1469,16 @@ mod tests {
             assert!(project(camera, [0.0, 0.0, 0.0], 400, 300).is_some());
         }
         assert!(default_camera("free_perspective", 400, 300, [3.0, 1.53, 1.15]).is_err());
+    }
+
+    #[test]
+    fn missing_phase2a_reference_report_does_not_invent_baseline_metrics() {
+        assert_eq!(
+            read_optional_phase2a_baseline(std::path::Path::new(
+                "missing-project-root-for-visual-hull-test",
+            )),
+            serde_json::Value::Null,
+        );
     }
 
     #[test]

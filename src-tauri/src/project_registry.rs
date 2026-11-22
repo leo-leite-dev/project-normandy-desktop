@@ -149,8 +149,11 @@ fn is_uuid_v4(value: &str) -> bool {
 }
 
 fn git_common_directory(directory: &Path) -> Option<PathBuf> {
-    let output = Command::new("git")
-        .args(["-C", directory.to_str()?, "rev-parse", "--git-common-dir"])
+    let mut command = Command::new("git");
+    command
+        .args(["-C", directory.to_str()?, "rev-parse", "--git-common-dir"]);
+    super::configure_hidden_console(&mut command);
+    let output = command
         .output()
         .ok()?;
     if !output.status.success() {

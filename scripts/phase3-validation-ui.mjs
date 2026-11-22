@@ -6,7 +6,7 @@ const mockBaseUrl = process.env.NORMANDY_PHASE3_MOCK_URL ?? 'http://127.0.0.1:21
 const browser = await chromium.connectOverCDP(cdpEndpoint);
 const pages = browser.contexts().flatMap((context) => context.pages());
 const page = pages.find((candidate) => candidate.url().startsWith(devUrl));
-if (!page) throw new Error('A janela DEV Tauri isolada não está disponível no endpoint de debugging.');
+if (!page) throw new Error(`A janela DEV Tauri isolada não está disponível no endpoint de debugging. Targets: ${pages.map((candidate) => candidate.url()).join(', ') || '(vazio)'}`);
 
 const action = process.argv[2];
 if (action === 'register-project') {
@@ -198,6 +198,17 @@ if (action === 'open-model') {
   await page.locator('button.model-picker__trigger').click({ timeout: 5_000 });
   await page.waitForTimeout(500);
 }
+if (action === 'select-model') {
+  const providerId = process.argv[3] ?? 'normandy-mock';
+  const modelId = process.argv[4] ?? 'phase3-mock';
+  await page.locator('button.model-picker__trigger').click({ timeout: 5_000 });
+  const search = page.getByRole('combobox', { name: 'Filtrar modelos por texto' });
+  await search.fill(`${providerId} ${modelId}`);
+  const option = page.getByRole('option').filter({ hasText: modelId }).first();
+  await option.waitFor({ state: 'visible', timeout: 5_000 });
+  await option.click({ timeout: 5_000 });
+  await page.waitForTimeout(300);
+}
 if (action === 'select-variant') {
   const variant = process.argv[3] ?? 'high';
   const selector = page.locator('select[aria-label="Variante do modelo"]');
@@ -207,6 +218,14 @@ if (action === 'select-variant') {
 }
 if (action === 'send-task') {
   const prompt = 'Use todowrite to create exactly one in_progress checklist item named phase3-A-private-progress, then return exactly PHASE3_A_DONE. Do not invoke other tools or modify files.';
+  const [registry, beforeSnapshot, baselineProviderStatus] = await Promise.all([
+    page.evaluate(() => window.__TAURI_INTERNALS__.invoke('project_registry_get')),
+    page.evaluate(() => window.__TAURI_INTERNALS__.invoke('opencode_task_operation_snapshot')),
+    fetch(`${mockBaseUrl}/__control/status`).then((response) => response.json()),
+  ]);
+  const beforeOperationIds = new Set(beforeSnapshot.operations.map((operation) => operation.operationId));
+  const baselineRequests = baselineProviderStatus.requests;
+  const targetProjectId = registry.selectedProjectId;
   await page.evaluate(() => {
     const internals = window.__TAURI_INTERNALS__;
     if (!internals || typeof internals.invoke !== 'function') throw new Error('A ponte IPC Tauri não está disponível.');
@@ -222,22 +241,28 @@ if (action === 'send-task') {
     };
   });
   const delayMs = Number(process.argv[3] ?? 45_000);
-  await fetch(`${mockBaseUrl}/__control/delay`, {
+  const delayResponse = await fetch(`${mockBaseUrl}/__control/delay`, {
     method: 'POST',
     headers: { 'content-type': 'application/json' },
     body: JSON.stringify({ delayMs }),
   });
+  if (!delayResponse.ok) throw new Error(`O mock rejeitou o atraso da resposta: HTTP ${delayResponse.status}`);
   await page.locator('textarea[aria-label="Mensagem"]').fill(prompt, { timeout: 5_000 });
   await page.getByRole('button', { name: 'Enviar mensagem' }).click({ timeout: 5_000 });
   const deadline = Date.now() + 8_000;
   let providerStatus;
   let coordinatorSnapshot;
+  let newOperation = null;
   do {
     [providerStatus, coordinatorSnapshot] = await Promise.all([
       fetch(`${mockBaseUrl}/__control/status`).then((response) => response.json()),
       page.evaluate(() => window.__TAURI_INTERNALS__.invoke('opencode_task_operation_snapshot')),
     ]);
-    if (providerStatus.activeRequests > 0 && providerStatus.openResponses > 0 && coordinatorSnapshot.activeOperation) break;
+    newOperation = coordinatorSnapshot.operations.find((operation) => operation.projectId === targetProjectId
+      && !beforeOperationIds.has(operation.operationId)
+      && ['preparing', 'running', 'unconfirmed', 'cancelling'].includes(operation.status)) ?? null;
+    if (providerStatus.requests > baselineRequests && providerStatus.activeRequests > 0
+      && providerStatus.openResponses > 0 && newOperation) break;
     await page.waitForTimeout(100);
   } while (Date.now() < deadline);
   const state = await page.evaluate(() => ({
@@ -245,7 +270,7 @@ if (action === 'send-task') {
     inputs: [...document.querySelectorAll('textarea')].map((input) => input.value),
     ipcErrors: window.__phase3IpcErrors ?? [],
   }));
-  process.stdout.write(`${JSON.stringify({ active: Boolean(providerStatus.activeRequests > 0 && providerStatus.openResponses > 0 && coordinatorSnapshot.activeOperation), providerStatus, activeOperation: coordinatorSnapshot.activeOperation, state }, null, 2)}\n`);
+  process.stdout.write(`${JSON.stringify({ active: Boolean(providerStatus.requests > baselineRequests && providerStatus.activeRequests > 0 && providerStatus.openResponses > 0 && newOperation), baselineRequests, targetProjectId, newOperation, activeOperations: coordinatorSnapshot.activeOperations, providerStatus, state }, null, 2)}\n`);
   process.exit(0);
 }
 if (action === 'try-task') {

@@ -6,8 +6,9 @@ import type { ActivityDismissal, ConnectionState, ManualTaskCompletion, SessionA
 import { activityDurationMs } from '../services/opencode-events';
 import { requestActivityStreamReconnect } from '../services/opencode';
 import { isProgrammingConclusion } from '../services/task-conclusions';
+import { workspaceStateStore } from '../services/workspace-state';
 import { TaskChangesDialog } from './TaskChangesDialog';
-import { WorkspaceSectionContext } from './WorkspaceSectionContext';
+import { ExecutionPresentationContext, TaskOperationNavigationContext, WorkspaceSectionContext } from './WorkspaceSectionContext';
 
 interface Props {
   activities: SessionActivity[];
@@ -201,6 +202,10 @@ function ActivityStatusIcon({ status }: { status: SessionActivity['status'] }) {
 
 export function ActivityPanel({ activities, status, activeSessionId, permissionBusyId, onPermissionResponse, onSaveManualCompletion, onRemoveManualCompletion, onDismissActivity, onDismissConclusion, dismissals = [], connection, streamConnection, lastEvent, technicalError, conclusions, taskLabel, onReconnect }: Props) {
   const contextualTaskLabel = useContext(ActivityTaskLabelContext);
+  const operationNavigation = useContext(TaskOperationNavigationContext);
+  const executionPresentation = useContext(ExecutionPresentationContext);
+  const displayedStatus = executionPresentation.status ?? status;
+  const displayedTechnicalError = executionPresentation.status ? executionPresentation.error : technicalError;
   const dashboardLogsView = useContext(WorkspaceSectionContext)?.section === 'chat';
   const panelRef = useRef<HTMLElement>(null);
   const resizeStartRef = useRef<DashboardLogsResizeStart | null>(null);
@@ -344,7 +349,7 @@ export function ActivityPanel({ activities, status, activeSessionId, permissionB
   }
 
   async function reconnect() {
-    if (!activeSessionId || !onReconnect || reconnecting) return;
+    if (!activeSessionId || reconnecting) return;
     setReconnectError(null);
     setReconnecting(true);
     try { await (onReconnect ? onReconnect() : requestActivityStreamReconnect(activeSessionId)); }
@@ -393,6 +398,23 @@ export function ActivityPanel({ activities, status, activeSessionId, permissionB
   const dashboardResizeBounds = dashboardLogsResizeBounds(panelRef.current?.closest<HTMLElement>('.workspace--dashboard') ?? null);
   const measuredDashboardLogsHeight = panelRef.current?.getBoundingClientRect().height ?? 0;
   const renderedDashboardLogsHeight = dashboardLogsHeight ?? (measuredDashboardLogsHeight > 0 ? measuredDashboardLogsHeight : dashboardAutomaticHeight);
+  const workOperationTabs = operationNavigation.operations.map((operation) => {
+    const context = {
+      instance: operation.instance,
+      projectId: operation.projectId,
+      worktreeId: operation.worktreeId,
+      directory: operation.directory,
+    } as const;
+    const workspace = workspaceStateStore.get(context);
+    const sessionTitle = operation.sessionId
+      ? workspace.sessions.find((session) => session.id === operation.sessionId)?.title
+      : null;
+    const projectName = operation.instance === 'personal'
+      ? 'Conversa livre'
+      : operation.directory.split(/[\\/]/).filter(Boolean).at(-1) ?? 'Projeto';
+    const operationName = sessionTitle || (operation.sessionId ? `Sessão ${operation.sessionId.slice(0, 8)}` : 'Preparando sessão');
+    return { operation, label: `${projectName} · ${operationName}` };
+  });
 
   return (
     <section ref={panelRef} className={`panel activity-panel${dashboardLogsView ? ' activity-panel--dashboard-logs' : ''}${dashboardCollapsed ? ' activity-panel--dashboard-logs-collapsed' : ''}`} aria-label={dashboardLogsView ? 'Logs e terminal da sessão' : 'Atividades da sessão'}>
@@ -401,9 +423,14 @@ export function ActivityPanel({ activities, status, activeSessionId, permissionB
           <button type="button" className="activity-panel__collapse-toggle" aria-label={dashboardCollapsed ? 'Expandir Logs / Terminal' : 'Recolher Logs / Terminal'} aria-expanded={!dashboardCollapsed} aria-controls="activity-panel-expanded-content" onClick={toggleDashboardCollapsed}>
             {dashboardCollapsed ? <ChevronRight size={14} /> : <ChevronDown size={14} />}<Terminal size={16} /><span>Logs / Terminal</span>
           </button>
-          <span className={`activity-live activity-live--${status}`} role="status" aria-live="polite" title={executionLabel[status]}>{status === 'running' || status === 'running_tool' || status === 'testing' || status === 'processing' ? <LoaderCircle size={11} className="spin" /> : <i />}{executionLabel[status]}</span>
+          {workOperationTabs.length > 0 && <div className="activity-panel__work-tabs" role="tablist" aria-label="Operações em execução">
+            {workOperationTabs.map(({ operation, label }) => <button key={operation.operationId} type="button" role="tab" aria-selected={operation.operationId === operationNavigation.selectedOperationId} className={`activity-panel__work-tab activity-panel__work-tab--${operation.status}`} title={`${label} · ${operation.status}`} onClick={() => operationNavigation.onSelectOperation(operation.operationId)}>
+              <span className="activity-panel__work-tab-indicator" aria-hidden="true" />{label}
+            </button>)}
+          </div>}
+          <span className={`activity-live activity-live--${displayedStatus}`} role="status" aria-live="polite" title={executionLabel[displayedStatus]}>{displayedStatus === 'running' || displayedStatus === 'running_tool' || displayedStatus === 'testing' || displayedStatus === 'processing' ? <LoaderCircle size={11} className="spin" /> : <i />}{executionLabel[displayedStatus]}</span>
         </div>
-        : <div className="panel-heading"><div><h2><ListTodo size={16} /> Atividades</h2></div><span className={`activity-live activity-live--${status}`}>{status === 'running' || status === 'running_tool' || status === 'testing' || status === 'processing' ? <LoaderCircle size={11} className="spin" /> : <i />}{executionLabel[status]}</span></div>}
+        : <div className="panel-heading"><div><h2><ListTodo size={16} /> Atividades</h2></div><span className={`activity-live activity-live--${displayedStatus}`}>{displayedStatus === 'running' || displayedStatus === 'running_tool' || displayedStatus === 'testing' || displayedStatus === 'processing' ? <LoaderCircle size={11} className="spin" /> : <i />}{executionLabel[displayedStatus]}</span></div>}
       {dashboardLogsView && !dashboardCollapsed && <button type="button" className="activity-panel__resize-handle" role="separator" aria-orientation="horizontal" aria-label="Redimensionar altura de Logs / Terminal" aria-valuemin={dashboardResizeBounds.min} aria-valuemax={dashboardResizeBounds.max} aria-valuenow={renderedDashboardLogsHeight} aria-valuetext={`${Math.round(renderedDashboardLogsHeight)} px`} onPointerDown={startDashboardResize} onKeyDown={resizeDashboardWithKeyboard} />}
       <div id="activity-panel-expanded-content" className="activity-panel__expanded-content" hidden={dashboardCollapsed}>
       <div className="activity-connection"><span>{connectionLabel(connection)}</span><span className={`activity-connection__stream activity-connection__stream--${streamConnection}`} role="status">{streamConnection === 'connected' ? 'Eventos ao vivo conectados' : streamConnection === 'reconnecting' ? 'Reconectando eventos ao vivo' : 'Conexão dos eventos perdida ou não confirmada'}</span>{activeSessionId && connection !== 'web_preview' && streamConnection !== 'connected' && <button type="button" className="activity-reconnect" disabled={reconnecting} onClick={() => void reconnect()}><RefreshCw size={12} className={reconnecting ? 'spin' : undefined} />{reconnecting ? 'Conectando…' : 'Reconectar'}</button>}</div>
@@ -414,7 +441,7 @@ export function ActivityPanel({ activities, status, activeSessionId, permissionB
         <strong title={taskLabel ?? contextualTaskLabel ?? undefined}>{taskLabel ?? contextualTaskLabel ?? (activeSessionId ? 'Aguardando uma solicitação nesta sessão' : 'Selecione uma sessão')}</strong>
         {activeOperations.length > 0
           ? activeOperations.map((operation) => <p key={operation.id}><LoaderCircle size={12} className="spin" /><span>{operation.title}{operation.filePath ? ` · ${operation.filePath}` : operation.command ? ` · ${operation.command}` : ''}</span></p>)
-          : <p><CircleDashed size={12} /><span>{executionLabel[status]}</span></p>}
+          : <p><CircleDashed size={12} /><span>{executionLabel[displayedStatus]}</span></p>}
       </div>
       <div className="activity-panel__body">
        {!dashboardLogsView && <section className="activity-conclusions" aria-label="Conclusões das tarefas">
@@ -448,9 +475,9 @@ export function ActivityPanel({ activities, status, activeSessionId, permissionB
        </section>}
         <details className="activity-technical-operations" open={operationsOpen} onToggle={(event) => setOperationsOpen(event.currentTarget.open)}>
           <summary>Operações OpenCode <span>{visibleActivities.length}</span></summary>
-        {technicalError && <details className="activity-technical-error"><summary>Detalhes técnicos da falha</summary><pre>{technicalError}</pre></details>}
+        {displayedTechnicalError && <details className="activity-technical-error"><summary>Detalhes técnicos da falha</summary><pre>{displayedTechnicalError}</pre></details>}
         {!activeSessionId && <div className="activity-empty"><div className="activity-empty__icon"><Clock3 size={19} /></div><div><strong>Aguardando sessão</strong><p>Selecione uma sessão para consultar as operações emitidas pelo OpenCode.</p></div></div>}
-        {activeSessionId && visibleActivities.length === 0 && <div className="activity-empty"><div className="activity-empty__icon"><Clock3 size={19} /></div><div><strong>{activities.length > 0 ? 'Nenhum registro visível' : status === 'idle' || status === 'completed' ? 'Nenhuma operação registrada' : executionLabel[status]}</strong><p>{activities.length > 0 ? 'Os registros removidos permanecem no histórico original do OpenCode.' : status === 'reconnecting' ? 'A Normandy está tentando restabelecer o fluxo de eventos.' : 'As operações aparecerão quando o OpenCode emitir eventos para esta sessão.'}</p></div></div>}
+        {activeSessionId && visibleActivities.length === 0 && <div className="activity-empty"><div className="activity-empty__icon"><Clock3 size={19} /></div><div><strong>{activities.length > 0 ? 'Nenhum registro visível' : displayedStatus === 'idle' || displayedStatus === 'completed' ? 'Nenhuma operação registrada' : executionLabel[displayedStatus]}</strong><p>{activities.length > 0 ? 'Os registros removidos permanecem no histórico original do OpenCode.' : displayedStatus === 'reconnecting' ? 'A Normandy está tentando restabelecer o fluxo de eventos.' : 'As operações aparecerão quando o OpenCode emitir eventos para esta sessão.'}</p></div></div>}
        {timelineActivities.length > 0 && <ol className="activity-timeline">{timelineActivities.map((activity) => {
         const isExpanded = expanded === activity.id;
         const Icon = activity.kind === 'shell' || activity.kind === 'command' ? Terminal : activity.kind === 'permission' ? ShieldAlert : FileText;

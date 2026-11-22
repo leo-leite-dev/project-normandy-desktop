@@ -74,10 +74,17 @@ it('valida e ordena a lista da galeria previews-ui sem aceitar caminhos externos
   const newImage = { filename: 'new.webp', relativePath: 'previews-ui/section/new.webp', mime: 'image/webp', size: 64, modifiedAt: 1_800_000_000_000 };
   expect(parseProjectPreviewsUiListing({ directory: 'C:/repo/previews-ui', exists: true, images: [oldImage, newImage], warnings: [] }).images)
     .toEqual([newImage, oldImage]);
+  expect(parseProjectPreviewsUiListing({ directory: 'Biblioteca global', exists: true, images: [
+    { ...oldImage, relativePath: 'global-screenshots/old.png' },
+    { ...newImage, filename: 'manual.png', relativePath: '.normandy/screenshots/manual/manual.png' },
+  ], warnings: [] }).images).toHaveLength(2);
   expect(parseProjectPreviewsUiListing({ directory: 'C:/repo/previews-ui', exists: false, images: [], warnings: [] }))
     .toMatchObject({ exists: false, images: [] });
   expect(() => parseProjectPreviewsUiListing({ directory: 'C:/repo/previews-ui', exists: true, images: [{ ...oldImage, relativePath: 'C:/outside/old.png' }], warnings: [] })).toThrow(/screenshot/);
   expect(() => parseProjectPreviewsUiListing({ directory: 'C:/repo/previews-ui', exists: true, images: [{ ...oldImage, filename: '../old.png' }], warnings: [] })).toThrow(/screenshot/);
+  expect(() => parseProjectPreviewsUiListing({ directory: 'Biblioteca global', exists: true, images: [
+    { ...oldImage, relativePath: 'global-screenshots/../outside.png' },
+  ], warnings: [] })).toThrow(/screenshot/);
 });
 
 it('encaminha listagem, leitura versionada e abertura da pasta da worktree ativa', async () => {

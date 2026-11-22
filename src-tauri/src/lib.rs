@@ -11184,6 +11184,7 @@ pub fn run() {
             project_environment::project_previews_ui_open_folder,
             project_environment::project_screenshots_list,
             project_environment::project_screenshot_capture,
+            project_environment::project_screenshot_capture_manual,
             project_environment::project_screenshot_compare,
             project_environment::project_dev_scripts,
             project_environment::project_localhost_candidates,

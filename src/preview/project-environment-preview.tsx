@@ -29,7 +29,10 @@ const fixtures: Record<string, unknown> = {
     packageManager: 'pnpm',
     scripts: [{ name: 'dev', packageManager: 'pnpm', packageDirectory: repositoryRoot }],
   },
-  project_localhost_candidates: [{ url: 'http://127.0.0.1:4173/', port: 4173, httpStatus: 200, verifiedForWorktree: false }],
+  project_localhost_candidates: [
+    { url: 'http://127.0.0.1:5173/', port: 5173, httpStatus: 200, verifiedForWorktree: true },
+    { url: 'http://127.0.0.1:4173/', port: 4173, httpStatus: 200, verifiedForWorktree: false },
+  ],
   project_dev_server_status: {
     state: 'running', url: 'http://localhost:5173', worktreePath: repositoryRoot,
     scriptName: 'dev', verifiedForWorktree: true, httpStatus: 200, error: null,

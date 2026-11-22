@@ -9,6 +9,8 @@ const state = {
   completions: 0,
   activeRequests: 0,
   peakActiveRequests: 0,
+  failuresQueued: 0,
+  lastFailure: null,
   terminalResponses: 0,
   delays: [],
   openResponses: new Set(),
@@ -207,6 +209,22 @@ const server = createServer(async (request, response) => {
     sendJson(response, 200, { queued: state.delays.length });
     return;
   }
+  if (request.method === 'POST' && url.pathname === '/__control/fail-next') {
+    const body = await readJson(request).catch(() => null);
+    if (!body || !Number.isSafeInteger(body.count) || body.count < 1 || body.count > 5) {
+      sendJson(response, 400, { error: 'count must be an integer from 1 through 5' });
+      return;
+    }
+    state.failuresQueued += body.count;
+    sendJson(response, 200, { queued: state.failuresQueued });
+    return;
+  }
+  if (request.method === 'POST' && url.pathname === '/__control/clear-failures') {
+    const cleared = state.failuresQueued;
+    state.failuresQueued = 0;
+    sendJson(response, 200, { cleared });
+    return;
+  }
   if (request.method === 'GET' && url.pathname === '/v1/models') {
     sendJson(response, 200, {
       object: 'list',
@@ -222,6 +240,13 @@ const server = createServer(async (request, response) => {
     if (!body) {
       state.activeRequests -= 1;
       sendJson(response, 400, { error: { message: 'invalid request body' } });
+      return;
+    }
+    if (state.failuresQueued > 0) {
+      state.failuresQueued -= 1;
+      state.lastFailure = 'fixture provider failure requested by the isolated Phase 3 test';
+      state.activeRequests -= 1;
+      sendJson(response, 400, { error: { message: 'PHASE3_FIXTURE_FAILURE' } });
       return;
     }
     await sendStream(response, body).catch(() => undefined);

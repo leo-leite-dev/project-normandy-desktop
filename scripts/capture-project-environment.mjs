@@ -6,7 +6,7 @@ import { setTimeout as delay } from 'node:timers/promises';
 import { chromium } from 'playwright';
 
 const root = resolve(dirname(fileURLToPath(import.meta.url)), '..');
-const screenshots = join(root, 'screenshots');
+const screenshots = join(root, 'screenshots', 'project-environment');
 const edge = join(process.env['ProgramFiles(x86)'] ?? 'C:\\Program Files (x86)', 'Microsoft', 'Edge', 'Application', 'msedge.exe');
 const port = '1433';
 const origin = `http://127.0.0.1:${port}`;
@@ -37,11 +37,9 @@ try {
   await page.goto(`${origin}/preview-project-environment.html`, { waitUntil: 'networkidle' });
   await page.getByRole('region', { name: 'Ambiente do Projeto' }).waitFor();
   await page.getByText('Em execução · worktree verificada').waitFor();
-  await page.getByRole('region', { name: 'Ambiente do Projeto' }).screenshot({ path: join(screenshots, 'normandy-ambiente-projeto-desktop.png'), animations: 'disabled' });
-  await page.screenshot({ path: join(screenshots, 'normandy-ambiente-projeto-desktop-completo.png'), fullPage: true, animations: 'disabled' });
-
+  await page.getByRole('region', { name: 'Ambiente do Projeto' }).screenshot({ path: join(screenshots, 'desktop-final.png'), animations: 'disabled' });
   await page.setViewportSize({ width: 430, height: 900 });
-  await page.screenshot({ path: join(screenshots, 'normandy-ambiente-projeto-retrato.png'), fullPage: true, animations: 'disabled' });
+  await page.screenshot({ path: join(screenshots, 'mobile-final.png'), fullPage: true, animations: 'disabled' });
 
   if (errors.length) throw new Error(`Erros JavaScript na prévia: ${errors.join(' | ')}`);
   console.log('Capturas do painel Ambiente do Projeto criadas em screenshots/ (prévia web com dados fixados, sem operações Tauri reais).');

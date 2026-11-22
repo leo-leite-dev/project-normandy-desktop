@@ -2,9 +2,11 @@
 import { cleanup, fireEvent, render, screen, waitFor } from '@testing-library/react';
 import { afterEach, describe, expect, it, vi } from 'vitest';
 import { ActivityPanel, ActivityTaskLabelContext } from './ActivityPanel';
-import { WorkspaceSectionContext } from './WorkspaceSectionContext';
+import { TaskOperationNavigationContext, WorkspaceSectionContext } from './WorkspaceSectionContext';
 import type { SessionActivity, SessionExecutionStatus } from '../types';
+import type { OperationReference } from '../services/workspace-state';
 import { taskConclusionsFromHistory } from '../services/task-conclusions';
+import { ACTIVITY_STREAM_RECONNECT_EVENT, type ActivityStreamReconnectRequest } from '../services/opencode';
 
 const pendingPermission: SessionActivity = {
   id: 'permission:per_fixture',
@@ -35,13 +37,42 @@ describe('painel de atividades reais', () => {
 
   function dashboardPanel(sessionId: string, activities: SessionActivity[], status: SessionExecutionStatus) {
     return <WorkspaceSectionContext.Provider value={chatWorkspaceContext}>
+      <TaskOperationNavigationContext.Provider value={{ operations: [], selectedOperationId: null, onSelectOperation: vi.fn() }}>
       <div className="workspace workspace--dashboard">
         <ActivityPanel activities={activities} conclusions={[]} status={status} activeSessionId={sessionId}
           permissionBusyId={null} onPermissionResponse={vi.fn()} connection="connected"
           streamConnection="connected" lastEvent={null} technicalError={null} />
       </div>
+      </TaskOperationNavigationContext.Provider>
     </WorkspaceSectionContext.Provider>;
   }
+
+  it('shows one selectable work tab per active operation beside Logs / Terminal', () => {
+    const first: OperationReference = {
+      operationId: 'operation-a', instanceId: 'instance-a', kind: 'chat', requestId: 'request-a',
+      projectId: 'project-a', worktreeId: 'tree-a', sessionId: 'session-a', instance: 'project', directory: 'C:\\Projects\\A',
+      providerId: null, modelId: null, variant: null, agentId: null, status: 'running', monitoringReady: true,
+      progress: null, lastEventTimestamp: null, startedAt: 1, finishedAt: null, error: null, result: null,
+    };
+    const second: OperationReference = {
+      ...first, operationId: 'operation-b', projectId: 'project-b', worktreeId: 'tree-b', sessionId: 'session-b',
+      directory: 'C:\\Projects\\B', startedAt: 2,
+    };
+    const onSelectOperation = vi.fn();
+    render(<WorkspaceSectionContext.Provider value={chatWorkspaceContext}>
+      <TaskOperationNavigationContext.Provider value={{ operations: [first, second], selectedOperationId: 'operation-a', onSelectOperation }}>
+        <ActivityPanel activities={[]} conclusions={[]} status="running" activeSessionId="session-a" permissionBusyId={null}
+          onPermissionResponse={vi.fn()} connection="connected" streamConnection="connected" lastEvent={null} technicalError={null} />
+      </TaskOperationNavigationContext.Provider>
+    </WorkspaceSectionContext.Provider>);
+
+    const tabs = screen.getAllByRole('tab');
+    expect(tabs).toHaveLength(2);
+    expect(tabs[0]?.getAttribute('aria-selected')).toBe('true');
+    expect(tabs[1]?.getAttribute('aria-selected')).toBe('false');
+    fireEvent.click(tabs[1]!);
+    expect(onSelectOperation).toHaveBeenCalledWith('operation-b');
+  });
 
   it('recolhe só a apresentação, mantém o estado atual e recebe atualizações ao trocar de sessão', () => {
     const nextActivity: SessionActivity = {
@@ -270,6 +301,25 @@ describe('painel de atividades reais', () => {
     fireEvent.click(screen.getByRole('button', { name: /Reconectar/ }));
     expect((await screen.findByRole('alert')).textContent).toContain('O fluxo não conectou dentro do prazo.');
     expect(onReconnect).toHaveBeenCalledTimes(1);
+  });
+
+  it('encaminha a reconexão SSE pelo evento da janela quando não há callback injetado', async () => {
+    let requestedSessionId: string | null = null;
+    const listener = (event: Event) => {
+      const request = (event as CustomEvent<ActivityStreamReconnectRequest>).detail;
+      requestedSessionId = request.sessionId;
+      event.preventDefault();
+      request.complete();
+    };
+    window.addEventListener(ACTIVITY_STREAM_RECONNECT_EVENT, listener);
+    try {
+      render(<ActivityPanel activities={[]} conclusions={[]} status="running" activeSessionId="ses_fixture" permissionBusyId={null} onPermissionResponse={vi.fn()} connection="connected" streamConnection="reconnecting" lastEvent={null} technicalError={null} />);
+      fireEvent.click(screen.getByRole('button', { name: /Reconectar/ }));
+      await waitFor(() => expect(requestedSessionId).toBe('ses_fixture'));
+      await waitFor(() => expect(screen.queryByRole('alert')).toBeNull());
+    } finally {
+      window.removeEventListener(ACTIVITY_STREAM_RECONNECT_EVENT, listener);
+    }
   });
 
   it('atualiza para concluído sem remontar o painel quando chegam eventos terminais', () => {

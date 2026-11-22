@@ -1,6 +1,11 @@
 import { describe, expect, it } from 'vitest';
-import realPaintPlanText from '../../references/normandy-5b-ai-paint/staging/run-21-plan-geometry-binding/input/paint-plan-output.json?raw';
-import v3ProtectionCsv from '../../references/normandy-5b-ai-paint/staging/run-01-protection-refinement/masks/5b11-face-protection-decisions.csv?raw';
+const originalFixtures = import.meta.glob<string>([
+  '/references/normandy-5b-ai-paint/staging/run-21-plan-geometry-binding/input/paint-plan-output.json',
+  '/references/normandy-5b-ai-paint/staging/run-01-protection-refinement/masks/5b11-face-protection-decisions.csv',
+], { eager: true, query: '?raw', import: 'default' });
+const realPaintPlanText = originalFixtures['/references/normandy-5b-ai-paint/staging/run-21-plan-geometry-binding/input/paint-plan-output.json'] ?? null;
+const v3ProtectionCsv = originalFixtures['/references/normandy-5b-ai-paint/staging/run-01-protection-refinement/masks/5b11-face-protection-decisions.csv'] ?? null;
+const planFixtureIt = realPaintPlanText === null ? it.skip : it;
 import {
   bindPaintPlanComponentToFaces, parseStudio3DFaceProtectionCsv, parseValidatedPaintPlan, PAINT_FACE_STATE,
   visiblePaintFaceIds, visiblePaintFaceLayers,
@@ -17,7 +22,8 @@ const v3DecisionCsv = [
 ].join('\n');
 
 describe('vínculo genérico do plano às decisões por face', () => {
-  it('associa componentId à semântica explícita, mantém UNKNOWN/proteções e exige confirmação para UNCERTAIN', () => {
+  planFixtureIt('associa componentId à semântica explícita, mantém UNKNOWN/proteções e exige confirmação para UNCERTAIN', () => {
+    if (realPaintPlanText === null) return;
     const plan = parseValidatedPaintPlan(realPaintPlanText);
     const evidence = parseStudio3DFaceProtectionCsv(v3DecisionCsv, v3Sha256, detectorSha256);
     const binding = bindPaintPlanComponentToFaces(plan, 'motor', 'ENGINE_EXPOSED', {
@@ -42,7 +48,8 @@ describe('vínculo genérico do plano às decisões por face', () => {
     expect(binding.headlightProtection.candidateFaceIds).not.toContain(999);
   });
 
-  it('recusa aplicar as mesmas decisões a outro SHA/GLB', () => {
+  planFixtureIt('recusa aplicar as mesmas decisões a outro SHA/GLB', () => {
+    if (realPaintPlanText === null) return;
     const plan = parseValidatedPaintPlan(realPaintPlanText);
     const evidence = parseStudio3DFaceProtectionCsv(v3DecisionCsv, v3Sha256, detectorSha256);
     expect(() => bindPaintPlanComponentToFaces(plan, 'motor', 'ENGINE_EXPOSED', {
@@ -55,7 +62,8 @@ describe('vínculo genérico do plano às decisões por face', () => {
     }, evidence)).toThrow('não têm o mesmo SHA-256');
   });
 
-  it('mapeia IDs globais do detector para malhas distintas sem coordenadas específicas', () => {
+  planFixtureIt('mapeia IDs globais do detector para malhas distintas sem coordenadas específicas', () => {
+    if (realPaintPlanText === null) return;
     const plan = parseValidatedPaintPlan(realPaintPlanText);
     const csv = [
       'face_id,component,confidence_vote_share,visible_pixels,protection_reason_bits,protection_reasons',
@@ -99,7 +107,8 @@ describe('vínculo genérico do plano às decisões por face', () => {
     expect(layerToggles).toEqual(originalToggles);
   });
 
-  it('não inventa um componentId ou uma localização semântica ausente', () => {
+  planFixtureIt('não inventa um componentId ou uma localização semântica ausente', () => {
+    if (realPaintPlanText === null) return;
     const plan = parseValidatedPaintPlan(realPaintPlanText);
     const evidence = parseStudio3DFaceProtectionCsv(v3DecisionCsv, v3Sha256, detectorSha256);
     const target = { libraryItemId: '0fb41241-6126-4472-a064-30d3893b5892', itemName: 'Carro Axel Ryder', version: 3, assetId: v3Sha256, sha256: v3Sha256, meshFaceCounts: [4] };
@@ -109,7 +118,8 @@ describe('vínculo genérico do plano às decisões por face', () => {
       .toThrow('não possui faces candidatas');
   });
 
-  it('vincula o motor aos IDs detector existentes da V3 e mantém candidatos de farol protegidos', () => {
+  it.skipIf(realPaintPlanText === null || v3ProtectionCsv === null)('vincula o motor aos IDs detector existentes da V3 e mantém candidatos de farol protegidos', () => {
+    if (realPaintPlanText === null || v3ProtectionCsv === null) return;
     const plan = parseValidatedPaintPlan(realPaintPlanText);
     const evidence = parseStudio3DFaceProtectionCsv(v3ProtectionCsv, v3Sha256, detectorSha256);
     const binding = bindPaintPlanComponentToFaces(plan, 'motor', 'ENGINE_EXPOSED', {

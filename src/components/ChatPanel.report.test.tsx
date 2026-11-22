@@ -14,7 +14,8 @@ vi.mock('@tauri-apps/plugin-opener', () => ({ openUrl: openUrlMock }));
 vi.mock('@tauri-apps/plugin-clipboard-manager', () => ({ writeText: writeTextMock }));
 
 import { ChatPanel } from './ChatPanel';
-import { workspaceStateStore } from '../services/workspace-state';
+import { WorkspaceSectionContext } from './WorkspaceSectionContext';
+import { workspaceStateStore, type OperationReference, type WorkspaceContext } from '../services/workspace-state';
 import type { ChatMessage, SessionActivity } from '../types';
 import type { OpenCodePendingForm } from '../services/opencode-forms';
 
@@ -144,6 +145,44 @@ describe('denúncia de resposta de IA', () => {
     await user.click(screen.getByRole('button', { name: 'Cancelar execução' }));
     expect(onCancel).toHaveBeenCalledOnce();
     expect(screen.getAllByText('Executando ferramenta').length).toBeGreaterThan(0);
+  });
+
+  it('recalcula o workspace após hidratação e mostra cancelar para a sessão ativa', async () => {
+    const onCancel = vi.fn().mockResolvedValue(undefined);
+    const user = userEvent.setup();
+    const projectA: WorkspaceContext = {
+      instance: 'project', projectId: 'project-a', worktreeId: 'worktree-a', directory: 'C:/repo-a',
+    };
+    const projectB: WorkspaceContext = {
+      instance: 'project', projectId: 'project-b', worktreeId: 'worktree-b', directory: 'C:/repo-b',
+    };
+    const operationB: OperationReference = {
+      operationId: 'operation-b', instanceId: 'instance-b', kind: 'chat', requestId: 'request-b',
+      projectId: projectB.projectId, worktreeId: projectB.worktreeId, sessionId: 'session-b',
+      instance: 'project', directory: projectB.directory, providerId: null, modelId: null, variant: null,
+      agentId: null, status: 'running', monitoringReady: true, progress: null, lastEventTimestamp: null,
+      startedAt: 1, finishedAt: null, error: null, result: null,
+    };
+    const sectionContext = {
+      section: 'chat' as const, mirror: null, portraitUrl: null, mirrorLoading: false, mirrorError: null,
+      personalConnection: 'disconnected' as const, navigate: vi.fn(), refreshMirror: vi.fn(), openMirrorControls: vi.fn(),
+    };
+    const props = {
+      ...panelProps, messages: [], sending: false, canCancel: false, onCancel,
+      activeSessionId: 'session-a', assetDirectory: projectA.directory,
+    };
+    const view = render(<WorkspaceSectionContext.Provider value={sectionContext}><ChatPanel {...props} /></WorkspaceSectionContext.Provider>);
+
+    workspaceStateStore.patchSession(projectA, 'session-a', {
+      sending: true, canCancel: true, executionStatus: 'running',
+    });
+    workspaceStateStore.upsertOperation(projectB, operationB);
+    view.rerender(<WorkspaceSectionContext.Provider value={{ ...sectionContext, workspaceContext: projectA }}><ChatPanel {...props} /></WorkspaceSectionContext.Provider>);
+
+    const cancel = screen.getByRole('button', { name: 'Cancelar execução' });
+    expect((cancel as HTMLButtonElement).disabled).toBe(false);
+    await user.click(cancel);
+    expect(onCancel).toHaveBeenCalledOnce();
   });
 
   it('mostra o indicador animado e a última ação observável da ferramenta no chat', () => {

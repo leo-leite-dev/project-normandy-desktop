@@ -106,6 +106,7 @@ it('exibe candidates localhost sem marcar associação e só abre URL loopback a
   vi.spyOn(window, 'confirm').mockReturnValue(true);
   render(<ProjectEnvironmentSection activeDirectory="C:/repo" nativeAvailable onRepositoryRootChanged={vi.fn()} />);
   expect(await screen.findByRole('button', { name: /127\.0\.0\.1:49821/ })).toBeTruthy();
+  expect(screen.getByText(/Outros frontends locais — origem fora desta worktree ou não identificada/)).toBeTruthy();
   expect((screen.getByRole('button', { name: 'Iniciar servidor' }) as HTMLButtonElement).disabled).toBe(false);
   fireEvent.click(screen.getByRole('button', { name: 'Iniciar servidor' }));
   await waitFor(() => expect(invokeMock).toHaveBeenCalledWith('project_dev_server_start', expect.objectContaining({ directory: 'C:/repo', scriptName: 'dev' })));
@@ -209,7 +210,9 @@ it('mantém a URL localhost conectada manualmente diante das atualizações do s
   expect(projectLocalhostSelectionFor('C:/repo')?.url).toBe(manual.url);
 
   fireEvent.click(screen.getByRole('button', { name: 'Atualizar Ambiente do Projeto' }));
-  await waitFor(() => expect(invokeMock).toHaveBeenCalledWith('project_dev_server_status', { directory: 'C:/repo' }));
+  await waitFor(() => expect(invokeMock).toHaveBeenCalledWith('project_dev_server_status', {
+    directory: 'C:/repo', excludeUrl: window.location.origin,
+  }));
   await waitFor(() => expect(urlField.value).toBe(manual.url));
   expect(screen.getByText(/Conectado · origem não verificada/)).toBeTruthy();
   expect(screen.getByText(/Selecionado manualmente · Conectado.*:3000/)).toBeTruthy();
@@ -277,6 +280,36 @@ it('restaura e revalida a conexão manual localhost depois de recriar o renderer
   expect(await screen.findByText(/Selecionado manualmente · Conectado.*:3000/)).toBeTruthy();
   expect(invokeMock).toHaveBeenCalledWith('project_localhost_connect', { directory: 'C:/repo', url: storedUrl });
   expect(projectLocalhostSelectionFor('C:/repo')?.url).toBe(storedUrl);
+});
+
+it('descarta uma seleção salva inválida e restaura o único frontend confirmado da worktree', async () => {
+  const staleUrl = 'http://127.0.0.1:4096/';
+  const frontendUrl = 'http://127.0.0.1:5173/';
+  const activeFrontend = {
+    state: 'connected', url: frontendUrl, worktreePath: 'C:/repo', scriptName: null,
+    verifiedForWorktree: true, httpStatus: 200, error: null,
+  };
+  localStorage.setItem('normandy:localhost-selection:c:\\repo', staleUrl);
+  invokeMock.mockImplementation(async (command: string) => {
+    if (command === 'project_worktrees') return { repositoryRoot: 'C:/repo', selectedDirectory: 'C:/repo', projectRelativePath: '', worktrees: [mainWorktree] };
+    if (command === 'project_dev_scripts') return { packageDirectory: 'C:/repo', packageManager: 'npm', scripts: [] };
+    if (command === 'project_localhost_candidates') return [{
+      url: frontendUrl, port: 5173, httpStatus: 200, verifiedForWorktree: true,
+    }];
+    if (command === 'project_dev_server_status') return activeFrontend;
+    if (command === 'project_localhost_connect') throw 'A porta respondeu como API/backend';
+    throw new Error(`unexpected command ${command}`);
+  });
+
+  render(<ProjectEnvironmentSection activeDirectory="C:/repo" nativeAvailable onRepositoryRootChanged={vi.fn()} />);
+
+  expect(await screen.findByDisplayValue(frontendUrl)).toBeTruthy();
+  expect(await screen.findByText(/conexão localhost antiga foi descartada; retomado o frontend confirmado/)).toBeTruthy();
+  expect(screen.getByText(/Frontend detectado na worktree · Conectado · worktree verificada · :5173/)).toBeTruthy();
+  expect(projectLocalhostSelectionFor('C:/repo')).toBeNull();
+  expect(projectLocalhostDraftFor('C:/repo')).toBeNull();
+  expect(localStorage.getItem('normandy:localhost-selection:c:\\repo')).toBeNull();
+  expect(invokeMock).toHaveBeenCalledWith('project_localhost_connect', { directory: 'C:/repo', url: staleUrl });
 });
 
 it('bloqueia a finalização enquanto há tarefa ou prévia ativa', async () => {

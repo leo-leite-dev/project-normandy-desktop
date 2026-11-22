@@ -2,6 +2,35 @@ import type { ManualTaskCompletion, OpenCodeRuntimeEvent, SessionActivity, TaskC
 import { settleTaskProgress, taskProgressFromEvents } from './task-progress';
 
 const outcomes = new Set(['succeeded', 'failed', 'interrupted']);
+const visualFilePattern = /\.(?:css|scss|sass|less|styl|html?|vue|svelte|astro|mdx|svg|png|jpe?g|webp|gif|avif|bmp|tiff?|tga|dds|exr|hdr|ktx2?|basis|psd|ase(?:prite)?|woff2?|ttf|otf|qml|xaml|axaml|razor|glb|gltf|obj|fbx|blend|dae|stl|3ds|ply|usd|usdz|abc|mtl|ma|mb|unity|unitypackage|tscn|scn|scene|prefab|rbxlx?|rbxmx?|map|world|level|umap|bvh|anim|anims|vmd|vpd|smd|vta|dmx|anm|xaf|xsm|shader|glsl|vert|frag|hlsl|usf|ush|cginc)$/i;
+const appearanceCodePattern = /\.(?:ts|tsx|js|jsx|mjs|cjs|lua|cs|gd|py|rs|java|kt|swift|c|cc|cpp|h|hh|hpp|go)$/i;
+const appearanceCodeDirectory = /(?:^|\/)(?:app|ui|interface|hud|menus?|components?|pages?|routes?|views?|screens?|widgets?|layouts?|frontend|front-end|presentation|visuals?|appearance|renderers?)(?:\/|$)/i;
+const technicalCodeDirectory = /(?:^|\/)(?:api|services?|server|scripts?|infrastructure|generated|types?|config)(?:\/|$)/i;
+const uiEntryPoint = /(?:^|\/)(?:app|index|main|layout|page|routes?)\.(?:tsx|jsx|vue|svelte|astro)$/i;
+const visualConfigPattern = /(?:^|\/)(?:theme|tokens|design-tokens|tailwind\.config)\.(?:json|js|ts|cjs|mjs)$/i;
+const scenarioDataPathPattern = /(?:^|\/)(?:scenes?|levels?|maps?|worlds?|environments?|scenarios?|stages?)\/.*\.(?:json|ya?ml|xml|toml)$/i;
+const visualResourcePathPattern = /(?:^|\/)(?:materials?|meshes?|models?|textures?|animations?|scenes?)\/.*\.(?:mat|tres|uasset)$/i;
+
+export function taskChangeRequiresVisualCapture(value: unknown): boolean {
+  if (!isRecord(value) || !Array.isArray(value['changes'])
+    || (value['captureStatus'] !== undefined && value['captureStatus'] !== 'captured')) return false;
+  return (value['changes'] as unknown[]).some((item) => {
+    if (!isRecord(item)) return false;
+    const paths = [item['path'], item['previousPath']].filter((path): path is string => typeof path === 'string');
+    return paths.some((path) => {
+      const normalized = path.replaceAll('\\', '/');
+      const filename = normalized.split('/').at(-1) ?? '';
+      if (/\.(?:test|spec)\.[^.]+$/i.test(filename) || /(?:^|\/)(?:__tests__|test|tests)(?:\/|$)/i.test(normalized)) return false;
+      if (/\.(?:js|jsx|ts|tsx|mjs|cjs|css|scss)\.map$/i.test(filename)) return false;
+      if (visualFilePattern.test(filename)) return true;
+      if (scenarioDataPathPattern.test(normalized)) return true;
+      if (visualResourcePathPattern.test(normalized)) return true;
+      if (visualConfigPattern.test(normalized)) return true;
+      return appearanceCodePattern.test(filename) && !technicalCodeDirectory.test(normalized)
+        && (appearanceCodeDirectory.test(normalized) || uiEntryPoint.test(normalized));
+    });
+  });
+}
 
 export function taskConclusionsFromHistory(
   messages: readonly unknown[],

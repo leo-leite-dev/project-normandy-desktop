@@ -16,7 +16,7 @@
 - O workspace padrão é este repositório. Quando o usuário identificar ou autorizar explicitamente um projeto ou worktree dentro de `C:\Users\Sille\Desktop\Projetos\`, trabalhe diretamente nesse alvo sem exigir troca de workspace. Essa autorização vale somente para o projeto/worktree e as operações indicadas; não autoriza projetos vizinhos ou outras worktrees.
 - Antes de operar em um alvo externo, normalize o caminho, identifique sua raiz e worktree ativa, leia o `AGENTS.md` da raiz e todos os `AGENTS.md` ancestrais e das subpastas que serão alteradas. Respeite as instruções do projeto alvo. Não edite esses arquivos de instrução sem autorização explícita.
 - Use caminhos absolutos do alvo e confirme que cada destino continua dentro da raiz autorizada. Não use `..`, links simbólicos ou caminhos indiretos para acessar outra pasta/projeto.
-- As permissões locais do OpenCode autorizam acesso externo somente sob `C:\Users\Sille\Desktop\Projetos\`; essa fronteira técnica não significa autorização para modificar todos os projetos ali existentes.
+- As permissões locais do OpenCode autorizam acesso externo sob `C:\Users\Sille\Desktop\Projetos\` e, como exceção única, em `D:\Projetos\Games\Gta Cassino\openrp-original` e seus descendentes. A exceção não inclui `D:\Projetos\Games`, `Gta Cassino` nem projetos vizinhos, e não significa autorização para modificar todos os projetos acessíveis.
 - Não faça **commit, push, publicação, deploy, envio à Microsoft Store, criação/instalação de releases, MSIX ou NSIS** sem autorização explícita para a operação correspondente.
 - A autorização para implementar e testar localmente **não** autoriza lançamento, migração, alteração de credenciais ou consumo de inferência paga.
 - Preserve dados, sessões, históricos, projetos vinculados, configurações e mecanismos de autenticação existentes. Nunca apague ou reinicialize dados para “resolver” um bug sem autorização específica.
@@ -168,3 +168,22 @@ Ao concluir uma tarefa, apresente de maneira objetiva:
 - **Próximos passos:** somente ações úteis, com indicação explícita do que requer autorização.
 
 **Regra final:** qualidade comprovável, segurança, código sustentável e respeito às decisões do usuário têm prioridade sobre velocidade, aparência de conclusão ou excesso de funcionalidades.
+
+## 13. Memória técnica viva do projeto
+
+- Consulte [`docs/NORMANDY_CONTEXTO_GERAL.md`](docs/NORMANDY_CONTEXTO_GERAL.md) antes de iniciar tarefas relevantes; valide branch, commit e estado atual, pois a memória pode ficar desatualizada.
+- Após implementações, correções e decisões importantes, atualize somente as seções afetadas, registrando evidências, limitações, pendências, roadmap específico e origem/integração de branch ou worktree.
+- Preserve o histórico técnico e os roadmaps específicos. Não declare funcionalidades concluídas sem evidências e não apresente recursos que existem apenas em branches/worktrees como integrados à `main`.
+
+## 14. Padrão permanente de eficiência e precisão
+
+Estas regras aplicam-se a **todas as tarefas e sessões de desenvolvimento do Normandy Desktop**, em conjunto com as demais instruções. Regras específicas do projeto ou da solicitação continuam valendo; esta seção não as substitui nem amplia o escopo autorizado.
+
+- Investigue somente arquivos, contratos e módulos diretamente relevantes à solicitação; amplie o escopo apenas quando evidências concretas exigirem.
+- Evite varreduras completas do repositório, leituras repetidas, análises duplicadas e operações ou ferramentas sem relação clara com a decisão ou validação necessária.
+- Reutilize informações confiáveis já conhecidas sobre arquitetura, contratos e validações recentes; confira novamente apenas o que puder ter mudado ou for decisivo para a tarefa atual.
+- Prefira a menor correção segura, funcional e compatível que atenda ao pedido. Não faça refatorações, alterações colaterais ou funcionalidades não solicitadas.
+- Valide primeiro com testes direcionados aos módulos alterados; amplie a cobertura somente quando risco, dependências ou falhas observadas justificarem.
+- Não execute builds completos por rotina. Faça build apenas quando houver impacto de compilação, empacotamento, configuração, integração ou quando for expressamente solicitado e proporcional.
+- Se a investigação deixar de produzir evidências úteis, repetir os mesmos resultados ou bloquear o avanço, interrompa-a, resuma o que foi comprovado e reconsidere a abordagem antes de continuar.
+- Eficiência nunca reduz segurança, qualidade ou compatibilidade: mantenha validações de fronteira, permissões, dados, regressões e contratos proporcionais ao risco real da mudança.

@@ -19,6 +19,8 @@
     "capture:project-environment": "node scripts/capture-project-environment.mjs",
     "tauri": "tauri",
     "tauri:dev": "tauri dev --config src-tauri/tauri.dev.conf.json",
+    "tauri:qa": "node scripts/tauri-qa.mjs",
+    "tauri:connection-qa": "node scripts/tauri-qa.mjs src-tauri/tauri.connection-qa.conf.json 1451 9342",
     "tauri:desktop2": "tauri build --config src-tauri/tauri.desktop2.conf.json --bundles nsis",
     "tauri:target-report": "node scripts/report-tauri-targets.mjs",
     "pack:msix": "node scripts/package-msix.mjs",

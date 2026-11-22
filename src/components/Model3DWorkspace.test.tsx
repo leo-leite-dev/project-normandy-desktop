@@ -16,6 +16,7 @@ vi.mock('./Studio3DModelThumbnail', () => ({ Studio3DModelThumbnail: () => <span
 
 import { Model3DWorkspace } from './Model3DWorkspace';
 import { createStudio3DItem, linkStudio3DModelFile, linkStudio3DReference, listStudio3DItems } from '../services/studio3d-library';
+import { paintPlanExperimentArtifactsAvailableLocally } from '../services/paint-plan-experiment';
 import type { ProjectAsset, Studio3DMultiviewInputRequest } from '../types';
 
 const projectId = 'f'.repeat(64);
@@ -75,7 +76,7 @@ describe('fluxo base do Estúdio 3D', () => {
         modelsDirectory: 'C:/Local/Normandy/studio3d/engines/trellis/versions/q4/models', version: null, backend: null,
         gpuTarget: null, weightsRevision: null, quantization: null, verifiedFiles: 0, totalFiles: 13, configuration: null,
       };
-      if (command === 'personal_assets_list') return storedAssets;
+      if (command === 'personal_assets_list') return [...storedAssets];
       if (command === 'studio3d_multiview_preflight' && args?.request) return multiviewPreflight(args.request);
       if (command === 'personal_asset_import' && args?.attachment) {
         const assetId = args.attachment.filename === 'reference.png' ? 'a'.repeat(64) : modelAssetId;
@@ -160,6 +161,16 @@ describe('fluxo base do Estúdio 3D', () => {
       selectedVariantConfigured
     />);
 
+    if (!paintPlanExperimentArtifactsAvailableLocally()) {
+      const runButton = await screen.findByRole('button', { name: 'Criar sessão dedicada e interpretar' });
+      fireEvent.click(runButton);
+
+      expect(await screen.findByText(/artefatos originais do experimento 5B\.2\.1C estão ausentes ou inválidos/)).toBeTruthy();
+      expect(invokeMock).not.toHaveBeenCalledWith('opencode_personal_create_session', expect.anything());
+      expect(invokeMock).not.toHaveBeenCalledWith('opencode_personal_send', expect.anything());
+      return;
+    }
+
     const runButton = await screen.findByRole('button', { name: 'Criar sessão dedicada e interpretar' });
     fireEvent.click(runButton);
 
@@ -215,7 +226,7 @@ describe('fluxo base do Estúdio 3D', () => {
       if (command === 'studio3d_trellis_refinement_sources') return [];
       if (command === 'studio3d_trellis_refinement_reviews') return [];
       if (command === 'studio3d_trellis_status') return { status: 'absent', message: 'não configurado', installationDirectory: '', modelsDirectory: '', version: null, backend: null, gpuTarget: null, weightsRevision: null, quantization: null, verifiedFiles: 0, totalFiles: 0, configuration: null };
-      if (command === 'personal_assets_list') return storedAssets;
+       if (command === 'personal_assets_list') return [...storedAssets];
       if (command === 'studio3d_multiview_preflight' && args?.request) return multiviewPreflight(args.request);
       if (command === 'personal_asset_import' && args?.attachment) {
         const imported: ProjectAsset = {
@@ -234,6 +245,7 @@ describe('fluxo base do Estúdio 3D', () => {
     fireEvent.change(screen.getByLabelText('Selecionar imagens de referência 3D'), { target: { files: [file('reference.png', 'image/png', new Uint8Array([0x89, 0x50, 0x4e, 0x47]))] } });
     fireEvent.click(screen.getByRole('button', { name: 'Criar item 3D' }));
     await screen.findAllByText('Cadeira TripoSR');
+    expect(await screen.findByText(/Principal da geração · reference\.png/)).toBeTruthy();
     const generate = await screen.findByRole('button', { name: 'Gerar modelo 3D' });
     await waitFor(() => expect(generate.hasAttribute('disabled')).toBe(false));
     fireEvent.click(generate);
@@ -283,7 +295,7 @@ describe('fluxo base do Estúdio 3D', () => {
           textureFormat: 'WebP', processEnvironment: { GGML_VK_DISABLE_INTEGER_DOT_PRODUCT: '1' },
         },
       };
-      if (command === 'personal_assets_list') return storedAssets;
+      if (command === 'personal_assets_list') return [...storedAssets];
       if (command === 'studio3d_multiview_preflight' && args?.request) return multiviewPreflight(args.request);
       if (command === 'personal_asset_read') {
         return { asset: storedAssets.find((asset) => asset.assetId === args?.assetId), dataUrl: 'data:image/png;base64,AAAA' };
@@ -332,7 +344,7 @@ describe('fluxo base do Estúdio 3D', () => {
     invokeMock.mockImplementation(async (command: string, args?: { attachment?: { filename: string; mime: string; size: number } }) => {
       if (command === 'studio3d_trellis_refinement_sources') return [];
       if (command === 'studio3d_trellis_refinement_reviews') return [];
-      if (command === 'personal_assets_list') return storedAssets;
+      if (command === 'personal_assets_list') return [...storedAssets];
       if (command === 'personal_asset_import' && args?.attachment) {
         const assetId = args.attachment.filename === 'front.png' ? 'a'.repeat(64) : 'd'.repeat(64);
         const imported: ProjectAsset = {
@@ -369,7 +381,7 @@ describe('fluxo base do Estúdio 3D', () => {
     invokeMock.mockImplementation(async (command: string, args?: { attachment?: { filename: string; mime: string; size: number } }) => {
       if (command === 'studio3d_trellis_refinement_sources') return [];
       if (command === 'studio3d_trellis_refinement_reviews') return [];
-      if (command === 'personal_assets_list') return storedAssets;
+      if (command === 'personal_assets_list') return [...storedAssets];
       if (command === 'personal_asset_import' && args?.attachment) {
         const imported: ProjectAsset = {
           assetId: 'a'.repeat(64), profileId: 'personal', projectId, filename: args.attachment.filename,
@@ -471,7 +483,7 @@ describe('fluxo base do Estúdio 3D', () => {
       if (command === 'studio3d_trellis_refinement_sources') return [];
       if (command === 'studio3d_trellis_refinement_reviews') return [];
       if (command === 'studio3d_trellis_status') return { status: 'absent', message: 'não configurado', installationDirectory: '', modelsDirectory: '', version: null, backend: null, gpuTarget: null, weightsRevision: null, quantization: null, verifiedFiles: 0, totalFiles: 0, configuration: null };
-      if (command === 'personal_assets_list') return storedAssets;
+      if (command === 'personal_assets_list') return [...storedAssets];
       if (command === 'studio3d_multiview_preflight' && args?.request) return multiviewPreflight(args.request);
       if (command === 'personal_asset_read') {
         const asset = storedAssets.find((candidate) => candidate.assetId === args?.assetId);
@@ -508,7 +520,7 @@ describe('fluxo base do Estúdio 3D', () => {
     invokeMock.mockImplementation(async (command: string, args?: { assetId?: string }) => {
       if (command === 'studio3d_trellis_refinement_sources') return [];
       if (command === 'studio3d_trellis_refinement_reviews') return [];
-      if (command === 'personal_assets_list') return storedAssets;
+      if (command === 'personal_assets_list') return [...storedAssets];
       if (command === 'personal_asset_read') {
         const asset = storedAssets.find((item) => item.assetId === args?.assetId);
         return { asset, dataUrl: 'data:model/gltf-binary;base64,AAAA' };
@@ -537,7 +549,7 @@ describe('fluxo base do Estúdio 3D', () => {
     invokeMock.mockImplementation(async (command: string, args?: { assetId?: string }) => {
       if (command === 'studio3d_trellis_refinement_sources' || command === 'studio3d_trellis_refinement_reviews') return [];
       if (command === 'studio3d_trellis_status') return { status: 'absent', message: 'não configurado', installationDirectory: '', modelsDirectory: '', version: null, backend: null, gpuTarget: null, weightsRevision: null, quantization: null, verifiedFiles: 0, totalFiles: 0, configuration: null };
-      if (command === 'personal_assets_list') return storedAssets;
+      if (command === 'personal_assets_list') return [...storedAssets];
       if (command === 'personal_asset_read') {
         const asset = storedAssets.find((candidate) => candidate.assetId === args?.assetId);
         return { asset, dataUrl: `data:${asset?.mime};base64,AAAA` };
@@ -568,7 +580,7 @@ describe('fluxo base do Estúdio 3D', () => {
     invokeMock.mockImplementation(async (command: string, args?: { assetId?: string }) => {
       if (command === 'studio3d_trellis_refinement_sources') return [];
       if (command === 'studio3d_trellis_refinement_reviews') return [];
-      if (command === 'personal_assets_list') return storedAssets;
+      if (command === 'personal_assets_list') return [...storedAssets];
       if (command === 'personal_asset_read') {
         const asset = storedAssets.find((candidate) => candidate.assetId === args?.assetId);
         return { asset, dataUrl: `data:${asset?.mime};base64,AAAA` };
@@ -658,7 +670,7 @@ describe('fluxo base do Estúdio 3D', () => {
         reviewState = { ...reviewState, registeredAssetId: String(args?.assetId), registeredItemId: String(args?.itemId), registeredAt: Date.now() };
         return reviewState;
       }
-      if (command === 'personal_assets_list') return storedAssets;
+      if (command === 'personal_assets_list') return [...storedAssets];
       if (command === 'personal_asset_import' && args?.attachment) {
         const attachment = args.attachment as { filename: string; mime: string; size: number };
         const imported: ProjectAsset = {
@@ -741,7 +753,7 @@ describe('fluxo base do Estúdio 3D', () => {
     invokeMock.mockImplementation(async (command: string, args?: Record<string, unknown>) => {
       if (command === 'studio3d_trellis_status') return { status: 'absent', message: 'sem runtime', installationDirectory: '', modelsDirectory: '', version: null, backend: null, gpuTarget: null, weightsRevision: null, quantization: null, verifiedFiles: 0, totalFiles: 0, configuration: null };
       if (command === 'studio3d_trellis_refinement_sources' || command === 'studio3d_trellis_refinement_reviews') return [];
-      if (command === 'personal_assets_list') return storedAssets;
+      if (command === 'personal_assets_list') return [...storedAssets];
       if (command === 'studio3d_visual_hull_generate') {
         const request = args?.request as { operationId: string; references: { assetId: string }[]; evaluationAssetId: string };
         const asset: ProjectAsset = { assetId: resultId, profileId: 'personal', projectId, filename: `visual-hull-${request.operationId}.glb`, mime: 'model/gltf-binary', size: 4096, sha256: resultId, addedAt: 2, available: true, fileAvailable: true, referenceCount: 0, exports: [] };

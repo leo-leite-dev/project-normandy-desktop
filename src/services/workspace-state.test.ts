@@ -139,6 +139,13 @@ describe('WorkspaceStateStore', () => {
     });
     expect(store.get(projectA).sessionStates['session-a']).toMatchObject({ executionStatus: 'running', executionError: null, sending: true });
     expect(store.get(projectA).operations.find((item) => item.operationId === 'operation-a2')?.status).toBe('preparing');
+
+    store.recordRuntimeEvent(projectA, {
+      instance: 'project', directory: projectA.directory, sessionId: 'session-a', eventId: 'uncorrelated-terminal',
+      eventType: 'session.error', activityStatus: 'failed', detail: 'unmatched failure', eventTimestamp: Date.now() + 1,
+    });
+    expect(store.get(projectA).sessionStates['session-a']).toMatchObject({ executionStatus: 'running', executionError: null, sending: true });
+    expect(store.get(projectA).operations.find((item) => item.operationId === 'operation-a2')?.status).toBe('preparing');
   });
 
   it('keeps the personal runtime distinct from every project context', () => {
