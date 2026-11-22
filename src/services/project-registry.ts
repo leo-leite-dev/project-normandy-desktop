@@ -35,8 +35,15 @@ export interface ProjectRegistrySnapshot {
   schemaVersion: number;
   projects: ProjectRecord[];
   openProjectIds: string[];
+  openProjectTabs: ProjectTabRef[];
   selectedProjectId: string | null;
+  selectedWorktreeId: string | null;
   availability: ProjectAvailability[];
+}
+
+export interface ProjectTabRef {
+  projectId: string;
+  worktreeId: string;
 }
 
 export interface ProjectExecutionContext {
@@ -48,14 +55,17 @@ export interface ProjectExecutionContext {
 
 export interface ProjectWindowContext {
   visibleProjectId: string | null;
-  openProjectIds: readonly string[];
+  visibleWorktreeId: string | null;
+  openProjectTabs: readonly ProjectTabRef[];
 }
 
 function validateSnapshot(value: unknown): ProjectRegistrySnapshot {
   if (!value || typeof value !== 'object') throw new Error('O catálogo retornado pela Normandy está inválido.');
   const snapshot = value as Partial<ProjectRegistrySnapshot>;
   if (snapshot.schemaVersion !== 1 || !Array.isArray(snapshot.projects) || !Array.isArray(snapshot.openProjectIds)
-    || !Array.isArray(snapshot.availability) || !(snapshot.selectedProjectId === null || typeof snapshot.selectedProjectId === 'string')) {
+    || !Array.isArray(snapshot.openProjectTabs) || !Array.isArray(snapshot.availability)
+    || !(snapshot.selectedProjectId === null || typeof snapshot.selectedProjectId === 'string')
+    || !(snapshot.selectedWorktreeId === null || typeof snapshot.selectedWorktreeId === 'string')) {
     throw new Error('O catálogo retornado pela Normandy não corresponde à versão suportada.');
   }
   const ids = new Set<string>();
@@ -84,9 +94,27 @@ function validateSnapshot(value: unknown): ProjectRegistrySnapshot {
     }
     ids.add(project.id);
   }
+  const openTabs = new Set<string>();
+  const openTabProjectIds = new Set<string>();
+  for (const tab of snapshot.openProjectTabs) {
+    if (!tab || typeof tab !== 'object') throw new Error('O catálogo contém uma aba de projeto/worktree inválida.');
+    const project = snapshot.projects.find((item) => item.id === tab.projectId);
+    if (typeof tab.projectId !== 'string' || typeof tab.worktreeId !== 'string'
+      || !project?.worktrees.some((worktree) => worktree.id === tab.worktreeId)
+      || openTabs.has(JSON.stringify([tab.projectId, tab.worktreeId]))) {
+      throw new Error('O catálogo contém uma aba de projeto/worktree inválida ou duplicada.');
+    }
+    openTabs.add(JSON.stringify([tab.projectId, tab.worktreeId]));
+    openTabProjectIds.add(tab.projectId);
+  }
   if (new Set(snapshot.openProjectIds).size !== snapshot.openProjectIds.length
     || snapshot.openProjectIds.some((id) => typeof id !== 'string' || !ids.has(id))
-    || (snapshot.selectedProjectId !== null && !snapshot.openProjectIds.includes(snapshot.selectedProjectId))) {
+    || snapshot.openProjectIds.length !== openTabProjectIds.size
+    || snapshot.openProjectIds.some((id) => !openTabProjectIds.has(id))
+    || (snapshot.selectedProjectId !== null && (!snapshot.openProjectIds.includes(snapshot.selectedProjectId)
+      || snapshot.projects.find((project) => project.id === snapshot.selectedProjectId)?.selectedWorktreeId !== snapshot.selectedWorktreeId
+      || !snapshot.openProjectTabs.some((tab) => tab.projectId === snapshot.selectedProjectId && tab.worktreeId === snapshot.selectedWorktreeId)))
+    || (snapshot.selectedProjectId === null && snapshot.selectedWorktreeId !== null)) {
     throw new Error('As abas retornadas pelo catálogo não correspondem aos projetos cadastrados.');
   }
   const availabilityIds = new Set<string>();
@@ -118,9 +146,10 @@ export function legacyProjectDirectoryCandidates(snapshot: ProjectRegistrySnapsh
 export const projectRegistry = {
   get: async () => validateSnapshot(await invoke<unknown>('project_registry_get')),
   register: async (directory: string) => validateSnapshot(await invoke<unknown>('project_registry_register', { directory })),
-  open: async (projectId: string) => validateSnapshot(await invoke<unknown>('project_registry_open', { projectId })),
-  select: async (projectId: string) => validateSnapshot(await invoke<unknown>('project_registry_select', { projectId })),
-  close: async (projectId: string) => validateSnapshot(await invoke<unknown>('project_registry_close', { projectId })),
+  createWorktree: async (projectId: string, baseWorktreeId: string) => validateSnapshot(await invoke<unknown>('project_registry_create_worktree', { projectId, baseWorktreeId })),
+  open: async (projectId: string, worktreeId?: string) => validateSnapshot(await invoke<unknown>('project_registry_open', { projectId, worktreeId })),
+  select: async (projectId: string, worktreeId?: string) => validateSnapshot(await invoke<unknown>('project_registry_select', { projectId, worktreeId })),
+  close: async (projectId: string, worktreeId?: string) => validateSnapshot(await invoke<unknown>('project_registry_close', { projectId, worktreeId })),
   setSession: async (projectId: string, worktreeId: string, sessionId: string | null) => validateSnapshot(await invoke<unknown>('project_registry_set_session', { projectId, worktreeId, sessionId })),
   reassociate: async (projectId: string, directory: string) => validateSnapshot(await invoke<unknown>('project_registry_reassociate', { projectId, directory })),
 };

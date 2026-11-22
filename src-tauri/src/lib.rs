@@ -11140,6 +11140,7 @@ pub fn run() {
         .invoke_handler(tauri::generate_handler![
             project_registry::project_registry_get,
             project_registry::project_registry_register,
+            project_registry::project_registry_create_worktree,
             project_registry::project_registry_open,
             project_registry::project_registry_select,
             project_registry::project_registry_close,

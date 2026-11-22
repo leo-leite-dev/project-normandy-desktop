@@ -42,7 +42,7 @@ import type { VisualPreviewAnalysisRequest } from './services/project-visual-ana
 import { sessionActivityKey } from './services/activity-session';
 import type { OpenCodeFormAnswer, OpenCodePendingForm } from './services/opencode-forms';
 import { visualPreviewMessagesFromHistory } from './services/visual-preview-conversation';
-import { projectRegistry, type ProjectExecutionContext, type ProjectRegistrySnapshot, type ProjectWindowContext } from './services/project-registry';
+import { projectRegistry, type ProjectExecutionContext, type ProjectRecord, type ProjectRegistrySnapshot, type ProjectWindowContext } from './services/project-registry';
 import { emptyWorkspaceSessionState, workspaceContextKey, workspaceSessionKey, workspaceStateStore, type OperationReference, type WorkspaceContext } from './services/workspace-state';
 import { createSingleFlightRequest, startHealthPolling } from './services/connection-health';
 import { taskCoordinator } from './services/task-coordinator';
@@ -320,7 +320,15 @@ function App() {
       { id: 'preview-project-b', name: 'api-pedidos', directory: 'C:\\Projetos\\api-pedidos', selectedWorktreeId: 'preview-worktree-b', alternateDirectories: [], worktrees: [{ id: 'preview-worktree-b', directory: 'C:\\Projetos\\api-pedidos', gitCommonDirectory: null, selectedSessionId: null }], metadata: {}, createdAt: 2, updatedAt: 2 },
       { id: 'preview-project-c', name: 'site-institucional', directory: 'C:\\Projetos\\site-institucional', selectedWorktreeId: 'preview-worktree-c', alternateDirectories: [], worktrees: [{ id: 'preview-worktree-c', directory: 'C:\\Projetos\\site-institucional', gitCommonDirectory: null, selectedSessionId: null }], metadata: {}, createdAt: 3, updatedAt: 3 },
     ];
-    return { schemaVersion: 1, projects, openProjectIds: projects.map((item) => item.id), selectedProjectId: projects[0]?.id ?? null, availability: projects.map((item) => ({ projectId: item.id, available: true, moved: false, directory: item.directory })) };
+    return {
+      schemaVersion: 1,
+      projects,
+      openProjectIds: projects.map((item) => item.id),
+      openProjectTabs: projects.map((item) => ({ projectId: item.id, worktreeId: item.selectedWorktreeId })),
+      selectedProjectId: projects[0]?.id ?? null,
+      selectedWorktreeId: projects[0]?.selectedWorktreeId ?? null,
+      availability: projects.map((item) => ({ projectId: item.id, available: true, moved: false, directory: item.directory })),
+    };
   })() : null);
   const [projectRegistryBusy, setProjectRegistryBusy] = useState(false);
   const [projectRegistryError, setProjectRegistryError] = useState<string | null>(null);
@@ -2060,11 +2068,11 @@ function App() {
     setError(null);
   }
 
-  function selectedDirectoryFor(snapshot: ProjectRegistrySnapshot, projectId: string): string | null {
+  function selectedDirectoryFor(snapshot: ProjectRegistrySnapshot, projectId: string, worktreeId?: string | null): string | null {
     const record = snapshot.projects.find((item) => item.id === projectId);
     const availability = snapshot.availability.find((item) => item.projectId === projectId);
     if (!record || !availability?.available) return null;
-    const selectedWorktree = record.worktrees.find((item) => item.id === record.selectedWorktreeId);
+    const selectedWorktree = record.worktrees.find((item) => item.id === (worktreeId ?? snapshot.selectedWorktreeId ?? record.selectedWorktreeId));
     if (selectedWorktree && normalizedDirectory(selectedWorktree.directory) === normalizedDirectory(availability.directory)) return selectedWorktree.directory;
     return availability.directory;
   }
@@ -2078,19 +2086,31 @@ function App() {
     setProjectRegistrySnapshot((current) => current ? {
       ...current,
       projects: current.projects.map((item) => item.id === projectId
-        ? snapshot.projects.find((saved) => saved.id === projectId) ?? item
+        ? mergeProjectSessionMetadata(item, snapshot.projects.find((saved) => saved.id === projectId))
         : item),
     } : snapshot);
   }
 
-  async function selectProjectTab(projectId: string, action: 'select' | 'open' = 'select'): Promise<void> {
+  function mergeProjectSessionMetadata(projectRecord: ProjectRecord, savedRecord: ProjectRecord | undefined): ProjectRecord {
+    if (!savedRecord) return projectRecord;
+    return {
+      ...projectRecord,
+      worktrees: projectRecord.worktrees.map((worktree) => {
+        const savedWorktree = savedRecord.worktrees.find((item) => item.id === worktree.id);
+        return savedWorktree ? { ...worktree, selectedSessionId: savedWorktree.selectedSessionId } : worktree;
+      }),
+    };
+  }
+
+  async function selectProjectTab(projectId: string, worktreeId?: string): Promise<void> {
     const blocked = projectSwitchBlockReason();
     if (blocked) { setProjectRegistryError(blocked); return; }
     setProjectRegistryBusy(true);
     try {
       await persistVisibleProjectSession();
-      const snapshot = action === 'open' ? await projectRegistry.open(projectId) : await projectRegistry.select(projectId);
-      const directory = selectedDirectoryFor(snapshot, projectId);
+      // Selection is atomic with tab creation in the native registry.
+      const snapshot = await projectRegistry.select(projectId, worktreeId);
+      const directory = selectedDirectoryFor(snapshot, projectId, snapshot.selectedWorktreeId);
       if (!directory) {
         setProjectRegistrySnapshot(snapshot);
         setProjectRegistryError('A pasta deste projeto não está disponível. Reassocie uma pasta existente antes de abri-lo.');
@@ -2101,16 +2121,18 @@ function App() {
     finally { setProjectRegistryBusy(false); }
   }
 
-  async function closeProjectTab(projectId: string): Promise<void> {
+  async function closeProjectTab(projectId: string, worktreeId: string): Promise<void> {
     const blocked = projectSwitchBlockReason();
-    if (blocked && projectRegistrySnapshot?.selectedProjectId === projectId) { setProjectRegistryError(blocked); return; }
+    const isSelected = projectRegistrySnapshot?.selectedProjectId === projectId
+      && projectRegistrySnapshot.selectedWorktreeId === worktreeId;
+    if (blocked && isSelected) { setProjectRegistryError(blocked); return; }
     setProjectRegistryBusy(true);
     try {
-      if (projectRegistrySnapshot?.selectedProjectId === projectId) await persistVisibleProjectSession();
-      const snapshot = await projectRegistry.close(projectId);
+      if (isSelected) await persistVisibleProjectSession();
+      const snapshot = await projectRegistry.close(projectId, worktreeId);
       const nextId = snapshot.selectedProjectId;
-      if (projectRegistrySnapshot?.selectedProjectId === projectId) {
-        applySelectedProject(snapshot, nextId, nextId ? selectedDirectoryFor(snapshot, nextId) : null);
+      if (isSelected) {
+        applySelectedProject(snapshot, nextId, nextId ? selectedDirectoryFor(snapshot, nextId, snapshot.selectedWorktreeId) : null);
       } else {
         setProjectRegistrySnapshot(snapshot);
       }
@@ -2159,6 +2181,21 @@ function App() {
       } catch (reason) { setProjectRegistryError(friendlyError(reason)); }
       finally { setProjectRegistryBusy(false); }
     }
+  }
+
+  async function createProjectWorktree(projectId: string, baseWorktreeId: string): Promise<void> {
+    const blocked = projectSwitchBlockReason();
+    if (blocked) { setProjectRegistryError(blocked); return; }
+    if (!isTauri()) { setProjectRegistryError('A criação de worktrees requer a janela nativa Normandy Desktop.'); return; }
+    setProjectRegistryBusy(true);
+    try {
+      await persistVisibleProjectSession();
+      const snapshot = await projectRegistry.createWorktree(projectId, baseWorktreeId);
+      const directory = selectedDirectoryFor(snapshot, projectId, snapshot.selectedWorktreeId);
+      if (!directory) throw new Error('A nova worktree foi criada, mas não ficou disponível no catálogo.');
+      applySelectedProject(snapshot, projectId, directory);
+    } catch (reason) { setProjectRegistryError(friendlyError(reason)); }
+    finally { setProjectRegistryBusy(false); }
   }
 
   async function selectProjectWorktreeDirectory(projectDirectory: string): Promise<void> {
@@ -3217,11 +3254,11 @@ function App() {
   useEffect(() => {
     if (!isTauri() || personalMode || !project || connection !== 'connected' || !projectRegistrySnapshot?.selectedProjectId) return;
     const projectId = projectRegistrySnapshot.selectedProjectId;
-    if (!projectRegistrySnapshot.openProjectIds.includes(projectId)) return;
+    if (!projectRegistrySnapshot.openProjectTabs.some((tab) => tab.projectId === projectId && tab.worktreeId === projectRegistrySnapshot.selectedWorktreeId)) return;
     const record = projectRegistrySnapshot.projects.find((item) => item.id === projectId);
     const savedSessionId = record?.worktrees.find((worktree) => worktree.id === record.selectedWorktreeId)?.selectedSessionId;
     if (!savedSessionId || sessionId === savedSessionId) return;
-    const key = `${projectId}:${savedSessionId}`;
+    const key = `${projectId}:${record?.selectedWorktreeId ?? ''}:${savedSessionId}`;
     if (restoredProjectSessionsRef.current.has(key)) return;
     const directory = selectedDirectoryFor(projectRegistrySnapshot, projectId);
     if (!directory || normalizedDirectory(directory) !== normalizedDirectory(project)) return;
@@ -3240,7 +3277,7 @@ function App() {
       setProjectRegistrySnapshot((current) => current ? {
         ...current,
         projects: current.projects.map((item) => item.id === projectId
-          ? snapshot.projects.find((saved) => saved.id === projectId) ?? item
+          ? mergeProjectSessionMetadata(item, snapshot.projects.find((saved) => saved.id === projectId))
           : item),
       } : snapshot);
     }).catch((reason: unknown) => setProjectRegistryError(`Não foi possível salvar a sessão selecionada do projeto: ${friendlyError(reason)}`));
@@ -4702,9 +4739,9 @@ function App() {
       if (!personalMode) enterPersonalMode();
       return;
     }
-    if (projectRegistrySnapshot?.selectedProjectId !== operation.projectId) {
-      const isOpen = projectRegistrySnapshot?.openProjectIds.includes(operation.projectId ?? '') ?? false;
-      if (operation.projectId) void selectProjectTab(operation.projectId, isOpen ? 'select' : 'open');
+    if (projectRegistrySnapshot?.selectedProjectId !== operation.projectId
+      || projectRegistrySnapshot.selectedWorktreeId !== operation.worktreeId) {
+      if (operation.projectId) void selectProjectTab(operation.projectId, operation.worktreeId ?? undefined);
     }
   }
 
@@ -4731,7 +4768,8 @@ function App() {
       : executionError;
   const projectWindowContext: ProjectWindowContext = {
     visibleProjectId: personalMode ? null : projectRegistrySnapshot?.selectedProjectId ?? null,
-    openProjectIds: projectRegistrySnapshot?.openProjectIds ?? [],
+    visibleWorktreeId: personalMode ? null : projectRegistrySnapshot?.selectedWorktreeId ?? null,
+    openProjectTabs: projectRegistrySnapshot?.openProjectTabs ?? [],
   };
   const projectOperationStatuses = useMemo(
     () => taskCoordinator.projectStatuses(projectRegistrySnapshot?.projects.map((item) => item.id) ?? []),
@@ -4887,9 +4925,10 @@ function App() {
           error={projectRegistryError}
           preview={projectTabsPreviewRequested}
           onAdd={() => void chooseProject()}
-          onOpen={(projectId) => void selectProjectTab(projectId, 'open')}
-          onSelect={(projectId) => void selectProjectTab(projectId)}
-          onClose={(projectId) => void closeProjectTab(projectId)}
+          onCreateWorktree={(projectId, baseWorktreeId) => void createProjectWorktree(projectId, baseWorktreeId)}
+          onOpen={(projectId, worktreeId) => void selectProjectTab(projectId, worktreeId)}
+          onSelect={(projectId, worktreeId) => void selectProjectTab(projectId, worktreeId)}
+          onClose={(projectId, worktreeId) => void closeProjectTab(projectId, worktreeId)}
           onReassociate={(projectId) => void reassociateProject(projectId)}
         />
 

@@ -16,7 +16,12 @@ const registry: ProjectRegistrySnapshot = {
     { id: 'project-b', name: 'Projeto B', directory: 'C:/b', alternateDirectories: [], worktrees: [{ id: 'worktree-b', directory: 'C:/b', gitCommonDirectory: null, selectedSessionId: null }], selectedWorktreeId: 'worktree-b', metadata: {}, createdAt: 2, updatedAt: 2 },
   ],
   openProjectIds: ['project-a', 'project-b'],
+  openProjectTabs: [
+    { projectId: 'project-a', worktreeId: 'worktree-a' },
+    { projectId: 'project-b', worktreeId: 'worktree-b' },
+  ],
   selectedProjectId: 'project-b',
+  selectedWorktreeId: 'worktree-b',
   availability: [
     { projectId: 'project-a', available: true, moved: false, directory: 'C:/a' },
     { projectId: 'project-b', available: true, moved: false, directory: 'C:/b' },

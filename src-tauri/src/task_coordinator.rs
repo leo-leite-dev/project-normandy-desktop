@@ -613,6 +613,21 @@ mod tests {
     }
 
     #[test]
+    fn allows_concurrent_operations_in_two_tabs_of_the_same_project() {
+        let coordinator = TaskCoordinator::with_max_concurrent_operations(2);
+        let first = coordinator.begin(operation("operation-a")).unwrap();
+        let mut second_input = operation("operation-b");
+        second_input.worktree_id = Some("worktree-b".into());
+        second_input.session_id = Some("ses-b".into());
+        second_input.directory = "C:\\projects\\a-feature".into();
+        let second = coordinator.begin(second_input).unwrap();
+
+        assert_eq!(first.project_id, second.project_id);
+        assert_ne!(first.worktree_id, second.worktree_id);
+        assert_eq!(coordinator.snapshot().unwrap().active_operations.len(), 2);
+    }
+
+    #[test]
     fn honors_a_configured_single_operation_limit() {
         let coordinator = TaskCoordinator::with_max_concurrent_operations(1);
         coordinator.begin(operation("operation-a")).unwrap();

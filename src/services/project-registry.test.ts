@@ -14,7 +14,9 @@ describe('compatibilidade dos caminhos legados de projeto', () => {
         ],
         selectedWorktreeId: 'tree-current', metadata: {}, createdAt: 1, updatedAt: 1,
       }],
-      openProjectIds: ['project-id'], selectedProjectId: 'project-id',
+      openProjectIds: ['project-id'],
+      openProjectTabs: [{ projectId: 'project-id', worktreeId: 'tree-current' }],
+      selectedProjectId: 'project-id', selectedWorktreeId: 'tree-current',
       availability: [{ projectId: 'project-id', available: true, moved: false, directory: 'C:\\Projetos\\Atual' }],
     };
 

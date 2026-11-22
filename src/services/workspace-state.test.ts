@@ -8,7 +8,7 @@ const context = (projectId: string, worktreeId: string, directory: string): Work
 describe('WorkspaceStateStore', () => {
   it('keeps sessions, drafts, models, agents, messages and execution state isolated for A, B and C', () => {
     const store = new WorkspaceStateStore();
-    const workspaces = [context('project-a', 'tree-a', 'C:\\Projects\\A'), context('project-b', 'tree-b', 'C:\\Projects\\B'), context('project-c', 'tree-c', 'C:\\Projects\\C')];
+    const workspaces = [context('project-shared', 'tree-a', 'C:\\Projects\\A'), context('project-shared', 'tree-b', 'C:\\Projects\\B'), context('project-shared', 'tree-c', 'C:\\Projects\\C')];
     const sessions = ['session-a', 'session-b', 'session-c'];
 
     workspaces.forEach((workspace, index) => {

@@ -12,6 +12,92 @@ const MAX_PROJECTS: usize = 500;
 const MAX_PATH_BYTES: usize = 32 * 768;
 const MAX_CATALOG_BYTES: u64 = 4 * 1024 * 1024;
 
+fn create_git_worktree(project_directory: &Path) -> Result<PathBuf, String> {
+    let project_directory = project_directory
+        .canonicalize()
+        .map_err(|_| "O diretório do projeto selecionado não está disponível.".to_string())?;
+    let mut command = Command::new("git");
+    command
+        .arg("-C")
+        .arg(&project_directory)
+        .args(["rev-parse", "--show-toplevel"]);
+    super::configure_hidden_console(&mut command);
+    let output = command
+        .output()
+        .map_err(|_| "Não foi possível iniciar Git para criar a worktree.".to_string())?;
+    if !output.status.success() {
+        return Err("A pasta selecionada não é uma worktree Git disponível.".into());
+    }
+    let root = PathBuf::from(
+        String::from_utf8(output.stdout)
+            .map_err(|_| "Git retornou um caminho inválido.".to_string())?
+            .trim(),
+    )
+    .canonicalize()
+    .map_err(|_| "A raiz Git da worktree não está disponível.".to_string())?;
+    let root_components = root.components().collect::<Vec<_>>();
+    let project_components = project_directory.components().collect::<Vec<_>>();
+    if project_components.len() < root_components.len()
+        || root_components
+            .iter()
+            .zip(&project_components)
+            .any(|(root, project)| {
+                !root
+                    .as_os_str()
+                    .to_string_lossy()
+                    .eq_ignore_ascii_case(&project.as_os_str().to_string_lossy())
+            })
+    {
+        return Err("O projeto selecionado está fora da raiz Git.".into());
+    }
+    let relative = project_components.iter().skip(root_components.len()).fold(
+        PathBuf::new(),
+        |mut path, component| {
+            path.push(component.as_os_str());
+            path
+        },
+    );
+    let parent = root
+        .parent()
+        .ok_or("Não foi possível determinar a pasta para a nova worktree.")?;
+    let repo_name = root
+        .file_name()
+        .and_then(|name| name.to_str())
+        .filter(|name| !name.is_empty())
+        .ok_or("O nome do repositório não é válido para criar a worktree.")?;
+    let timestamp = now_millis();
+    let worktree_root = parent.join(format!("{repo_name}-normandy-{timestamp}"));
+    if worktree_root.exists() {
+        return Err("A pasta automática da nova worktree já existe; tente novamente.".into());
+    }
+    let branch = format!("normandy/worktree-{timestamp}");
+    let mut command = Command::new("git");
+    let worktree_destination = catalog_directory(&worktree_root);
+    command
+        .args(["-c", "core.hooksPath=NUL", "-C"])
+        .arg(&root)
+        .args(["worktree", "add", "-b", &branch])
+        .arg(&worktree_destination)
+        .arg("HEAD");
+    super::configure_hidden_console(&mut command);
+    let output = command
+        .output()
+        .map_err(|_| "Não foi possível iniciar Git para criar a worktree.".to_string())?;
+    if !output.status.success() {
+        let detail = String::from_utf8_lossy(&output.stderr);
+        return Err(format!(
+            "Git não conseguiu criar a nova worktree: {}",
+            detail.trim()
+        ));
+    }
+    PathBuf::from(worktree_destination)
+        .join(relative)
+        .canonicalize()
+        .map_err(|_| {
+            "Git criou a worktree, mas a pasta de projeto não pôde ser normalizada.".into()
+        })
+}
+
 #[derive(Debug, Clone, Serialize, Deserialize, PartialEq, Eq)]
 #[serde(rename_all = "camelCase")]
 pub(crate) struct ProjectWorktreeRef {
@@ -48,11 +134,20 @@ pub(crate) struct ProjectAvailability {
 
 #[derive(Debug, Clone, Serialize, Deserialize, PartialEq, Eq)]
 #[serde(rename_all = "camelCase")]
+pub(crate) struct ProjectTabRef {
+    pub project_id: String,
+    pub worktree_id: String,
+}
+
+#[derive(Debug, Clone, Serialize, Deserialize, PartialEq, Eq)]
+#[serde(rename_all = "camelCase")]
 pub(crate) struct ProjectRegistrySnapshot {
     pub schema_version: u32,
     pub projects: Vec<ProjectRecord>,
     pub open_project_ids: Vec<String>,
+    pub open_project_tabs: Vec<ProjectTabRef>,
     pub selected_project_id: Option<String>,
+    pub selected_worktree_id: Option<String>,
     pub availability: Vec<ProjectAvailability>,
 }
 
@@ -62,6 +157,8 @@ struct RegistryFile {
     schema_version: u32,
     projects: Vec<ProjectRecord>,
     open_project_ids: Vec<String>,
+    #[serde(default)]
+    open_project_tabs: Vec<ProjectTabRef>,
     selected_project_id: Option<String>,
 }
 
@@ -150,12 +247,9 @@ fn is_uuid_v4(value: &str) -> bool {
 
 fn git_common_directory(directory: &Path) -> Option<PathBuf> {
     let mut command = Command::new("git");
-    command
-        .args(["-C", directory.to_str()?, "rev-parse", "--git-common-dir"]);
+    command.args(["-C", directory.to_str()?, "rev-parse", "--git-common-dir"]);
     super::configure_hidden_console(&mut command);
-    let output = command
-        .output()
-        .ok()?;
+    let output = command.output().ok()?;
     if !output.status.success() {
         return None;
     }
@@ -324,15 +418,47 @@ fn validate_registry(file: &RegistryFile) -> Result<(), String> {
             return Err("O catálogo aponta para uma worktree selecionada inexistente.".into());
         }
     }
-    if file.open_project_ids.len() > MAX_PROJECTS
-        || file
-            .open_project_ids
+    let mut tab_keys = HashSet::new();
+    let mut tab_project_ids = HashSet::new();
+    for tab in &file.open_project_tabs {
+        let Some(project) = file
+            .projects
             .iter()
-            .any(|id| !ids.contains(id.as_str()))
-        || file
-            .selected_project_id
-            .as_ref()
-            .is_some_and(|id| !ids.contains(id.as_str()) || !file.open_project_ids.contains(id))
+            .find(|project| project.id == tab.project_id)
+        else {
+            return Err("Uma aba aponta para um projeto inexistente.".into());
+        };
+        if !project
+            .worktrees
+            .iter()
+            .any(|worktree| worktree.id == tab.worktree_id)
+            || !tab_keys.insert((tab.project_id.as_str(), tab.worktree_id.as_str()))
+        {
+            return Err("Uma aba aponta para uma worktree inexistente ou duplicada.".into());
+        }
+        tab_project_ids.insert(tab.project_id.as_str());
+    }
+    let open_project_set = file
+        .open_project_ids
+        .iter()
+        .map(String::as_str)
+        .collect::<HashSet<_>>();
+    let selected_tab_exists = file.selected_project_id.as_ref().is_some_and(|project_id| {
+        file.projects
+            .iter()
+            .find(|project| project.id == *project_id)
+            .is_some_and(|project| {
+                file.open_project_tabs.iter().any(|tab| {
+                    tab.project_id == *project_id && tab.worktree_id == project.selected_worktree_id
+                })
+            })
+    });
+    if file.open_project_ids.len() > MAX_PROJECTS
+        || open_project_set.len() != file.open_project_ids.len()
+        || open_project_set.iter().any(|id| !ids.contains(id))
+        || open_project_set != tab_project_ids
+        || file.open_project_tabs.len() > MAX_PROJECTS
+        || (file.selected_project_id.is_some() && !selected_tab_exists)
     {
         return Err("As abas restauradas apontam para projetos inexistentes.".into());
     }
@@ -347,6 +473,7 @@ fn read_registry(path: &Path) -> Result<RegistryFile, String> {
                 schema_version: SCHEMA_VERSION,
                 projects: Vec::new(),
                 open_project_ids: Vec::new(),
+                open_project_tabs: Vec::new(),
                 selected_project_id: None,
             })
         }
@@ -358,11 +485,26 @@ fn read_registry(path: &Path) -> Result<RegistryFile, String> {
     {
         return Err("O arquivo do catálogo de projetos não é válido.".into());
     }
-    let file: RegistryFile = serde_json::from_slice(
+    let mut file: RegistryFile = serde_json::from_slice(
         &std::fs::read(path)
             .map_err(|_| "Não foi possível ler o catálogo de projetos.".to_string())?,
     )
     .map_err(|_| "O catálogo de projetos contém JSON inválido.".to_string())?;
+    if file.open_project_tabs.is_empty() {
+        file.open_project_tabs = file
+            .open_project_ids
+            .iter()
+            .filter_map(|project_id| {
+                file.projects
+                    .iter()
+                    .find(|project| project.id == *project_id)
+                    .map(|project| ProjectTabRef {
+                        project_id: project.id.clone(),
+                        worktree_id: project.selected_worktree_id.clone(),
+                    })
+            })
+            .collect();
+    }
     validate_registry(&file)?;
     Ok(file)
 }
@@ -456,6 +598,30 @@ fn atomic_replace(temporary: &Path, destination: &Path) -> Result<(), String> {
 }
 
 impl ProjectRegistryService {
+    fn create_worktree<R: tauri::Runtime>(
+        &self,
+        app: &AppHandle<R>,
+        project_id: &str,
+        base_worktree_id: &str,
+    ) -> Result<ProjectRegistrySnapshot, String> {
+        self.with_file(app, |file| {
+            let project = file
+                .projects
+                .iter()
+                .find(|item| item.id == project_id)
+                .ok_or("O projeto não existe no catálogo.")?;
+            let base = project
+                .worktrees
+                .iter()
+                .find(|tree| tree.id == base_worktree_id)
+                .ok_or("A worktree base não pertence ao projeto informado.")?;
+            let project_directory = canonical_directory(&base.directory)?;
+            let canonical_project_directory = create_git_worktree(&project_directory)?;
+            let common = git_common_directory(&canonical_project_directory);
+            register_project_directory(file, &canonical_project_directory, common)
+        })
+    }
+
     pub(crate) fn validate_worktree_directory<R: tauri::Runtime>(
         &self,
         app: &AppHandle<R>,
@@ -529,7 +695,14 @@ impl ProjectRegistryService {
             schema_version: file.schema_version,
             projects: file.projects.clone(),
             open_project_ids: file.open_project_ids.clone(),
+            open_project_tabs: file.open_project_tabs.clone(),
             selected_project_id: file.selected_project_id.clone(),
+            selected_worktree_id: file.selected_project_id.as_ref().and_then(|selected| {
+                file.projects
+                    .iter()
+                    .find(|project| project.id == *selected)
+                    .map(|project| project.selected_worktree_id.clone())
+            }),
             availability: file
                 .projects
                 .iter()
@@ -582,6 +755,20 @@ impl ProjectRegistryService {
     }
 }
 
+#[tauri::command]
+pub(crate) async fn project_registry_create_worktree(
+    project_id: String,
+    base_worktree_id: String,
+    app: AppHandle,
+) -> Result<ProjectRegistrySnapshot, String> {
+    tauri::async_runtime::spawn_blocking(move || {
+        app.state::<ProjectRegistryService>()
+            .create_worktree(&app, &project_id, &base_worktree_id)
+    })
+    .await
+    .map_err(|_| "A criação da worktree foi interrompida.".to_string())?
+}
+
 fn register_project_directory(
     file: &mut RegistryFile,
     canonical: &Path,
@@ -606,10 +793,9 @@ fn register_project_directory(
             }
             existing.selected_worktree_id = worktree.id.clone();
         }
-        if !file.open_project_ids.contains(&existing.id) {
-            file.open_project_ids.push(existing.id.clone());
-        }
-        file.selected_project_id = Some(existing.id.clone());
+        let project_id = existing.id.clone();
+        let worktree_id = existing.selected_worktree_id.clone();
+        activate_project_tab(file, &project_id, &worktree_id);
         return Ok(ProjectRegistryService::snapshot(file));
     }
     if let Some(common_dir) = common.as_ref() {
@@ -632,10 +818,9 @@ fn register_project_directory(
                 project.worktrees.push(worktree);
             }
             project.updated_at = now_millis();
-            if !file.open_project_ids.contains(&project.id) {
-                file.open_project_ids.push(project.id.clone());
-            }
-            file.selected_project_id = Some(project.id.clone());
+            let project_id = project.id.clone();
+            let worktree_id = project.selected_worktree_id.clone();
+            activate_project_tab(file, &project_id, &worktree_id);
             return Ok(ProjectRegistryService::snapshot(file));
         }
     }
@@ -661,67 +846,128 @@ fn register_project_directory(
         created_at: now,
         updated_at: now,
     });
-    file.open_project_ids.push(id.clone());
-    file.selected_project_id = Some(id);
+    activate_project_tab(file, &id, &worktree.id);
     Ok(ProjectRegistryService::snapshot(file))
+}
+
+fn activate_project_tab(file: &mut RegistryFile, project_id: &str, worktree_id: &str) {
+    if !file.open_project_ids.iter().any(|id| id == project_id) {
+        file.open_project_ids.push(project_id.to_string());
+    }
+    if !file
+        .open_project_tabs
+        .iter()
+        .any(|tab| tab.project_id == project_id && tab.worktree_id == worktree_id)
+    {
+        file.open_project_tabs.push(ProjectTabRef {
+            project_id: project_id.to_string(),
+            worktree_id: worktree_id.to_string(),
+        });
+    }
+    if let Some(project) = file
+        .projects
+        .iter_mut()
+        .find(|project| project.id == project_id)
+    {
+        project.selected_worktree_id = worktree_id.to_string();
+    }
+    file.selected_project_id = Some(project_id.to_string());
 }
 
 fn open_project(
     file: &mut RegistryFile,
     project_id: &str,
+    requested_worktree_id: Option<&str>,
 ) -> Result<ProjectRegistrySnapshot, String> {
     let project = file
         .projects
         .iter()
         .find(|project| project.id == project_id)
         .ok_or("O projeto não existe no catálogo.")?;
-    let available = std::iter::once(&project.directory)
-        .chain(project.alternate_directories.iter())
-        .chain(project.worktrees.iter().map(|tree| &tree.directory))
-        .any(|path| valid_project_directory(project, path).is_some());
-    if !available {
+    let worktree = project
+        .worktrees
+        .iter()
+        .find(|tree| {
+            requested_worktree_id
+                .map_or(tree.id == project.selected_worktree_id, |id| tree.id == id)
+        })
+        .ok_or("A worktree solicitada não pertence ao projeto.")?;
+    if valid_project_directory(project, &worktree.directory).is_none() {
         return Err(
             "O projeto está indisponível. Reassocie uma pasta existente antes de abri-lo.".into(),
         );
     }
-    if !file.open_project_ids.iter().any(|id| id == project_id) {
-        file.open_project_ids.push(project_id.to_string());
-    }
-    file.selected_project_id = Some(project_id.to_string());
+    let worktree_id = worktree.id.clone();
+    activate_project_tab(file, project_id, &worktree_id);
     Ok(ProjectRegistryService::snapshot(file))
 }
 
 fn select_project(
     file: &mut RegistryFile,
     project_id: &str,
+    requested_worktree_id: Option<&str>,
 ) -> Result<ProjectRegistrySnapshot, String> {
-    if !file.open_project_ids.iter().any(|id| id == project_id) {
-        return Err("O projeto não está aberto em uma aba.".into());
-    }
     let project = file
         .projects
         .iter()
         .find(|project| project.id == project_id)
         .ok_or("O projeto não existe no catálogo.")?;
-    let available = std::iter::once(&project.directory)
-        .chain(project.alternate_directories.iter())
-        .chain(project.worktrees.iter().map(|tree| &tree.directory))
-        .any(|path| valid_project_directory(project, path).is_some());
-    if !available {
+    let worktree = project
+        .worktrees
+        .iter()
+        .find(|tree| {
+            requested_worktree_id
+                .map_or(tree.id == project.selected_worktree_id, |id| tree.id == id)
+        })
+        .ok_or("A worktree solicitada não pertence ao projeto.")?;
+    if valid_project_directory(project, &worktree.directory).is_none() {
         return Err(
             "O projeto está indisponível. Reassocie uma pasta existente antes de selecioná-lo."
                 .into(),
         );
     }
-    file.selected_project_id = Some(project_id.to_string());
+    let worktree_id = worktree.id.clone();
+    activate_project_tab(file, project_id, &worktree_id);
     Ok(ProjectRegistryService::snapshot(file))
 }
 
-fn close_project(file: &mut RegistryFile, project_id: &str) -> ProjectRegistrySnapshot {
-    if file.open_project_ids.iter().any(|id| id == project_id) {
-        file.open_project_ids.retain(|id| id != project_id);
-        if file.selected_project_id.as_deref() == Some(project_id) {
-            file.selected_project_id = file.open_project_ids.last().cloned();
+fn close_project(
+    file: &mut RegistryFile,
+    project_id: &str,
+    worktree_id: Option<&str>,
+) -> ProjectRegistrySnapshot {
+    let was_selected = file.selected_project_id.as_deref() == Some(project_id)
+        && worktree_id.map_or(true, |worktree_id| {
+            file.projects
+                .iter()
+                .find(|project| project.id == project_id)
+                .is_some_and(|project| project.selected_worktree_id == worktree_id)
+        });
+    file.open_project_tabs.retain(|tab| {
+        tab.project_id != project_id
+            || worktree_id.is_some_and(|worktree_id| tab.worktree_id != worktree_id)
+    });
+    let mut seen = HashSet::new();
+    file.open_project_ids = file
+        .open_project_tabs
+        .iter()
+        .filter_map(|tab| {
+            seen.insert(tab.project_id.clone())
+                .then_some(tab.project_id.clone())
+        })
+        .collect();
+    if was_selected {
+        if let Some(next_tab) = file.open_project_tabs.last().cloned() {
+            if let Some(project) = file
+                .projects
+                .iter_mut()
+                .find(|project| project.id == next_tab.project_id)
+            {
+                project.selected_worktree_id = next_tab.worktree_id.clone();
+            }
+            file.selected_project_id = Some(next_tab.project_id);
+        } else {
+            file.selected_project_id = None;
         }
     }
     ProjectRegistryService::snapshot(file)
@@ -797,10 +1043,8 @@ fn reassociate_project_directory(
         project.selected_worktree_id = worktree.id.clone();
     }
     project.updated_at = now_millis();
-    if !file.open_project_ids.iter().any(|id| id == project_id) {
-        file.open_project_ids.push(project_id.to_string());
-    }
-    file.selected_project_id = Some(project_id.to_string());
+    let selected_worktree_id = project.selected_worktree_id.clone();
+    activate_project_tab(file, project_id, &selected_worktree_id);
     Ok(ProjectRegistryService::snapshot(file))
 }
 
@@ -828,28 +1072,37 @@ pub(crate) fn project_registry_register(
 #[tauri::command]
 pub(crate) fn project_registry_open(
     project_id: String,
+    worktree_id: Option<String>,
     app: AppHandle,
     registry: State<'_, ProjectRegistryService>,
 ) -> Result<ProjectRegistrySnapshot, String> {
-    registry.with_file(&app, |file| open_project(file, &project_id))
+    registry.with_file(&app, |file| {
+        open_project(file, &project_id, worktree_id.as_deref())
+    })
 }
 
 #[tauri::command]
 pub(crate) fn project_registry_select(
     project_id: String,
+    worktree_id: Option<String>,
     app: AppHandle,
     registry: State<'_, ProjectRegistryService>,
 ) -> Result<ProjectRegistrySnapshot, String> {
-    registry.with_file(&app, |file| select_project(file, &project_id))
+    registry.with_file(&app, |file| {
+        select_project(file, &project_id, worktree_id.as_deref())
+    })
 }
 
 #[tauri::command]
 pub(crate) fn project_registry_close(
     project_id: String,
+    worktree_id: Option<String>,
     app: AppHandle,
     registry: State<'_, ProjectRegistryService>,
 ) -> Result<ProjectRegistrySnapshot, String> {
-    registry.with_file(&app, |file| Ok(close_project(file, &project_id)))
+    registry.with_file(&app, |file| {
+        Ok(close_project(file, &project_id, worktree_id.as_deref()))
+    })
 }
 
 #[tauri::command]
@@ -936,12 +1189,47 @@ mod tests {
                 record("00000000-0000-4000-8000-000000000002", "c:/a"),
             ],
             open_project_ids: Vec::new(),
+            open_project_tabs: Vec::new(),
             selected_project_id: None,
         };
         assert!(validate_registry(&file).is_err());
         file.projects.truncate(1);
         file.open_project_ids.push("missing".into());
         assert!(validate_registry(&file).is_err());
+    }
+
+    #[test]
+    fn legacy_registry_restores_one_tab_per_project_selected_worktree() {
+        let root =
+            std::env::temp_dir().join(format!("normandy-legacy-registry-{}", uuid_v4().unwrap()));
+        std::fs::create_dir_all(&root).unwrap();
+        let project_id = "00000000-0000-4000-8000-000000000001";
+        let mut project = record(project_id, "C:\\Legacy");
+        project.worktrees[0].selected_session_id = Some("ses_legacy".into());
+        let legacy = serde_json::json!({
+            "schemaVersion": SCHEMA_VERSION,
+            "projects": [project],
+            "openProjectIds": [project_id],
+            "selectedProjectId": project_id,
+        });
+        let path = root.join("project-registry.json");
+        std::fs::write(&path, serde_json::to_vec(&legacy).unwrap()).unwrap();
+
+        let restored = read_registry(&path).unwrap();
+        assert_eq!(
+            restored.open_project_tabs,
+            vec![ProjectTabRef {
+                project_id: project_id.into(),
+                worktree_id: "00000000-0000-4000-8000-000000000009".into(),
+            }]
+        );
+        assert_eq!(
+            restored.projects[0].worktrees[0]
+                .selected_session_id
+                .as_deref(),
+            Some("ses_legacy")
+        );
+        std::fs::remove_dir_all(root).unwrap();
     }
 
     #[test]
@@ -952,11 +1240,20 @@ mod tests {
             schema_version: SCHEMA_VERSION,
             projects: vec![record(a, "C:\\A"), record(b, "C:\\B")],
             open_project_ids: vec![a.into(), b.into()],
+            open_project_tabs: vec![
+                ProjectTabRef {
+                    project_id: a.into(),
+                    worktree_id: "00000000-0000-4000-8000-000000000009".into(),
+                },
+                ProjectTabRef {
+                    project_id: b.into(),
+                    worktree_id: "00000000-0000-4000-8000-000000000009".into(),
+                },
+            ],
             selected_project_id: Some(b.into()),
         };
         validate_registry(&file).unwrap();
-        file.open_project_ids.retain(|id| id != b);
-        file.selected_project_id = Some(a.into());
+        close_project(&mut file, b, None);
         validate_registry(&file).unwrap();
         assert_eq!(file.projects.len(), 2);
         assert_eq!(file.selected_project_id.as_deref(), Some(a));
@@ -981,6 +1278,7 @@ mod tests {
             schema_version: SCHEMA_VERSION,
             projects: Vec::new(),
             open_project_ids: Vec::new(),
+            open_project_tabs: Vec::new(),
             selected_project_id: None,
         };
         let mut ids = Vec::new();
@@ -1019,15 +1317,13 @@ mod tests {
         file.projects[0].worktrees[0].selected_session_id = Some("ses_project_a".into());
 
         for id in ids.iter().rev() {
-            close_project(&mut file, id);
+            close_project(&mut file, id, None);
         }
         assert!(file.open_project_ids.is_empty());
-        for id in &ids {
-            open_project(&mut file, id).unwrap();
-        }
         for id in [&ids[1], &ids[2], &ids[0]] {
-            let snapshot = select_project(&mut file, id).unwrap();
+            let snapshot = select_project(&mut file, id, None).unwrap();
             assert_eq!(snapshot.selected_project_id.as_deref(), Some(id.as_str()));
+            assert!(snapshot.open_project_ids.contains(id));
             let selected = snapshot
                 .projects
                 .iter()
@@ -1043,17 +1339,21 @@ mod tests {
                     .directory
             );
         }
+        assert_eq!(file.open_project_ids.len(), 3);
         let catalog_path = storage.join("project-registry.json");
         write_registry(&catalog_path, &file).unwrap();
         file = read_registry(&catalog_path).unwrap();
         assert_eq!(file.projects.len(), 3);
-        assert_eq!(file.open_project_ids, ids);
+        assert_eq!(
+            file.open_project_ids,
+            vec![ids[1].clone(), ids[2].clone(), ids[0].clone()]
+        );
         assert_eq!(
             file.projects[0].worktrees[0].selected_session_id.as_deref(),
             Some("ses_project_a")
         );
 
-        close_project(&mut file, &ids[1]);
+        close_project(&mut file, &ids[1], None);
         assert_eq!(file.projects.len(), 3);
         assert!(!file.open_project_ids.contains(&ids[1]));
         write_registry(&catalog_path, &file).unwrap();
@@ -1110,6 +1410,7 @@ mod tests {
             schema_version: SCHEMA_VERSION,
             projects: vec![first, second],
             open_project_ids: Vec::new(),
+            open_project_tabs: Vec::new(),
             selected_project_id: None,
         };
         assert!(validate_registry(&file).is_err());
@@ -1174,18 +1475,80 @@ mod tests {
             schema_version: SCHEMA_VERSION,
             projects: Vec::new(),
             open_project_ids: Vec::new(),
+            open_project_tabs: Vec::new(),
             selected_project_id: None,
         };
         let main_snapshot =
             register_project_directory(&mut file, &main, Some(main_common.clone())).unwrap();
         let main_project_id = main_snapshot.selected_project_id.unwrap();
+        let main_worktree_id = main_snapshot.selected_worktree_id.unwrap();
         let linked_snapshot =
             register_project_directory(&mut file, &linked, Some(linked_common)).unwrap();
         assert_eq!(
             linked_snapshot.selected_project_id.as_deref(),
             Some(main_project_id.as_str())
         );
+        assert_ne!(
+            linked_snapshot.selected_worktree_id.as_deref(),
+            Some(main_worktree_id.as_str())
+        );
         assert_eq!(file.projects[0].worktrees.len(), 2);
+        assert_eq!(file.open_project_ids, vec![main_project_id.clone()]);
+        assert_eq!(file.open_project_tabs.len(), 2);
+        assert_eq!(file.open_project_tabs[0].project_id, main_project_id);
+        assert_eq!(file.open_project_tabs[1].project_id, main_project_id);
+        let linked_worktree_id = linked_snapshot.selected_worktree_id.unwrap();
+        let project = &mut file.projects[0];
+        project
+            .worktrees
+            .iter_mut()
+            .find(|tree| tree.id == main_worktree_id)
+            .unwrap()
+            .selected_session_id = Some("ses_main".into());
+        project
+            .worktrees
+            .iter_mut()
+            .find(|tree| tree.id == linked_worktree_id)
+            .unwrap()
+            .selected_session_id = Some("ses_linked".into());
+        let main_selected =
+            select_project(&mut file, &main_project_id, Some(&main_worktree_id)).unwrap();
+        assert_eq!(
+            main_selected.selected_worktree_id.as_deref(),
+            Some(main_worktree_id.as_str())
+        );
+        assert_eq!(main_selected.open_project_tabs.len(), 2);
+        let linked_selected =
+            select_project(&mut file, &main_project_id, Some(&linked_worktree_id)).unwrap();
+        assert_eq!(
+            linked_selected.selected_worktree_id.as_deref(),
+            Some(linked_worktree_id.as_str())
+        );
+        let linked_project = linked_selected
+            .projects
+            .iter()
+            .find(|item| item.id == main_project_id)
+            .unwrap();
+        assert_eq!(
+            linked_project
+                .worktrees
+                .iter()
+                .find(|tree| tree.id == main_worktree_id)
+                .unwrap()
+                .selected_session_id
+                .as_deref(),
+            Some("ses_main")
+        );
+        assert_eq!(
+            linked_project
+                .worktrees
+                .iter()
+                .find(|tree| tree.id == linked_worktree_id)
+                .unwrap()
+                .selected_session_id
+                .as_deref(),
+            Some("ses_linked")
+        );
         assert_eq!(
             project_index_for_git_common_directory(&file, &independent_common).unwrap(),
             None
@@ -1197,6 +1560,62 @@ mod tests {
             Some(main_project_id.as_str())
         );
         assert_eq!(file.projects.len(), 2);
+        std::fs::remove_dir_all(root).unwrap();
+    }
+
+    #[test]
+    fn automatically_creates_a_distinct_worktree_for_a_nested_project_directory() {
+        let root =
+            std::env::temp_dir().join(format!("normandy-create-worktree-{}", uuid_v4().unwrap()));
+        let repository = root.join("sample-repository");
+        let nested_project = repository.join("apps").join("desktop");
+        std::fs::create_dir_all(&nested_project).unwrap();
+        std::fs::write(nested_project.join("README.md"), "fixture\n").unwrap();
+        let run = |directory: &Path, args: &[&str]| {
+            let output = Command::new("git")
+                .arg("-C")
+                .arg(directory)
+                .args(args)
+                .output()
+                .unwrap();
+            assert!(
+                output.status.success(),
+                "git failed: {}",
+                String::from_utf8_lossy(&output.stderr)
+            );
+        };
+        run(&repository, &["init", "--quiet"]);
+        run(&repository, &["add", "apps/desktop/README.md"]);
+        run(
+            &repository,
+            &[
+                "-c",
+                "user.name=Normandy Test",
+                "-c",
+                "user.email=test@example.invalid",
+                "commit",
+                "--quiet",
+                "-m",
+                "fixture",
+            ],
+        );
+
+        let created_project = create_git_worktree(&nested_project).unwrap();
+        assert!(created_project.ends_with(Path::new("apps").join("desktop")));
+        assert!(created_project.is_dir());
+        let created_root = created_project.ancestors().nth(2).unwrap();
+        let branch = git_common_directory(&created_project).unwrap();
+        assert!(branch.exists());
+        let output = Command::new("git")
+            .arg("-C")
+            .arg(&created_project)
+            .args(["branch", "--show-current"])
+            .output()
+            .unwrap();
+        let branch_name = String::from_utf8(output.stdout).unwrap();
+        assert!(branch_name.trim().starts_with("normandy/worktree-"));
+        assert_ne!(created_root, repository);
+        assert!(repository.join("apps").join("desktop").is_dir());
         std::fs::remove_dir_all(root).unwrap();
     }
 }
