@@ -1,0 +1,781 @@
+<!doctype html>
+<html lang="pt-BR">
+<head>
+  <meta charset="utf-8">
+  <meta name="viewport" content="width=device-width,initial-scale=1,viewport-fit=cover,interactive-widget=resizes-content">
+  <meta name="referrer" content="no-referrer">
+  <meta name="theme-color" content="#07111e">
+  <title>Parear com a Normandy</title>
+  <style nonce="__CSP_NONCE__">
+    :root {
+      color-scheme: dark;
+      font-family: "Segoe UI", system-ui, sans-serif;
+      background: #06101c;
+      color: #e6f1ff;
+      font-synthesis: none;
+      text-rendering: optimizeLegibility;
+      --panel: #0a1827;
+      --panel-raised: #0d1e30;
+      --border: #203b53;
+      --border-bright: #28617a;
+      --text-muted: #92a9bd;
+      --cyan: #58d5ec;
+      --green: #8be1bd;
+      --amber: #f1c77d;
+      --red: #ffaaa1;
+    }
+    * { box-sizing: border-box; }
+    html { min-height: 100%; background: #06101c; }
+    body {
+      min-width: 320px;
+      min-height: 100vh;
+      min-height: 100dvh;
+      margin: 0;
+      display: grid;
+      place-items: center;
+      padding: max(14px, env(safe-area-inset-top)) max(14px, env(safe-area-inset-right)) max(14px, env(safe-area-inset-bottom)) max(14px, env(safe-area-inset-left));
+      background: radial-gradient(ellipse at 50% -20%, #0d2940 0, transparent 56%), #06101c;
+      overscroll-behavior-y: contain;
+    }
+    button, select, textarea { font: inherit; }
+    button:focus-visible, select:focus-visible, textarea:focus-visible { outline: 2px solid var(--cyan); outline-offset: 3px; }
+    [hidden] { display: none !important; }
+
+    .pairing-card {
+      width: min(100%, 430px);
+      padding: clamp(20px, 6vw, 28px);
+      border: 1px solid var(--border);
+      border-radius: 16px;
+      background: linear-gradient(155deg, #0d1e30, var(--panel) 62%);
+      box-shadow: 0 20px 54px #0008;
+    }
+    .brand { display: flex; align-items: center; gap: 10px; margin-bottom: 24px; color: #e6f7ff; font-size: 14px; font-weight: 750; letter-spacing: .12em; }
+    .brand-mark { display: grid; width: 34px; height: 34px; place-items: center; border: 1px solid #3482a0; border-radius: 10px; color: #9ceeff; background: #0c2a3a; box-shadow: inset 0 0 18px #1bbbd522; }
+    .brand small { display: block; margin-top: 2px; color: #7693a9; font-size: 9px; letter-spacing: .16em; }
+    .eyebrow { margin: 0 0 8px; color: var(--cyan); font-size: 10px; font-weight: 700; letter-spacing: .16em; text-transform: uppercase; }
+    h1, h2, p { margin-top: 0; }
+    h1 { margin-bottom: 8px; color: #e9f7ff; font-size: clamp(21px, 6vw, 26px); line-height: 1.2; }
+    p { color: #b0c2d2; font-size: 14px; line-height: 1.55; }
+    .pairing-copy { margin-bottom: 0; }
+    .pairing-status { margin: 20px 0 0; padding: 12px 13px; border: 1px solid var(--border); border-radius: 9px; color: #aec5d8; background: #071321; }
+    .pairing-status[data-state="success"] { border-color: #276d58; color: var(--green); }
+    .pairing-status[data-state="error"] { border-color: #75464a; color: #ffc1b8; }
+    .pairing-card footer { margin-top: 18px; color: #7890a4; font-size: 11px; line-height: 1.5; }
+
+    body[data-screen="workspace"] { display: block; padding: max(12px, env(safe-area-inset-top)) max(12px, env(safe-area-inset-right)) max(16px, env(safe-area-inset-bottom)) max(12px, env(safe-area-inset-left)); }
+    .mobile-workspace { width: min(100%, 1020px); min-height: calc(100vh - 28px); min-height: calc(100dvh - 28px); margin: 0 auto; }
+    .mobile-workspace[hidden] { display: none; }
+    .workspace-header { display: flex; align-items: center; justify-content: space-between; gap: 14px; padding: 8px 2px 16px; border-bottom: 1px solid #173148; }
+    .workspace-header .brand { margin: 0; }
+    .connection-badge { display: inline-flex; flex: 0 0 auto; align-items: center; gap: 8px; max-width: 52%; padding: 8px 11px; border: 1px solid var(--border); border-radius: 999px; color: var(--amber); background: #111c28; font-size: 12px; font-weight: 650; }
+    .connection-dot { width: 8px; height: 8px; flex: 0 0 8px; border-radius: 50%; background: currentColor; box-shadow: 0 0 12px currentColor; }
+    .connection-badge[data-state="connected"] { border-color: #276d58; color: var(--green); background: #0b241f; }
+    .connection-badge[data-state="disconnected"] { border-color: #75464a; color: var(--red); background: #2a171b; }
+    .connection-badge[data-state="checking"] { color: var(--amber); }
+    .workspace-main { display: grid; grid-template-columns: minmax(230px, .72fr) minmax(0, 1.5fr); align-items: start; gap: 14px; padding-top: 16px; }
+    .panel { min-width: 0; padding: clamp(16px, 3vw, 22px); border: 1px solid var(--border); border-radius: 13px; background: linear-gradient(155deg, #0b1b2b, #081522); box-shadow: 0 12px 32px #0004; }
+    .panel h1 { margin-bottom: 6px; font-size: 19px; }
+    .panel-intro { margin-bottom: 18px; color: var(--text-muted); font-size: 12px; }
+    .auth-line { display: flex; align-items: center; gap: 8px; margin: 12px 0 0; color: var(--green); font-size: 12px; }
+    .auth-line[data-state="expired"] { color: var(--red); }
+    .auth-line[data-state="checking"] { color: var(--amber); }
+    .auth-check { width: 17px; height: 17px; display: grid; place-items: center; border: 1px solid currentColor; border-radius: 50%; font-size: 11px; }
+    .field { display: grid; gap: 7px; min-width: 0; margin-top: 15px; }
+    .field label { color: #b9ccdc; font-size: 12px; font-weight: 650; }
+    .field select, .field textarea { width: 100%; min-width: 0; border: 1px solid #24435b; border-radius: 9px; color: #e3f0fa; background: #071321; }
+    .field select { min-height: 43px; padding: 0 11px; }
+    .field select:disabled { color: #8ba1b3; opacity: 1; }
+    .field textarea { min-height: clamp(150px, 34dvh, 300px); padding: 13px; resize: vertical; line-height: 1.55; }
+    .field textarea::placeholder { color: #718ba1; }
+    .field textarea:focus { border-color: #3185a2; outline: none; box-shadow: 0 0 0 3px #2ac4e21b; }
+    .field textarea:disabled { opacity: .75; }
+    .field-hint { margin: 0; color: #7f98ad; font-size: 11px; line-height: 1.45; }
+    .send-row { display: flex; flex-wrap: wrap; align-items: center; gap: 10px; margin-top: 14px; }
+    .send-button, .retry-button { min-height: 42px; padding: 0 14px; border: 1px solid #24445c; border-radius: 9px; color: #93aabc; background: #142332; font-size: 12px; font-weight: 700; }
+    .send-button:disabled { cursor: not-allowed; opacity: .7; }
+    .send-button:not(:disabled) { border-color: #2b829d; color: #e1fbff; background: linear-gradient(135deg, #10516a, #0c364b); cursor: pointer; box-shadow: 0 0 18px #1ac8e31c; }
+    .send-note { flex: 1 1 150px; margin: 0; color: #d5b778; font-size: 11px; line-height: 1.4; }
+    .request-reference { overflow-wrap: anywhere; }
+    .request-reference code { color: #b9e7f2; font-size: 10px; }
+    .notice { margin: 14px 0 0; padding: 11px 12px; border: 1px solid #67532f; border-radius: 9px; color: #f1d59c; background: #251f14; font-size: 12px; line-height: 1.45; }
+    .notice[hidden] { display: none; }
+    .notice--error { border-color: #75464a; color: #ffc1b8; background: #29191d; }
+    .notice[data-state="success"] { border-color: #276d58; color: var(--green); background: #0b241f; }
+    .notice p { margin: 0; color: inherit; font-size: inherit; }
+    .notice-actions { margin-top: 10px; }
+    .retry-button { min-height: 36px; border-color: #3b6077; color: #c7e8f2; background: #0c2634; cursor: pointer; }
+    .retry-button:disabled { cursor: wait; opacity: .6; }
+    .workspace-footer { margin: 14px 2px 0; color: #6f899e; font-size: 10px; line-height: 1.5; }
+
+    @media (max-width: 700px) {
+      body[data-screen="workspace"] { padding: max(10px, env(safe-area-inset-top)) max(10px, env(safe-area-inset-right)) max(12px, env(safe-area-inset-bottom)) max(10px, env(safe-area-inset-left)); }
+      .mobile-workspace { min-height: calc(100vh - 22px); min-height: calc(100dvh - 22px); }
+      .workspace-header { align-items: flex-start; padding-bottom: 12px; }
+      .workspace-header .brand { font-size: 12px; }
+      .brand-mark { width: 31px; height: 31px; }
+      .connection-badge { max-width: 54%; padding: 7px 9px; font-size: 10px; }
+      .workspace-main { grid-template-columns: minmax(0, 1fr); gap: 10px; padding-top: 10px; }
+      .panel { padding: 15px; border-radius: 11px; }
+      .panel h1 { font-size: 17px; }
+      .panel-intro { margin-bottom: 12px; }
+      .field { margin-top: 12px; }
+      .field textarea { min-height: clamp(132px, 27dvh, 230px); resize: vertical; }
+      .send-row { align-items: stretch; }
+      .send-button { flex: 0 0 auto; }
+      .send-note { flex-basis: 120px; }
+      .workspace-footer { margin-top: 10px; padding-bottom: 4px; }
+    }
+    @media (max-width: 390px) {
+      .connection-badge { max-width: 56%; gap: 6px; font-size: 9px; }
+      .workspace-header .brand { letter-spacing: .08em; }
+    }
+    @media (max-height: 520px) and (orientation: landscape) {
+      body[data-screen="workspace"] { padding-top: 8px; }
+      .workspace-header { padding-bottom: 8px; }
+      .workspace-main { grid-template-columns: minmax(210px, .7fr) minmax(0, 1.3fr); gap: 9px; padding-top: 9px; }
+      .panel { padding: 12px; }
+      .field textarea { min-height: 108px; }
+    }
+    @media (prefers-reduced-motion: no-preference) {
+      .panel, .pairing-card { animation: arrive .18s ease-out both; }
+      @keyframes arrive { from { opacity: 0; transform: translateY(5px); } to { opacity: 1; transform: translateY(0); } }
+    }
+  </style>
+</head>
+<body data-screen="pairing">
+  <main id="pairing-screen" class="pairing-card">
+    <div class="brand"><span class="brand-mark" aria-hidden="true">N</span><span>NORMANDY<small>MOBILE BRIDGE</small></span></div>
+    <p class="eyebrow">TAILSCALE · HTTPS</p>
+    <h1>Parear celular</h1>
+    <p class="pairing-copy">Este convite vale apenas para esta Normandy e requer o dispositivo autorizado no Tailscale.</p>
+    <p id="pairing-status" class="pairing-status" role="status" aria-live="polite">Validando convite temporário…</p>
+    <footer>A credencial não será exibida nem gravada no armazenamento do navegador. Ela permanece apenas na memória desta aba.</footer>
+  </main>
+
+  <section id="mobile-workspace" class="mobile-workspace" aria-label="Normandy Mobile Bridge" hidden>
+    <header class="workspace-header">
+      <div class="brand"><span class="brand-mark" aria-hidden="true">N</span><span>NORMANDY<small>MOBILE BRIDGE</small></span></div>
+      <div id="connection-badge" class="connection-badge" data-state="checking" role="status" aria-live="polite">
+        <span class="connection-dot" aria-hidden="true"></span><span id="connection-label">Verificando conexão…</span>
+      </div>
+    </header>
+
+    <main class="workspace-main">
+      <section class="panel context-panel" aria-labelledby="context-title">
+        <p class="eyebrow">CONTEXTO</p>
+        <h1 id="context-title">Projeto e sessão</h1>
+        <p class="panel-intro">Destino vinculado à conversa ativa no Desktop. A troca de projeto/sessão será habilitada com o catálogo da Etapa 6.</p>
+        <div class="field">
+          <label for="project-select">Projeto</label>
+          <select id="project-select" disabled aria-describedby="project-hint">
+            <option value="">Carregando projeto ativo…</option>
+          </select>
+          <p id="project-hint" class="field-hint">Troca de projeto será disponibilizada após o catálogo da Etapa 6.</p>
+        </div>
+        <p id="worktree-line" class="field-hint" hidden></p>
+        <div class="field">
+          <label for="session-select">Sessão</label>
+          <select id="session-select" disabled aria-describedby="session-hint">
+            <option value="">Carregando sessão ativa…</option>
+          </select>
+          <p id="session-hint" class="field-hint">O envio fica vinculado à sessão ativa no Desktop; o celular não escolhe IDs.</p>
+        </div>
+        <p id="model-line" class="field-hint">Modelo: verificando seleção explícita…</p>
+        <p id="auth-line" class="auth-line" data-state="checking" role="status" aria-live="polite">
+          <span class="auth-check" aria-hidden="true">…</span><span id="auth-label">Confirmando autenticação…</span>
+        </p>
+        <p id="context-blocked" class="notice" role="status" aria-live="polite" hidden></p>
+        <button id="refresh-context" class="retry-button" type="button">Atualizar destino</button>
+      </section>
+
+      <section class="panel prompt-panel" aria-labelledby="prompt-title">
+        <p class="eyebrow">CONVERSA ATIVA · ENVIO CONTROLADO</p>
+        <h1 id="prompt-title">Nova mensagem</h1>
+        <p class="panel-intro">O prompt será encaminhado ao destino exibido usando o fluxo de envio protegido da Normandy Desktop.</p>
+        <div class="field">
+          <label for="prompt-input">Prompt</label>
+          <textarea id="prompt-input" maxlength="3000" enterkeyhint="enter" autocapitalize="sentences" spellcheck="true" placeholder="Escreva seu prompt…"></textarea>
+        </div>
+        <div class="send-row">
+          <button id="send-prompt" class="send-button" type="button" disabled aria-disabled="true">Enviar prompt</button>
+          <button id="check-receipt" class="retry-button" type="button" hidden>Consultar recibo</button>
+          <button id="retry-send" class="retry-button" type="button" hidden>Tentar novamente</button>
+          <p id="send-note" class="send-note">Aguardando contexto, conexão e modelo explícito.</p>
+        </div>
+        <div id="send-status" class="notice" role="status" aria-live="polite" hidden></div>
+        <p id="send-request-reference" class="field-hint request-reference" role="note" hidden>RequestId para rastreamento: <code id="send-request-id"></code></p>
+        <p id="send-opencode-reference" class="field-hint request-reference" role="note" hidden>RequestId OpenCode: <code id="send-opencode-id"></code></p>
+        <div id="connection-alert" class="notice notice--error" role="alert" hidden>
+          <p id="connection-error-text"></p>
+          <div class="notice-actions"><button id="retry-connection" class="retry-button" type="button">Tentar reconectar</button></div>
+        </div>
+        <div id="session-expired" class="notice notice--error" role="alert" hidden>
+          <p>Sessão expirada ou revogada. O rascunho continua nesta aba; gere um novo QR na Normandy Desktop para parear novamente.</p>
+        </div>
+      </section>
+    </main>
+    <p class="workspace-footer">A credencial e o rascunho ficam apenas nesta aba. O Desktop recebe o prompt e reutiliza as validações e proteções normais de envio.</p>
+  </section>
+
+  <script nonce="__CSP_NONCE__">
+    (() => {
+      const pairingScreen = document.getElementById('pairing-screen');
+      const pairingStatus = document.getElementById('pairing-status');
+      const workspace = document.getElementById('mobile-workspace');
+      const connectionBadge = document.getElementById('connection-badge');
+      const connectionLabel = document.getElementById('connection-label');
+      const authLine = document.getElementById('auth-line');
+      const authLabel = document.getElementById('auth-label');
+      const connectionAlert = document.getElementById('connection-alert');
+      const connectionErrorText = document.getElementById('connection-error-text');
+      const retryButton = document.getElementById('retry-connection');
+      const sessionExpired = document.getElementById('session-expired');
+      const contextBlocked = document.getElementById('context-blocked');
+      const projectSelect = document.getElementById('project-select');
+      const sessionSelect = document.getElementById('session-select');
+      const worktreeLine = document.getElementById('worktree-line');
+      const modelLine = document.getElementById('model-line');
+      const refreshContextButton = document.getElementById('refresh-context');
+      const promptInput = document.getElementById('prompt-input');
+      const sendButton = document.getElementById('send-prompt');
+      const checkReceiptButton = document.getElementById('check-receipt');
+      const retrySendButton = document.getElementById('retry-send');
+      const requestReference = document.getElementById('send-request-reference');
+      const requestIdLabel = document.getElementById('send-request-id');
+      const openCodeRequestReference = document.getElementById('send-opencode-reference');
+      const openCodeRequestIdLabel = document.getElementById('send-opencode-id');
+      const sendNote = document.getElementById('send-note');
+      const sendStatus = document.getElementById('send-status');
+      let bearer = '';
+      let healthTimer = 0;
+      let healthRequest = null;
+      let contextSnapshot = null;
+      let pendingRequestId = null;
+      let pendingPrompt = null;
+      let submissionPending = false;
+      let submissionUnconfirmed = false;
+      let submissionRetryRequired = false;
+      let bootstrap = new URLSearchParams(window.location.hash.slice(1)).get('bootstrap') ?? '';
+      history.replaceState(null, '', window.location.pathname);
+
+      function showPairingError(message) {
+        pairingStatus.dataset.state = 'error';
+        pairingStatus.textContent = message;
+      }
+
+      function setConnection(state, label) {
+        connectionBadge.dataset.state = state;
+        connectionLabel.textContent = label;
+        updateSendButton();
+      }
+
+      function setAuthentication(state, label) {
+        authLine.dataset.state = state;
+        authLabel.textContent = label;
+        authLine.querySelector('.auth-check').textContent = state === 'authenticated' ? '✓' : state === 'expired' ? '!' : '…';
+        updateSendButton();
+      }
+
+      function showWorkspace() {
+        pairingScreen.hidden = true;
+        workspace.hidden = false;
+        document.body.dataset.screen = 'workspace';
+        document.title = 'Normandy Mobile';
+      }
+
+      function updateSendButton() {
+        const prompt = promptInput.value;
+        const withinLimit = new TextEncoder().encode(prompt).byteLength <= 12 * 1024;
+        const canSubmit = Boolean(bearer)
+          && connectionBadge.dataset.state === 'connected'
+          && contextSnapshot?.canSubmit === true
+          && prompt.trim().length > 0
+          && withinLimit
+          && !submissionPending
+          && !submissionUnconfirmed
+          && !submissionRetryRequired;
+        sendButton.disabled = !canSubmit;
+        sendButton.setAttribute('aria-disabled', String(!canSubmit));
+        promptInput.disabled = submissionPending || submissionUnconfirmed;
+        retrySendButton.hidden = !submissionRetryRequired || !bearer;
+        retrySendButton.disabled = !bearer || !contextSnapshot?.canSubmit || submissionPending;
+        if (!withinLimit) {
+          sendNote.textContent = 'O prompt excede o limite de 12 KiB. Reduza o texto antes de enviar.';
+        } else if (submissionUnconfirmed) {
+          sendNote.textContent = 'Estado não confirmado. Consulte o mesmo recibo; não reenvie este prompt.';
+        } else if (submissionRetryRequired) {
+          sendNote.textContent = 'A tentativa terminou sem resposta utilizável. Confira o Desktop; uma nova tentativa exige ação explícita.';
+        } else if (submissionPending) {
+          sendNote.textContent = 'Enviando e aguardando o resultado do OpenCode pela Normandy Desktop…';
+        } else if (contextSnapshot?.canSubmit !== true) {
+          sendNote.textContent = contextSnapshot?.blockedReason ?? 'Atualize o contexto ativo na Normandy Desktop.';
+        } else {
+          sendNote.textContent = 'O envio usa o modelo e a sessão ativos no Desktop.';
+        }
+      }
+
+      function parseContextSnapshot(value) {
+        if (!value || typeof value !== 'object'
+          || !Number.isSafeInteger(value.contextRevision) || value.contextRevision < 1
+          || !['project', 'personal'].includes(value.instance)
+          || !(value.projectId === null || (typeof value.projectId === 'string' && value.projectId.length <= 128))
+          || !(value.worktreeId === null || (typeof value.worktreeId === 'string' && value.worktreeId.length <= 128))
+          || !(value.sessionId === null || (typeof value.sessionId === 'string' && value.sessionId.length <= 128))
+          || typeof value.projectLabel !== 'string' || value.projectLabel.length > 160
+          || !(value.worktreeLabel === null || (typeof value.worktreeLabel === 'string' && value.worktreeLabel.length <= 160))
+          || !(value.sessionTitle === null || (typeof value.sessionTitle === 'string' && value.sessionTitle.length <= 160))
+          || !(value.modelProviderId === null || (typeof value.modelProviderId === 'string' && value.modelProviderId.length <= 160))
+          || !(value.modelId === null || (typeof value.modelId === 'string' && value.modelId.length <= 160))
+          || !(value.modelVariant === null || (typeof value.modelVariant === 'string' && value.modelVariant.length <= 160))
+          || !(value.modelLabel === null || (typeof value.modelLabel === 'string' && value.modelLabel.length <= 160))
+          || typeof value.canSubmit !== 'boolean'
+          || !(value.blockedReason === null || (typeof value.blockedReason === 'string' && value.blockedReason.length <= 240))) {
+          throw new Error('O contexto ativo retornado pela Normandy não passou na validação.');
+        }
+        if (value.canSubmit && (!value.sessionId || !value.modelProviderId || !value.modelId
+          || (value.instance === 'project' && (!value.projectId || !value.worktreeId)))) {
+          throw new Error('A Normandy marcou como enviável um destino sem projeto/sessão/modelo completos.');
+        }
+        return value;
+      }
+
+      function applyContextSnapshot(snapshot) {
+        contextSnapshot = snapshot;
+        projectSelect.options[0].textContent = snapshot.projectLabel;
+        sessionSelect.options[0].textContent = snapshot.sessionTitle ?? 'Nenhuma sessão ativa selecionada';
+        worktreeLine.hidden = snapshot.instance === 'personal' || !snapshot.worktreeLabel;
+        worktreeLine.textContent = snapshot.worktreeLabel ? `Worktree ativa: ${snapshot.worktreeLabel}` : '';
+        modelLine.textContent = snapshot.modelLabel ? `Modelo ativo: ${snapshot.modelLabel}` : 'Modelo: selecione um modelo explicitamente no Desktop.';
+        contextBlocked.hidden = snapshot.canSubmit;
+        contextBlocked.textContent = snapshot.canSubmit
+          ? ''
+          : snapshot.blockedReason ?? 'Selecione um projeto, sessão e modelo ativos no Desktop.';
+        updateSendButton();
+      }
+
+      async function refreshMobileContext(activeBearer) {
+        if (!activeBearer) return false;
+        const response = await fetch('/v1/context', {
+          method: 'GET',
+          credentials: 'omit',
+          cache: 'no-store',
+          headers: { Authorization: `Bearer ${activeBearer}` },
+        });
+        if (response.status === 401) {
+          expireSession();
+          return false;
+        }
+        if (response.status === 409) {
+          contextSnapshot = null;
+          contextBlocked.textContent = 'O contexto ativo ainda não foi sincronizado pelo Desktop. Aguarde ou atualize o destino.';
+          contextBlocked.hidden = false;
+          updateSendButton();
+          return false;
+        }
+        if (!response.ok) throw new Error('Não foi possível atualizar o destino ativo da Normandy.');
+        const snapshot = parseContextSnapshot(await response.json());
+        if (bearer !== activeBearer) return false;
+        applyContextSnapshot(snapshot);
+        return true;
+      }
+
+      function showSendStatus(message, state) {
+        sendStatus.dataset.state = state;
+        sendStatus.textContent = message;
+        sendStatus.hidden = false;
+      }
+
+      function updateOpenCodeRequestId(value) {
+        if (typeof value !== 'string' || !value || value.length > 256 || /[\u0000-\u001f\u007f]/.test(value)) return;
+        openCodeRequestIdLabel.textContent = value;
+        openCodeRequestReference.hidden = false;
+      }
+
+      function completeCompletedRequest(requestId, submittedText) {
+        if (pendingRequestId !== requestId) return;
+        submissionPending = false;
+        submissionUnconfirmed = false;
+        submissionRetryRequired = false;
+        pendingRequestId = null;
+        pendingPrompt = null;
+        checkReceiptButton.hidden = true;
+        if (promptInput.value === submittedText) promptInput.value = '';
+        showSendStatus('O OpenCode concluiu a resposta. Confira-a na conversa do Desktop.', 'success');
+        updateSendButton();
+      }
+
+      function failKnownRequest(requestId, message) {
+        if (pendingRequestId !== requestId) return;
+        submissionPending = false;
+        submissionUnconfirmed = false;
+        pendingRequestId = null;
+        pendingPrompt = null;
+        checkReceiptButton.hidden = true;
+        submissionRetryRequired = true;
+        showSendStatus(message, 'error');
+        updateSendButton();
+      }
+
+      function markRequestWithoutResponse(requestId, message) {
+        failKnownRequest(requestId, message || 'O OpenCode aceitou a mensagem, mas não retornou resposta textual. Confira o Desktop antes de tentar novamente.');
+      }
+
+      function markRequestUnconfirmed(requestId, message) {
+        if (pendingRequestId !== requestId) return;
+        submissionPending = false;
+        submissionUnconfirmed = true;
+        checkReceiptButton.hidden = !bearer;
+        checkReceiptButton.disabled = !bearer;
+        showSendStatus(message, 'error');
+        updateSendButton();
+      }
+
+      async function pollRequestStatus(requestId, submittedText, timeoutMs = 60_000) {
+        const deadline = Date.now() + timeoutMs;
+        while (bearer && pendingRequestId === requestId && Date.now() < deadline) {
+          try {
+            const activeBearer = bearer;
+            const response = await fetch(`/v1/requests/${encodeURIComponent(requestId)}`, {
+              method: 'GET',
+              credentials: 'omit',
+              cache: 'no-store',
+              headers: { Authorization: `Bearer ${activeBearer}` },
+            });
+            if (response.status === 401) {
+              expireSession();
+              markRequestUnconfirmed(requestId, 'A sessão expirou durante a confirmação. Não reenvie automaticamente.');
+              return;
+            }
+            if (response.status === 404) {
+              markRequestUnconfirmed(requestId, 'A Normandy ainda não confirmou se recebeu este prompt. Consulte o mesmo recibo; não reenvie.');
+              return;
+            }
+            if (!response.ok) throw new Error('Não foi possível consultar o recibo do envio.');
+            const receipt = await response.json();
+            if (receipt?.requestId !== requestId || !['queued', 'dispatched', 'completed', 'noResponse', 'failed', 'unconfirmed'].includes(receipt.status)
+              || !(receipt.openCodeRequestId === null || (typeof receipt.openCodeRequestId === 'string'
+                && receipt.openCodeRequestId.length > 0 && receipt.openCodeRequestId.length <= 256
+                && !/[\u0000-\u001f\u007f]/.test(receipt.openCodeRequestId)))) {
+              throw new Error('O recibo do envio não corresponde ao pedido.');
+            }
+            updateOpenCodeRequestId(receipt.openCodeRequestId);
+            if (receipt.status === 'completed') {
+              completeCompletedRequest(requestId, submittedText);
+              return;
+            }
+            if (receipt.status === 'noResponse') {
+              markRequestWithoutResponse(requestId, typeof receipt.error === 'string' ? receipt.error : null);
+              return;
+            }
+            if (receipt.status === 'failed') {
+              failKnownRequest(requestId, typeof receipt.error === 'string' ? receipt.error : 'A Normandy bloqueou o envio; o rascunho foi preservado.');
+              return;
+            }
+            if (receipt.status === 'unconfirmed') {
+              markRequestUnconfirmed(requestId, typeof receipt.error === 'string' ? receipt.error : 'Estado não confirmado; não reenvie automaticamente.');
+              return;
+            }
+            showSendStatus(receipt.status === 'dispatched'
+              ? 'O OpenCode está processando a mensagem pela Normandy Desktop…'
+              : 'A Normandy recebeu a solicitação e está validando o destino…', 'pending');
+            await new Promise((resolve) => window.setTimeout(resolve, 1_500));
+          } catch {
+            if (pendingRequestId !== requestId) return;
+            await new Promise((resolve) => window.setTimeout(resolve, 1_000));
+          }
+        }
+        markRequestUnconfirmed(requestId, 'O envio não foi confirmado dentro do tempo permitido. Consulte o mesmo recibo; não reenviaremos o prompt.');
+      }
+
+      async function sendPrompt() {
+        if (!bearer || !contextSnapshot?.canSubmit || submissionPending || submissionUnconfirmed || submissionRetryRequired) return;
+        const text = promptInput.value;
+        const textBytes = new TextEncoder().encode(text).byteLength;
+        if (!text.trim()) return;
+        if (textBytes > 12 * 1024) {
+          showSendStatus('O prompt excede o limite de 12 KiB. Reduza o texto antes de enviar.', 'error');
+          updateSendButton();
+          return;
+        }
+
+        const requestId = crypto.randomUUID();
+        pendingRequestId = requestId;
+        pendingPrompt = text;
+        requestIdLabel.textContent = requestId;
+        requestReference.hidden = false;
+        openCodeRequestIdLabel.textContent = '';
+        openCodeRequestReference.hidden = true;
+        submissionPending = true;
+        submissionUnconfirmed = false;
+        sendStatus.hidden = true;
+        checkReceiptButton.hidden = true;
+        updateSendButton();
+        showSendStatus('Enviando uma única solicitação à Normandy Desktop…', 'pending');
+        const activeBearer = bearer;
+        const controller = new AbortController();
+        const timeout = window.setTimeout(() => controller.abort(), 8_000);
+        try {
+          const response = await fetch('/v1/messages', {
+            method: 'POST',
+            credentials: 'omit',
+            cache: 'no-store',
+            headers: { Authorization: `Bearer ${activeBearer}`, 'Content-Type': 'application/json' },
+            body: JSON.stringify({ requestId, contextRevision: contextSnapshot.contextRevision, text }),
+            signal: controller.signal,
+          });
+          if (response.status === 401) {
+            expireSession();
+            markRequestUnconfirmed(requestId, 'A sessão expirou durante o envio. Não reenvie automaticamente.');
+            return;
+          }
+          if (response.status === 409) {
+            await refreshMobileContext(activeBearer).catch(() => false);
+            failKnownRequest(requestId, 'O destino mudou ou está ocupado. Confira projeto, sessão e operação ativa no Desktop antes de reenviar.');
+            return;
+          }
+          if (response.status === 413) {
+            failKnownRequest(requestId, 'O prompt excede o limite do gateway. Reduza o texto; o conteúdo foi preservado.');
+            return;
+          }
+          if (response.status === 429) {
+            failKnownRequest(requestId, 'Já há outro envio móvel pendente ou o limite temporário foi atingido. Aguarde e tente novamente.');
+            return;
+          }
+          if (!response.ok) {
+            let errorMessage = 'A Normandy não aceitou o envio. O rascunho foi preservado.';
+            try {
+              const result = await response.json();
+              if (typeof result?.error === 'string') errorMessage = result.error;
+            } catch { /* mantém a mensagem segura padrão */ }
+            failKnownRequest(requestId, errorMessage);
+            return;
+          }
+          const queued = await response.json();
+          if (queued?.requestId !== requestId || !['queued', 'dispatched', 'completed', 'noResponse', 'failed', 'unconfirmed'].includes(queued.status)
+            || !(queued.openCodeRequestId === null || (typeof queued.openCodeRequestId === 'string'
+              && queued.openCodeRequestId.length > 0 && queued.openCodeRequestId.length <= 256
+              && !/[\u0000-\u001f\u007f]/.test(queued.openCodeRequestId)))) {
+            markRequestUnconfirmed(requestId, 'A resposta inicial não confirmou este recibo. Consulte o mesmo pedido; não reenvie.');
+            return;
+          }
+          updateOpenCodeRequestId(queued.openCodeRequestId);
+          if (queued.status === 'completed') {
+            completeCompletedRequest(requestId, text);
+            return;
+          }
+          if (queued.status === 'noResponse') {
+            markRequestWithoutResponse(requestId, typeof queued.error === 'string' ? queued.error : null);
+            return;
+          }
+          if (queued.status === 'failed') {
+            failKnownRequest(requestId, typeof queued.error === 'string' ? queued.error : 'A Normandy bloqueou o envio; o rascunho foi preservado.');
+            return;
+          }
+          showSendStatus(queued.status === 'dispatched'
+            ? 'O OpenCode está processando a mensagem pela Normandy Desktop…'
+            : 'A Normandy recebeu a solicitação e está validando o destino…', 'pending');
+          await pollRequestStatus(requestId, text);
+        } catch {
+          if (pendingRequestId === requestId) {
+            showSendStatus('A confirmação de rede foi interrompida. Consultando o mesmo recibo sem reenviar o prompt…', 'pending');
+            await pollRequestStatus(requestId, text);
+          }
+        } finally {
+          window.clearTimeout(timeout);
+          updateSendButton();
+        }
+      }
+
+      async function checkPendingReceipt() {
+        if (!pendingRequestId || !bearer) return;
+        const requestId = pendingRequestId;
+        const text = pendingPrompt ?? promptInput.value;
+        submissionPending = true;
+        submissionUnconfirmed = false;
+        checkReceiptButton.disabled = true;
+        checkReceiptButton.hidden = true;
+        showSendStatus('Consultando o mesmo recibo; nenhum prompt será reenviado…', 'pending');
+        updateSendButton();
+        await pollRequestStatus(requestId, text);
+        checkReceiptButton.disabled = false;
+      }
+
+      function showDisconnected(message) {
+        setConnection('disconnected', 'Desconectado');
+        setAuthentication('checking', 'Autenticação aguardando reconexão');
+        connectionErrorText.textContent = message;
+        connectionAlert.hidden = false;
+        updateSendButton();
+      }
+
+      function expireSession() {
+        bearer = '';
+        if (healthTimer) window.clearInterval(healthTimer);
+        healthTimer = 0;
+        setConnection('connected', 'Conectado');
+        setAuthentication('expired', 'Sessão expirada');
+        connectionAlert.hidden = true;
+        sessionExpired.hidden = false;
+        if (pendingRequestId) {
+          submissionPending = false;
+          submissionUnconfirmed = true;
+          checkReceiptButton.hidden = true;
+          showSendStatus('A sessão expirou antes da confirmação final. O prompt não será reenviado automaticamente.', 'error');
+        }
+        updateSendButton();
+      }
+
+      function startHealthChecks() {
+        if (healthTimer) window.clearInterval(healthTimer);
+        healthTimer = window.setInterval(() => {
+          if (bearer && navigator.onLine && document.visibilityState === 'visible') {
+            void checkAuthentication();
+          }
+        }, 30_000);
+      }
+
+      async function checkAuthentication() {
+        if (!bearer) return false;
+        if (healthRequest) return healthRequest;
+        const activeBearer = bearer;
+        const controller = new AbortController();
+        const timeout = window.setTimeout(() => controller.abort(), 5_000);
+        healthRequest = fetch('/v1/health', {
+          method: 'GET',
+          credentials: 'omit',
+          cache: 'no-store',
+          headers: { Authorization: `Bearer ${activeBearer}` },
+          signal: controller.signal,
+        }).then(async (response) => {
+          if (response.status === 401) {
+            expireSession();
+            return false;
+          }
+          if (!response.ok) {
+            showDisconnected('A Normandy não respondeu à verificação. Seu rascunho foi preservado nesta aba.');
+            return false;
+          }
+          let health;
+          try {
+            health = await response.json();
+          } catch {
+            showDisconnected('A resposta de conexão da Normandy não pôde ser validada.');
+            return false;
+          }
+          if (health?.healthy !== true || health?.apiVersion !== 1 || bearer !== activeBearer) {
+            if (bearer === activeBearer) showDisconnected('A resposta de conexão da Normandy não passou na validação.');
+            return false;
+          }
+          setConnection('connected', 'Conectado');
+          setAuthentication('authenticated', 'Autenticação confirmada');
+          connectionAlert.hidden = true;
+          sessionExpired.hidden = true;
+          await refreshMobileContext(activeBearer);
+          return bearer === activeBearer;
+        }).catch(() => {
+          if (bearer === activeBearer) showDisconnected('Sem resposta da Normandy. Confira a conexão Tailscale e tente novamente.');
+          return false;
+        }).finally(() => {
+          window.clearTimeout(timeout);
+          healthRequest = null;
+        });
+        return healthRequest;
+      }
+
+      retryButton.addEventListener('click', () => {
+        retryButton.disabled = true;
+        void checkAuthentication().finally(() => { retryButton.disabled = false; });
+      });
+      refreshContextButton.addEventListener('click', () => {
+        refreshContextButton.disabled = true;
+        void refreshMobileContext(bearer)
+          .catch(() => {
+            contextBlocked.textContent = 'Não foi possível atualizar o contexto. Confira o Desktop e tente novamente.';
+            contextBlocked.hidden = false;
+          })
+          .finally(() => { refreshContextButton.disabled = false; });
+      });
+      promptInput.addEventListener('input', updateSendButton);
+      sendButton.addEventListener('click', () => { void sendPrompt(); });
+      checkReceiptButton.addEventListener('click', () => { void checkPendingReceipt(); });
+      retrySendButton.addEventListener('click', () => {
+        if (!submissionRetryRequired || !bearer || submissionPending || submissionUnconfirmed) return;
+        retrySendButton.disabled = true;
+        const activeBearer = bearer;
+        void refreshMobileContext(activeBearer).then((refreshed) => {
+          if (!refreshed || bearer !== activeBearer || contextSnapshot?.canSubmit !== true) return;
+          submissionRetryRequired = false;
+          sendStatus.hidden = true;
+          updateSendButton();
+          void sendPrompt();
+        }).catch(() => {
+          sendNote.textContent = 'Não foi possível confirmar o destino atualizado. O prompt foi preservado; tente atualizar o contexto.';
+        }).finally(() => {
+          retrySendButton.disabled = false;
+          updateSendButton();
+        });
+      });
+
+      window.addEventListener('offline', () => {
+        if (bearer) showDisconnected('Sem conexão de rede. Seu rascunho foi preservado nesta aba.');
+      });
+      window.addEventListener('online', () => { void checkAuthentication(); });
+      document.addEventListener('visibilitychange', () => {
+        if (document.visibilityState === 'visible') void checkAuthentication();
+      });
+      window.addEventListener('pagehide', () => {
+        bearer = '';
+        bootstrap = '';
+        if (healthTimer) window.clearInterval(healthTimer);
+      }, { once: true });
+
+      if (!bootstrap) {
+        showPairingError('O convite não está presente. Gere um novo QR na Normandy Desktop.');
+        return;
+      }
+
+      const invitation = bootstrap;
+      bootstrap = '';
+      const pairController = new AbortController();
+      const pairTimeout = window.setTimeout(() => pairController.abort(), 8_000);
+      fetch('/v1/pair/complete', {
+        method: 'POST',
+        credentials: 'omit',
+        cache: 'no-store',
+        headers: { 'Content-Type': 'application/json' },
+        body: JSON.stringify({ bootstrap: invitation }),
+        signal: pairController.signal,
+      }).then(async (response) => {
+        if (response.status === 401) return showPairingError('O convite expirou ou já foi utilizado. Gere um novo QR na Normandy Desktop.');
+        if (response.status === 403) return showPairingError('A origem HTTPS não corresponde ao Tailscale Serve esperado.');
+        if (response.status === 429) return showPairingError('Muitas tentativas de pareamento. Aguarde e gere outro QR.');
+        if (!response.ok) return showPairingError('A Normandy recusou o pareamento. Gere um novo QR e tente novamente.');
+
+        let paired;
+        try {
+          paired = await response.json();
+        } catch {
+          return showPairingError('A resposta de pareamento não pôde ser validada. Gere outro QR.');
+        }
+        if (typeof paired?.token !== 'string'
+          || !/^[A-Za-z0-9_-]{43}$/.test(paired.token)
+          || typeof paired.deviceId !== 'string'
+          || !/^[A-Za-z0-9_-]{22}$/.test(paired.deviceId)
+          || typeof paired.expiresAtUnixMs !== 'number'
+          || !Number.isFinite(paired.expiresAtUnixMs)
+          || paired.expiresAtUnixMs <= Date.now()) {
+          return showPairingError('A resposta de pareamento não passou na validação. Gere outro QR.');
+        }
+
+        bearer = paired.token;
+        setAuthentication('checking', 'Confirmando autenticação…');
+        showWorkspace();
+        startHealthChecks();
+        await checkAuthentication();
+      }).catch(() => {
+        showPairingError('Não foi possível alcançar a Normandy por HTTPS. Confira Tailscale e tente novamente.');
+      }).finally(() => { window.clearTimeout(pairTimeout); });
+    })();
+  </script>
+</body>
+</html>

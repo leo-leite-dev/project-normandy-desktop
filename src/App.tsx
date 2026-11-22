@@ -7,6 +7,7 @@ import { AssistantPanel } from './components/AssistantPanel';
 import { ActivityPanel, ActivityTaskLabelContext } from './components/ActivityPanel';
 import { ChatPanel } from './components/ChatPanel';
 import { ConnectionBadge } from './components/ConnectionBadge';
+import { MobileBridgeControl } from './components/MobileBridgeControl';
 import { ProjectPanel } from './components/ProjectPanel';
 import { ProjectTabs } from './components/ProjectTabs';
 import { InstructionsDialog } from './components/InstructionsDialog';
@@ -43,6 +44,7 @@ import { projectRegistry, type ProjectExecutionContext, type ProjectRegistrySnap
 import { emptyWorkspaceSessionState, workspaceContextKey, workspaceSessionKey, workspaceStateStore, type OperationReference, type WorkspaceContext } from './services/workspace-state';
 import { createSingleFlightRequest, startHealthPolling } from './services/connection-health';
 import { taskCoordinator } from './services/task-coordinator';
+import { mobileModelSelectionFromTarget, mobileOpenCodeOutcome, mobileOpenCodeOutcomeFromHistory, mobileOutcomeAfterSendError, mobileRequestErrorCode, type MobileBridgeContextInput, type MobileBridgeContextSnapshot, type MobileBridgeSendOutcome } from './services/mobile-bridge';
 
 const MirrorDialog = lazy(() => import('./components/MirrorDialog').then((module) => ({ default: module.MirrorDialog })));
 
@@ -224,6 +226,38 @@ interface CompletedConversationResponse {
   attachments: ChatAttachment[];
 }
 
+interface MobileSendTarget {
+  instance: 'project' | 'personal';
+  projectId: string | null;
+  worktreeId: string | null;
+  directory: string;
+  sessionId: string;
+  modelProviderId: string;
+  modelId: string;
+  modelVariant: string | null;
+}
+
+function mobileTargetMatches(expected: MobileSendTarget, current: MobileSendTarget | null): boolean {
+  return Boolean(current
+    && current.instance === expected.instance
+    && current.projectId === expected.projectId
+    && current.worktreeId === expected.worktreeId
+    && normalizedDirectory(current.directory) === normalizedDirectory(expected.directory)
+    && current.sessionId === expected.sessionId
+    && current.modelProviderId === expected.modelProviderId
+    && current.modelId === expected.modelId
+    && current.modelVariant === expected.modelVariant);
+}
+
+function mobileSnapshotMatchesTarget(snapshot: MobileBridgeContextSnapshot, target: MobileSendTarget): boolean {
+  return snapshot.instance === target.instance
+    && snapshot.projectId === target.projectId
+    && snapshot.worktreeId === target.worktreeId
+    && snapshot.sessionId === target.sessionId
+    && snapshot.modelProviderId === target.modelProviderId
+    && snapshot.modelId === target.modelId
+    && snapshot.modelVariant === target.modelVariant;
+}
 
 function App() {
   const nativeTestProject = import.meta.env.DEV
@@ -420,6 +454,17 @@ function App() {
   const selectedModel = personalMode
     ? sessionId ? personalSelectedModels[sessionId] ?? personalDefaultModel : personalDefaultModel
     : sessionId ? selectedModels[workspaceSessionKey(workspaceContext, sessionId)] ?? workspaceState.sessionStates[sessionId]?.selectedModel ?? contextualDefaultModel : contextualDefaultModel;
+  const mobileBridgeContextRef = useRef<MobileBridgeContextInput | null>(null);
+  const mobileSendTargetRef = useRef<MobileSendTarget | null>(null);
+  const mobileTargetStillCurrent = (target: MobileSendTarget) => {
+    const current = mobileSendTargetRef.current;
+    const context = mobileBridgeContextRef.current;
+    return mobileTargetMatches(target, current)
+      && activeSessionRef.current === target.sessionId
+      && context?.connected === true
+      && context.targetReady
+      && context.providerReady;
+  };
   const mirrorStateRef = useRef(mirrorState);
   mirrorStateRef.current = mirrorState;
   const personalModeRef = useRef(personalMode);
@@ -3241,18 +3286,46 @@ function App() {
     requestWorkMode: ChatWorkMode = 'general',
     visualAnalysis?: ProjectVisualAnalysis | null,
     visualTargetRoute?: string,
+    mobileTarget?: MobileSendTarget,
+    mobileRequestId?: string,
+    onMobileOutcome?: (outcome: MobileBridgeSendOutcome) => void,
   ): Promise<boolean> {
+    let mobileOutcomeReported = false;
+    const reportMobileOutcome = (outcome: MobileBridgeSendOutcome) => {
+      if (!mobileTarget || !onMobileOutcome || mobileOutcomeReported) return;
+      mobileOutcomeReported = true;
+      onMobileOutcome(outcome);
+    };
+    const mobileModel = mobileTarget ? mobileModelSelectionFromTarget(mobileTarget) : null;
+    if (mobileTarget && (sessionId !== mobileTarget.sessionId || !mobileTargetStillCurrent(mobileTarget))) {
+      setExecutionError('A conversa ativa mudou antes do envio móvel. Nenhum prompt foi encaminhado.');
+      reportMobileOutcome({ status: 'failed', errorCode: 'contextChanged' });
+      return false;
+    }
+    if (mobileTarget && !mobileModel) {
+      setExecutionError('O envio móvel foi bloqueado porque o modelo ou o identificador do pedido não pôde ser confirmado.');
+      reportMobileOutcome({ status: 'failed', errorCode: 'modelUnavailable' });
+      return false;
+    }
+    if (mobileTarget && !mobileRequestId) {
+      setExecutionError('O envio móvel foi bloqueado porque o identificador do pedido não pôde ser confirmado.');
+      reportMobileOutcome({ status: 'failed', errorCode: 'desktopBlocked' });
+      return false;
+    }
     if (projectFinishStageIsRunning()) {
       setExecutionError('Aguarde a finalização de etapa terminar antes de iniciar outra tarefa.');
+      reportMobileOutcome({ status: 'failed', errorCode: 'operationBusy' });
       return false;
     }
     const activeCoordinatedOperation = taskCoordinator.getActiveOperation();
     if (activeCoordinatedOperation) {
       setExecutionError(`Já existe uma operação ${activeCoordinatedOperation.status === 'unconfirmed' ? 'sem estado confirmado' : 'ativa'} em outro contexto. Aguarde seu término ou cancele a operação correspondente.`);
+      reportMobileOutcome({ status: 'failed', errorCode: 'operationBusy' });
       return false;
     }
     if (visualPreviewBusy) {
       setExecutionError('A Prévia Visual ainda está reconciliando a execução aceita. Aguarde; a tarefa não será reenviada.');
+      reportMobileOutcome({ status: 'failed', errorCode: 'operationBusy' });
       return false;
     }
     if (requestWorkMode === 'visual') {
@@ -3262,11 +3335,13 @@ function App() {
     const releaseSendGate = sendGateRef.current.acquire();
     if (!releaseSendGate) {
       setExecutionError('Já existe um envio em andamento nesta janela. A nova tentativa não foi enviada.');
+      reportMobileOutcome({ status: 'failed', errorCode: 'operationBusy' });
       return false;
     }
     const requestProjectAtSubmission = project;
     const requestWorkspaceContext: WorkspaceContext = { ...workspaceContext };
-    const operationId = crypto.randomUUID();
+    // Keep the gateway's idempotency key traceable through TaskCoordinator and OpenCode events.
+    const operationId = mobileRequestId ?? crypto.randomUUID();
     const worktreeAssetLockId = `visual-asset-send:${crypto.randomUUID()}`;
     const visualProjectAssetRequested = requestWorkMode === 'visual' && attachments.some((attachment) => attachment.visualAssetIntent === 'use_in_project');
     let worktreeAssetLockHeld = visualProjectAssetRequested;
@@ -3290,7 +3365,7 @@ function App() {
       setError('“Usar no projeto” exige uma worktree de projeto ativa na janela Normandy Desktop. Nenhuma imagem foi enviada ou substituída.');
       return false;
     }
-    const requestModel: ModelSelection | null = selectedModel;
+    const requestModel: ModelSelection | null = mobileTarget ? mobileModel : selectedModel;
     let submissionAcknowledged = false;
     let optimisticUserMessageId: string | null = null;
     let trackedOperation = false;
@@ -3673,7 +3748,12 @@ function App() {
       setVisualPreviewDraft(null);
       setVisualTaskReferences(null);
     }
-    const existingSession = activeSessionRef.current;
+    const existingSession = mobileTarget?.sessionId ?? activeSessionRef.current;
+    if (mobileTarget && (existingSession !== mobileTarget.sessionId || !mobileTargetStillCurrent(mobileTarget))) {
+      releaseSend();
+      setExecutionError('A conversa, sessão ou modelo mudou durante a validação. Nenhum prompt móvel foi enviado.');
+      return false;
+    }
     const taskProgressKeyForAttempt = existingSession
       ? sessionActivityKey(personalMode ? 'personal' : 'project', existingSession, project)
       : null;
@@ -3693,16 +3773,37 @@ function App() {
           setExecutionStatus('running');
           setExecutionError('O OpenCode ainda informa esta sessão como ativa. Nenhuma nova mensagem foi enviada; aguarde ou interrompa a execução atual.');
           setCanAbortSession(true);
+          reportMobileOutcome({ status: 'failed', errorCode: 'sessionBusy' });
           return false;
         }
       } catch (reason) {
         if (trackedOperation) taskCoordinator.markStatus(requestWorkspaceContext, operationId, 'failed', friendlyError(reason));
         releaseSend();
         setExecutionError(`Não foi possível verificar o estado da sessão; o envio foi bloqueado para evitar duplicação. ${friendlyError(reason)}`);
+        reportMobileOutcome({ status: 'failed', errorCode: 'desktopBlocked' });
         return false;
       }
     }
-    if (isTauri() && !await beginCoordinatedOperation(existingSession)) return false;
+    if (mobileTarget && (activeSessionRef.current !== mobileTarget.sessionId || !mobileTargetStillCurrent(mobileTarget))) {
+      releaseSend();
+      setExecutionError('A conversa mudou durante a validação. Nenhum prompt móvel foi enviado.');
+      reportMobileOutcome({ status: 'failed', errorCode: 'contextChanged' });
+      return false;
+    }
+    if (isTauri() && !await beginCoordinatedOperation(existingSession)) {
+      reportMobileOutcome({ status: 'failed', errorCode: 'desktopBlocked' });
+      return false;
+    }
+    if (mobileTarget && (activeSessionRef.current !== mobileTarget.sessionId || !mobileTargetStillCurrent(mobileTarget))) {
+      if (trackedOperation) {
+        trackedOperationStatus = 'failed';
+        taskCoordinator.markStatus(requestWorkspaceContext, operationId, trackedOperationStatus, 'O contexto ativo mudou antes do envio móvel.');
+      }
+      releaseSend();
+      setExecutionError('O contexto ativo mudou antes do envio. Nenhum prompt móvel foi enviado.');
+      reportMobileOutcome({ status: 'failed', errorCode: 'contextChanged' });
+      return false;
+    }
     const taskProgressSince = Date.now();
     if (existingSession) {
       const progressKey = sessionActivityKey(personalMode ? 'personal' : 'project', existingSession, project);
@@ -3718,11 +3819,17 @@ function App() {
     if (existingSession) workspaceStateStore.patchSession(requestWorkspaceContext, existingSession, {
       sending: true, canCancel: true, executionStatus: 'preparing', executionError: null, selectedModel: requestModel,
     });
-    let activeSession = activeSessionRef.current;
+    let activeSession = mobileTarget?.sessionId ?? activeSessionRef.current;
     let backendSessionStillActive: boolean | null = false;
     let confirmedHistoryOutcome: 'succeeded' | 'failed' | 'interrupted' | undefined;
+    let confirmedHistoryMobileOutcome: MobileBridgeSendOutcome | null = null;
+    let noPublicResponse = false;
+    let mobileModelMismatch = false;
     try {
       await eventListenerReadyRef.current;
+      if (!activeSession && mobileTarget) {
+        throw new Error('A sessão móvel ativa não está mais selecionada. Nenhum prompt foi enviado.');
+      }
       if (!activeSession) {
         const created = personalMode ? await openCode.personalCreateSession() : await openCode.createSession(project);
         activeSession = created.id;
@@ -3741,10 +3848,13 @@ function App() {
       failedSessionsRef.current.delete(activeSession);
       interruptedSessionsRef.current.delete(activeSession);
       sessionFailureMessagesRef.current.delete(activeSession);
-       if (personalMode) await openCode.personalWatchSession(activeSession);
-       else await openCode.watchSession(project, activeSession);
-       if (trackedOperation) taskCoordinator.markMonitoringReady(requestWorkspaceContext, operationId);
+        if (personalMode) await openCode.personalWatchSession(activeSession);
+        else await openCode.watchSession(project, activeSession);
+        if (trackedOperation) taskCoordinator.markMonitoringReady(requestWorkspaceContext, operationId);
       await refreshInstructionContext(activeSession, personalMode, project);
+      if (mobileTarget && (activeSessionRef.current !== mobileTarget.sessionId || !mobileTargetStillCurrent(mobileTarget))) {
+        throw new Error('O projeto, a sessão ou o modelo mudou antes do envio móvel. Nenhum prompt foi enviado.');
+      }
       const userMessage: ChatMessage = { id: crypto.randomUUID(), sessionId: activeSession, role: 'user', text: visibleRequestText, attachments: outgoingAttachments, workMode: requestWorkMode, time: new Date().toLocaleTimeString('pt-BR', { hour: '2-digit', minute: '2-digit' }), timestamp: taskProgressSince, final: true };
       optimisticUserMessageId = userMessage.id;
       setMessages((current) => [...current, userMessage]);
@@ -3807,7 +3917,16 @@ function App() {
       releaseSend();
       acknowledgeSubmission();
       if (pendingChatSubmissionRef.current?.sessionId === activeSession) pendingChatSubmissionRef.current = null;
-      const data = response as { info?: { id?: string; parentID?: string; sessionID?: string }; parts?: Array<{ type?: string; text?: string }>; attachments?: unknown };
+      const data = response as {
+        info?: {
+          id?: string;
+          parentID?: string;
+          sessionID?: string;
+          model?: { providerID?: unknown; modelID?: unknown; variant?: unknown };
+        };
+        parts?: Array<{ type?: string; text?: string }>;
+        attachments?: unknown;
+      };
       trackedAssistantMessageId = data.info?.id ?? null;
       const receivedSessionId = data.info?.sessionID ?? activeSession;
       const acceptedRequestId = data.info?.parentID;
@@ -3844,7 +3963,18 @@ function App() {
       const reply = data.parts?.filter((part) => part.type === 'text').map((part) => part.text ?? '').join('\n') ?? '';
       const responseAttachments = restoreHistoricalAttachments(data.attachments);
       if (!reply.trim() && responseAttachments.length === 0) {
+        noPublicResponse = true;
         throw new Error(sessionFailureMessagesRef.current.get(activeSession) ?? 'O OpenCode encerrou a execução sem produzir uma resposta. Verifique o estado do provedor e do modelo.');
+      }
+      if (mobileTarget && requestModel) {
+        const mobileOutcome = mobileOpenCodeOutcome({
+          publicText: reply,
+          hasAttachments: responseAttachments.length > 0,
+          model: data.info?.model,
+          openCodeRequestId: acceptedRequestId ?? null,
+        }, requestModel);
+        mobileModelMismatch = mobileOutcome.status === 'failed';
+        reportMobileOutcome(mobileOutcome);
       }
       const originState = workspaceStateStore.get(requestWorkspaceContext).sessionStates[receivedSessionId]
         ?? workspaceStateStore.get(requestWorkspaceContext).sessionStates[activeSession]
@@ -3856,13 +3986,15 @@ function App() {
         messages: originMessages,
         sending: false,
         canCancel: false,
-        executionStatus: 'completed',
-        executionError: null,
+        executionStatus: mobileModelMismatch ? 'failed' : 'completed',
+        executionError: mobileModelMismatch
+          ? 'O OpenCode respondeu com um modelo diferente da seleção ativa; a resposta foi preservada, mas o envio móvel não será marcado como concluído.'
+          : null,
         error: null,
         selectedModel: requestModel,
       });
       workspaceStateStore.patchWorkspace(requestWorkspaceContext, { selectedSessionId: receivedSessionId });
-      trackedOperationStatus = 'completed';
+      trackedOperationStatus = mobileModelMismatch ? 'failed' : 'completed';
       if (reply.trim() && ownsVisibleConversation) {
         const time = new Date().toLocaleTimeString('pt-BR', { hour: '2-digit', minute: '2-digit' });
         setMessages((current) => finalizeAssistantMessage(current, data.info?.id, reply, time, acceptedRequestId, Date.now(), receivedSessionId));
@@ -3875,7 +4007,7 @@ function App() {
         setTaskProgressBySession((current) => {
           const progress = current[progressKey];
           return progress
-            ? { ...current, [progressKey]: settleTaskProgress(progress, 'succeeded', reply) }
+            ? { ...current, [progressKey]: settleTaskProgress(progress, mobileModelMismatch ? 'failed' : 'succeeded', reply) }
             : current;
         });
       }
@@ -3895,14 +4027,17 @@ function App() {
       }
       if (activeSessionRef.current === receivedSessionId) failedSessionsRef.current.delete(receivedSessionId);
       if (activeSessionRef.current === receivedSessionId) interruptedSessionsRef.current.delete(receivedSessionId);
-      if (activeSessionRef.current === receivedSessionId) setExecutionError(null);
-      if (activeSessionRef.current === receivedSessionId) setExecutionStatus('completed');
+      if (activeSessionRef.current === receivedSessionId) setExecutionError(mobileModelMismatch
+        ? 'O OpenCode respondeu com um modelo diferente da seleção ativa; a resposta foi preservada, mas o envio móvel não será marcado como concluído.'
+        : null);
+      if (activeSessionRef.current === receivedSessionId) setExecutionStatus(mobileModelMismatch ? 'failed' : 'completed');
       if (personalMode) await refreshPersonalSessions();
       else if (project) await refreshSessions(project);
       return true;
       } catch (reason) {
       let requestWasAccepted = submissionAcknowledged;
       let abortConfirmed = false;
+      let confirmedSuccessfulResponse = false;
       if (activeSessionRef.current === activeSession) {
         const reasonText = friendlyError(reason);
         const acceptedPrefix = 'OPENCODE_PROMPT_ACCEPTED:';
@@ -3926,6 +4061,13 @@ function App() {
               operation.requestId,
               refreshed.messages,
             );
+            if (mobileTarget && requestModel && confirmedHistoryOutcome === 'succeeded') {
+              confirmedHistoryMobileOutcome = mobileOpenCodeOutcomeFromHistory(
+                refreshed.messages,
+                operation.requestId,
+                requestModel,
+              );
+            }
           }
         }
         if (activeSession && requestWasAccepted) {
@@ -3942,6 +4084,11 @@ function App() {
         abortConfirmed = activeSession
           ? cancelledSessionsRef.current.has(activeSession) || (abortRequest ? await abortRequest.catch(() => false) : false)
           : false;
+        confirmedSuccessfulResponse = confirmedHistoryOutcome === 'succeeded'
+          && (mobileTarget
+            ? confirmedHistoryMobileOutcome?.status === 'completed'
+              || (!noPublicResponse && confirmedHistoryMobileOutcome === null)
+            : !noPublicResponse);
         if (activeSession && abortConfirmed) {
           cancelledSessionsRef.current.delete(activeSession);
           cancelRequestedSessionsRef.current.delete(activeSession);
@@ -3954,7 +4101,7 @@ function App() {
             const progress = current[progressKey];
             return progress ? { ...current, [progressKey]: settleTaskProgress(progress, 'cancelled') } : current;
           });
-        } else if (confirmedHistoryOutcome === 'succeeded') {
+        } else if (confirmedSuccessfulResponse) {
           if (activeSession) {
             failedSessionsRef.current.delete(activeSession);
             interruptedSessionsRef.current.delete(activeSession);
@@ -3965,6 +4112,25 @@ function App() {
           setError(null);
           setCanAbortSession(false);
           setSending(false);
+        } else if (confirmedHistoryMobileOutcome?.status === 'failed') {
+          const mismatch = confirmedHistoryMobileOutcome.errorCode === 'modelMismatch';
+          setExecutionStatus('failed');
+          setExecutionError(mismatch
+            ? 'O OpenCode respondeu com um modelo diferente da seleção ativa; a resposta foi preservada, mas o envio móvel não será marcado como concluído.'
+            : errorText);
+          setError(null);
+          setCanAbortSession(false);
+        } else if (noPublicResponse || confirmedHistoryMobileOutcome?.status === 'noResponse') {
+          setExecutionStatus('failed');
+          setExecutionError(errorText);
+          setError(errorText);
+          setCanAbortSession(false);
+          if (taskProgressKeyForAttempt) {
+            setTaskProgressBySession((current) => {
+              const progress = current[taskProgressKeyForAttempt];
+              return progress ? { ...current, [taskProgressKeyForAttempt]: settleTaskProgress(progress, 'failed') } : current;
+            });
+          }
         } else if (errorText.includes('Esta sessão ainda está executando no OpenCode.')) {
           backendSessionStillActive = true;
           setExecutionStatus('running');
@@ -4012,13 +4178,17 @@ function App() {
         const originState = workspaceStateStore.get(requestWorkspaceContext).sessionStates[activeSession] ?? emptyWorkspaceSessionState();
         const cancelled = abortConfirmed || cancelledSessionsRef.current.has(activeSession);
         const interrupted = interruptedSessionsRef.current.has(activeSession);
+        const confirmedHistoryFailure = confirmedHistoryMobileOutcome?.status === 'failed'
+          || confirmedHistoryMobileOutcome?.status === 'noResponse';
         const originStatus: SessionExecutionStatus = cancelled ? 'cancelled'
           : backendSessionStillActive === true ? 'running'
             : backendSessionStillActive === null && requestWasAccepted ? 'reconnecting'
-              : confirmedHistoryOutcome === 'succeeded' ? 'completed'
-                : confirmedHistoryOutcome === 'failed' ? 'failed'
-                  : confirmedHistoryOutcome === 'interrupted' || interrupted ? 'interrupted'
-                    : requestWasAccepted ? 'reconnecting' : 'failed';
+              : confirmedSuccessfulResponse ? 'completed'
+                : noPublicResponse || confirmedHistoryFailure ? 'failed'
+                  : confirmedHistoryOutcome === 'succeeded' ? 'completed'
+                  : confirmedHistoryOutcome === 'failed' ? 'failed'
+                    : confirmedHistoryOutcome === 'interrupted' || interrupted ? 'interrupted'
+                      : requestWasAccepted ? 'reconnecting' : 'failed';
         const failureMessage = friendlyError(reason).replace(/^OPENCODE_PROMPT_ACCEPTED:/, '');
         const originMessages = !requestWasAccepted && optimisticUserMessageId
           ? originState.messages.filter((message) => message.id !== optimisticUserMessageId)
@@ -4029,7 +4199,7 @@ function App() {
           canCancel: backendSessionStillActive === true || (requestWasAccepted && backendSessionStillActive === null),
           cancelRequested: false,
           executionStatus: originStatus,
-          executionError: cancelled || confirmedHistoryOutcome === 'succeeded' ? null : failureMessage,
+          executionError: cancelled || confirmedSuccessfulResponse ? null : failureMessage,
           error: originStatus === 'failed' || originStatus === 'interrupted' ? failureMessage : null,
         });
         trackedOperationStatus = originStatus === 'running' ? 'running'
@@ -4037,6 +4207,18 @@ function App() {
             : originStatus === 'completed' ? 'completed'
               : originStatus === 'failed' ? 'failed'
                 : originStatus === 'interrupted' ? 'interrupted' : 'unconfirmed';
+      }
+      if (mobileTarget && !mobileOutcomeReported) {
+        const openCodeRequestId = taskCoordinator.getOperation(requestWorkspaceContext, operationId)?.requestId ?? null;
+        reportMobileOutcome(mobileOutcomeAfterSendError({
+          noPublicResponse,
+          historyOutcome: confirmedHistoryOutcome,
+          historyResponse: confirmedHistoryMobileOutcome,
+          requestAccepted: requestWasAccepted,
+          backendSessionStillActive,
+          errorCode: mobileRequestErrorCode(reason),
+          openCodeRequestId,
+        }));
       }
       return requestWasAccepted || abortConfirmed;
     }
@@ -4299,6 +4481,81 @@ function App() {
     modelName: generator.modelName,
   })), [personalImageGenerators]);
   const activeWorktreeLabel = (selectedWorktreeDirectory ?? project).split(/[\\/]/).filter(Boolean).at(-1) ?? '';
+  const activeMobileProject = workspaceContext.projectId
+    ? projectRegistrySnapshot?.projects.find((item) => item.id === workspaceContext.projectId)
+    : undefined;
+  const activeMobileWorktree = activeMobileProject?.worktrees.find((item) => item.id === workspaceContext.worktreeId);
+  const activeMobileSession = visibleSessions.find((item) => item.id === sessionId);
+  const activeMobileProviders = personalMode ? personalProviders : providers;
+  const activeMobileConnectedProviders = personalMode ? personalConnectedProviders : connectedProviders;
+  const activeMobileProvider = selectedModel
+    ? activeMobileProviders.find((item) => item.id === selectedModel.providerID)
+    : undefined;
+  const activeMobileModel = selectedModel ? activeMobileProvider?.models?.[selectedModel.modelID] : undefined;
+  const activeMobileVariantReady = Boolean(!selectedModel?.variant
+    || Object.prototype.hasOwnProperty.call(activeMobileModel?.variants ?? {}, selectedModel.variant));
+  const activeMobileModelReady = Boolean(selectedModel
+    && activeMobileModel
+    && activeMobileModel.capabilities?.input?.text === true
+    && activeMobileVariantReady
+    && activeMobileConnectedProviders.includes(selectedModel.providerID));
+  const activeMobileTargetReady = Boolean(sessionId
+    && activeMobileSession
+    && (personalMode || (workspaceContext.projectId && workspaceContext.worktreeId && activeMobileWorktree && project)));
+  const activeMobileOperationBusy = sending
+    || Boolean(taskCoordinator.getActiveOperation())
+    || visualPreviewBusy
+    || projectFinishStageIsRunning();
+  const mobileBlockedReason = activeConnection !== 'connected'
+    ? 'Conecte o OpenCode no Desktop antes de enviar pelo celular.'
+    : !activeMobileTargetReady
+      ? 'Selecione uma sessão ativa (e projeto/worktree no modo Projeto) na Normandy Desktop.'
+      : !selectedModel
+        ? 'Selecione explicitamente um modelo da conversa na Normandy Desktop.'
+        : !activeMobileModelReady
+          ? 'O provedor/modelo da conversa não está conectado e configurado.'
+          : activeMobileOperationBusy
+            ? 'Aguarde a operação ativa terminar antes de enviar outra mensagem.'
+            : null;
+  const activeMobileContext = useMemo<MobileBridgeContextInput>(() => ({
+    instance: personalMode ? 'personal' : 'project',
+    projectId: personalMode ? null : workspaceContext.projectId,
+    worktreeId: personalMode ? null : workspaceContext.worktreeId,
+    sessionId,
+    directory: personalMode ? '' : project,
+    projectLabel: personalMode ? 'Conversa livre' : activeMobileProject?.name ?? projectLabel,
+    worktreeLabel: personalMode ? null : activeMobileWorktree?.directory.split(/[\\/]/).filter(Boolean).at(-1) ?? (activeWorktreeLabel || 'principal'),
+    sessionTitle: activeMobileSession?.title ?? null,
+    modelProviderId: selectedModel?.providerID ?? null,
+    modelId: selectedModel?.modelID ?? null,
+    modelVariant: selectedModel?.variant ?? null,
+    modelLabel: selectedModel ? `${selectedModel.providerID}/${selectedModel.modelID}${selectedModel.variant ? ` · ${selectedModel.variant}` : ''}` : null,
+    connected: activeConnection === 'connected',
+    sending: activeMobileOperationBusy,
+    targetReady: activeMobileTargetReady,
+    providerReady: activeMobileModelReady,
+    blockedReason: mobileBlockedReason,
+  }), [activeConnection, activeMobileModelReady, activeMobileProject?.name, activeMobileSession?.title,
+    activeMobileTargetReady, activeMobileWorktree?.directory, activeWorktreeLabel, activeMobileOperationBusy, executionStatus,
+    mobileBlockedReason, personalMode, project, projectLabel, selectedModel, sending, sessionId,
+    visualPreviewBusy, workspaceContext, workspaceRevision]);
+  mobileBridgeContextRef.current = activeMobileContext;
+  mobileSendTargetRef.current = activeMobileContext.sessionId
+    && activeMobileContext.modelProviderId
+    && activeMobileContext.modelId
+    && (activeMobileContext.instance === 'personal'
+      || (activeMobileContext.projectId && activeMobileContext.worktreeId))
+    ? {
+        instance: activeMobileContext.instance,
+        projectId: activeMobileContext.projectId,
+        worktreeId: activeMobileContext.worktreeId,
+        directory: activeMobileContext.directory,
+        sessionId: activeMobileContext.sessionId,
+        modelProviderId: activeMobileContext.modelProviderId,
+        modelId: activeMobileContext.modelId,
+        modelVariant: activeMobileContext.modelVariant,
+      }
+    : null;
 
   return (
     <ActivityTaskLabelContext.Provider value={activeTaskLabel}>
@@ -4308,6 +4565,24 @@ function App() {
         <div className="brand"><span className="brand__emblem"><Sparkles size={19} /></span><span className="brand__name">NORMANDY</span><span className="brand__edition">DESKTOP</span></div>
           <div className="topbar__context"><button type="button" className="topbar__project" onClick={() => navigateWorkspace('project')} title={personalMode ? 'Abrir workspace Projeto' : project || 'Nenhum projeto selecionado'}><FolderKanban size={15} /><span className="topbar__project-label">{personalMode ? 'PERFIL' : 'PROJETO'}</span><strong>{personalMode ? 'Conversa livre' : projectLabel}</strong><span className="topbar__project-action">{personalMode ? 'Abrir projeto' : 'Selecionar'}</span></button>{!personalMode && project && <span className="topbar__worktree" title={selectedWorktreeDirectory ?? project}><small>Worktree</small><strong>{activeWorktreeLabel || 'principal'}</strong></span>}</div>
           <ConnectionBadge state={activeConnection} version={activeVersion} endpoint={activeEndpoint} otherInstanceDetected={personalMode ? false : otherOpenCodeInstance} onRetry={() => void (personalMode ? checkPersonalConnection() : checkConnection())} />
+          <MobileBridgeControl
+            nativeAvailable={isTauri()}
+            activeContext={activeMobileContext}
+            onSendPrompt={(requestId, text, target, onSubmitted, onMobileOutcome) => {
+              const current = mobileSendTargetRef.current;
+              if (!current || !target.canSubmit) {
+                setExecutionError('O projeto, a sessão ou o modelo mudou. Atualize o contexto no celular antes de enviar.');
+                onMobileOutcome({ status: 'failed', errorCode: 'desktopBlocked' });
+                return Promise.resolve(false);
+              }
+              if (!mobileSnapshotMatchesTarget(target, current)) {
+                setExecutionError('O contexto ativo mudou antes do envio. Atualize o destino no celular antes de tentar novamente.');
+                onMobileOutcome({ status: 'failed', errorCode: 'contextChanged' });
+                return Promise.resolve(false);
+              }
+              return sendMessage(text, [], undefined, onSubmitted, 'general', null, undefined, current, requestId, onMobileOutcome);
+            }}
+          />
         <button className="topbar__settings" onClick={() => navigateWorkspace('settings')} title="Configurações" aria-label="Configurações"><Settings2 size={18} /></button>
         </header>
 

@@ -22,6 +22,7 @@ use url::Url;
 mod activity_dismissals;
 mod local_image_generator;
 mod local_vision_model;
+mod mobile_bridge;
 mod opencode_v2;
 mod project_assets;
 mod project_environment;
@@ -11117,6 +11118,7 @@ pub fn run() {
         .manage(project_environment::ProjectEnvironmentService::default())
         .manage(project_finish_stage::ProjectFinishStageService::default())
         .manage(project_registry::ProjectRegistryService::default())
+        .manage(mobile_bridge::MobileBridge::default())
         .manage(studio3d_generation::GenerationState::default())
         .manage(studio3d_trellis_generation::TrellisGenerationState::default())
         .manage(studio3d_trellis_refinement::TrellisRefinementState::default())
@@ -11143,6 +11145,16 @@ pub fn run() {
             project_registry::project_registry_close,
             project_registry::project_registry_set_session,
             project_registry::project_registry_reassociate,
+            mobile_bridge::mobile_bridge_start,
+            mobile_bridge::mobile_bridge_status,
+            mobile_bridge::mobile_bridge_stop,
+            mobile_bridge::mobile_bridge_pairing_refresh,
+            mobile_bridge::mobile_bridge_pairing_cancel,
+            mobile_bridge::mobile_bridge_device_revoke,
+            mobile_bridge::mobile_bridge_context_set,
+            mobile_bridge::mobile_bridge_message_claim,
+            mobile_bridge::mobile_bridge_message_complete,
+            mobile_bridge::mobile_bridge_message_status,
             opencode_structured_planning_get,
             opencode_structured_planning_set,
             opencode_auto_health,
@@ -11309,6 +11321,7 @@ pub fn run() {
         .expect("erro ao iniciar Normandy Desktop");
     app.run(|app_handle, event| {
         if matches!(event, tauri::RunEvent::Exit) {
+            let _ = app_handle.state::<mobile_bridge::MobileBridge>().stop();
             app_handle.state::<OpenCodeService>().shutdown();
             app_handle.state::<PersonalOpenCodeService>().shutdown();
         }
