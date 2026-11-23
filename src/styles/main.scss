@@ -1975,6 +1975,13 @@ button:focus-visible, textarea:focus-visible { outline: 2px solid var(--cyan); o
 
 .activity-panel--dashboard-logs { position: relative; }
 .activity-panel__dashboard-heading { min-width: 0; min-height: 25px; gap: 6px; }
+.activity-panel__dashboard-heading > .project-tabs { flex: 0 1 52%; height: 30px; padding: 0; border: 0; background: transparent; }
+.activity-panel__dashboard-heading > .project-tabs .project-tabs__strip { gap: 3px; }
+.activity-panel__dashboard-heading > .project-tabs .project-tab { min-width: 70px; max-width: 170px; border-bottom: 1px solid transparent; border-radius: 6px; }
+.activity-panel__dashboard-heading > .project-tabs .project-tab > button:first-child { gap: 5px; padding-inline: 6px 0; }
+.activity-panel__dashboard-heading > .project-tabs .project-tab__name { font-size: 9px; }
+.activity-panel__dashboard-heading > .project-tabs .project-tab__close { flex-basis: 20px; height: 22px; }
+.activity-panel__dashboard-heading > .project-tabs .project-tabs__add,.activity-panel__dashboard-heading > .project-tabs .project-tabs__catalog { height: 25px; }
 .activity-panel__collapse-toggle { display: inline-flex; flex: 1 1 auto; align-items: center; gap: 6px; min-width: 0; padding: 2px 3px; border: 0; color: #dcecff; background: transparent; cursor: pointer; }
 .activity-panel__work-tabs { display: flex; flex: 0 1 auto; align-items: center; gap: 3px; min-width: 0; max-width: 48%; overflow-x: auto; scrollbar-width: thin; }
 .activity-panel__work-tab { display: inline-flex; flex: 0 1 auto; align-items: center; gap: 5px; min-width: 0; max-width: 190px; padding: 4px 7px; overflow: hidden; border: 1px solid #25435b; border-radius: 6px; color: #9db5c9; background: #0a1925; cursor: pointer; font-size: 9px; text-overflow: ellipsis; white-space: nowrap; }
@@ -2026,10 +2033,12 @@ button:focus-visible, textarea:focus-visible { outline: 2px solid var(--cyan); o
   .workspace--dashboard .activity-panel { z-index: 1; grid-area: 1 / 2 / 5 / 3; align-self: end; height: var(--chat-dashboard-logs-height, 230px); min-height: 0; max-height: none; }
 }
 @media (max-width: 760px) {
-  .activity-panel__dashboard-heading { flex-wrap: wrap; }
-  .activity-panel__collapse-toggle { flex: 0 1 auto; max-width: 46%; }
-  .activity-panel__dashboard-heading .activity-live { flex: 1 1 40%; max-width: 48%; }
-  .activity-panel__work-tabs { order: 3; flex: 1 1 100%; max-width: 100%; }
+  .activity-panel__dashboard-heading { flex-wrap: nowrap; }
+  .activity-panel__collapse-toggle { flex: 0 0 auto; max-width: 36%; }
+  .activity-panel__dashboard-heading .activity-live { flex: 0 0 auto; max-width: 24%; }
+  .activity-panel__dashboard-heading > .project-tabs { flex: 1 1 0; }
+  .activity-panel__dashboard-heading > .project-tabs .project-tabs__catalog { flex: 0 0 auto; padding-inline: 5px; }
+  .activity-panel__work-tabs { display: none; }
   .activity-panel__work-tab { max-width: 46%; padding: 4px 5px; font-size: 8px; }
   .activity-panel--dashboard-logs-collapsed .activity-panel__work-tabs { display: none; }
   .conversation-column .chat--awaiting-question { height: auto; min-height: min(76dvh, 760px); flex: 0 0 min(78dvh, 800px); }

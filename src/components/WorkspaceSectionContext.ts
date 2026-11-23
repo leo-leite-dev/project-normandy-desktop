@@ -2,6 +2,7 @@ import { createContext } from 'react';
 import type { OAuthStart } from '../services/opencode';
 import type { ConnectionState, MirrorReadResult, SessionExecutionStatus } from '../types';
 import type { OperationReference, WorkspaceContext } from '../services/workspace-state';
+import type { ProjectRegistrySnapshot, ProjectWindowContext } from '../services/project-registry';
 
 export type WorkspaceSection = 'chat' | 'project' | 'sessions' | 'assets' | 'models3d' | 'mirror' | 'visualqa' | 'settings';
 
@@ -21,6 +22,20 @@ export interface WorkspaceSectionContextValue {
     complete: (flow: OAuthStart, code?: string) => Promise<void>;
     cancel: (flow: OAuthStart) => Promise<void>;
   } | null;
+  projectTabs?: {
+    snapshot: ProjectRegistrySnapshot | null;
+    windowContext: ProjectWindowContext;
+    operationStatuses: Readonly<Record<string, OperationReference['status']>>;
+    busy: boolean;
+    error: string | null;
+    preview: boolean;
+    onAdd: () => void;
+    onCreateWorktree: (projectId: string, baseWorktreeId: string) => void;
+    onOpen: (projectId: string, worktreeId: string) => void;
+    onSelect: (projectId: string, worktreeId: string) => void;
+    onClose: (projectId: string, worktreeId: string) => void;
+    onReassociate: (projectId: string) => void;
+  };
 }
 
 export interface TaskOperationNavigationContextValue {

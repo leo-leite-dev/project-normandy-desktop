@@ -8,6 +8,7 @@ import { requestActivityStreamReconnect } from '../services/opencode';
 import { isProgrammingConclusion } from '../services/task-conclusions';
 import { workspaceStateStore } from '../services/workspace-state';
 import { TaskChangesDialog } from './TaskChangesDialog';
+import { ProjectTabs } from './ProjectTabs';
 import { ExecutionPresentationContext, TaskOperationNavigationContext, WorkspaceSectionContext } from './WorkspaceSectionContext';
 
 interface Props {
@@ -207,6 +208,7 @@ export function ActivityPanel({ activities, status, activeSessionId, permissionB
   const displayedStatus = executionPresentation.status ?? status;
   const displayedTechnicalError = executionPresentation.status ? executionPresentation.error : technicalError;
   const dashboardLogsView = useContext(WorkspaceSectionContext)?.section === 'chat';
+  const projectTabs = useContext(WorkspaceSectionContext)?.projectTabs;
   const panelRef = useRef<HTMLElement>(null);
   const resizeStartRef = useRef<DashboardLogsResizeStart | null>(null);
   const autoCollapsedQuestionRef = useRef<string | null>(null);
@@ -423,6 +425,7 @@ export function ActivityPanel({ activities, status, activeSessionId, permissionB
           <button type="button" className="activity-panel__collapse-toggle" aria-label={dashboardCollapsed ? 'Expandir Logs / Terminal' : 'Recolher Logs / Terminal'} aria-expanded={!dashboardCollapsed} aria-controls="activity-panel-expanded-content" onClick={toggleDashboardCollapsed}>
             {dashboardCollapsed ? <ChevronRight size={14} /> : <ChevronDown size={14} />}<Terminal size={16} /><span>Logs / Terminal</span>
           </button>
+          {projectTabs && <ProjectTabs {...projectTabs} />}
           {workOperationTabs.length > 0 && <div className="activity-panel__work-tabs" role="tablist" aria-label="Operações em execução">
             {workOperationTabs.map(({ operation, label }) => <button key={operation.operationId} type="button" role="tab" aria-selected={operation.operationId === operationNavigation.selectedOperationId} className={`activity-panel__work-tab activity-panel__work-tab--${operation.status}`} title={`${label} · ${operation.status}`} onClick={() => operationNavigation.onSelectOperation(operation.operationId)}>
               <span className="activity-panel__work-tab-indicator" aria-hidden="true" />{label}

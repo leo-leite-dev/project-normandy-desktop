@@ -9,7 +9,6 @@ import { ChatPanel } from './components/ChatPanel';
 import { ConnectionBadge } from './components/ConnectionBadge';
 import { MobileBridgeControl } from './components/MobileBridgeControl';
 import { ProjectPanel } from './components/ProjectPanel';
-import { ProjectTabs } from './components/ProjectTabs';
 import { InstructionsDialog } from './components/InstructionsDialog';
 import { SettingsDialog } from './components/SettingsDialog';
 import { TaskProgressPanel } from './components/TaskProgressPanel';
@@ -4889,7 +4888,7 @@ function App() {
 
   return (
     <ActivityTaskLabelContext.Provider value={activeTaskLabel}>
-    <WorkspaceSectionContext.Provider value={{ section: activeSection, workspaceContext, mirror: mirrorState, portraitUrl: mirrorPortraitDataUrl, mirrorLoading, mirrorError: mirrorLoadError, personalConnection, navigate: navigateWorkspace, refreshMirror: refreshMirrorWorkspace, openMirrorControls: () => void openPersonalMirror(), projectProviderOAuth: questionFormsSupported && !personalMode && project ? { start: (_providerId, methodId) => openCode.startOpenCodeOAuth(methodId, project), complete: (flow, code) => openCode.completeOpenCodeOAuth(flow, code, flow.directory ?? project), cancel: (flow) => openCode.cancelOpenCodeOAuth(flow, flow.directory ?? project) } : null }}>
+    <WorkspaceSectionContext.Provider value={{ section: activeSection, workspaceContext, mirror: mirrorState, portraitUrl: mirrorPortraitDataUrl, mirrorLoading, mirrorError: mirrorLoadError, personalConnection, navigate: navigateWorkspace, refreshMirror: refreshMirrorWorkspace, openMirrorControls: () => void openPersonalMirror(), projectProviderOAuth: questionFormsSupported && !personalMode && project ? { start: (_providerId, methodId) => openCode.startOpenCodeOAuth(methodId, project), complete: (flow, code) => openCode.completeOpenCodeOAuth(flow, code, flow.directory ?? project), cancel: (flow) => openCode.cancelOpenCodeOAuth(flow, flow.directory ?? project) } : null, projectTabs: { snapshot: projectRegistrySnapshot, windowContext: projectWindowContext, operationStatuses: projectOperationStatuses, busy: projectRegistryBusy, error: projectRegistryError, preview: projectTabsPreviewRequested, onAdd: () => void chooseProject(), onCreateWorktree: (projectId, baseWorktreeId) => void createProjectWorktree(projectId, baseWorktreeId), onOpen: (projectId, worktreeId) => void selectProjectTab(projectId, worktreeId), onSelect: (projectId, worktreeId) => void selectProjectTab(projectId, worktreeId), onClose: (projectId, worktreeId) => void closeProjectTab(projectId, worktreeId), onReassociate: (projectId) => void reassociateProject(projectId) } }}>
     <TaskOperationNavigationContext.Provider value={{
       operations: activeWorkOperations,
       selectedOperationId: selectedWorkOperationId,
@@ -4923,21 +4922,6 @@ function App() {
           />
         <button className="topbar__settings" onClick={() => navigateWorkspace('settings')} title="Configurações" aria-label="Configurações"><Settings2 size={18} /></button>
         </header>
-
-        <ProjectTabs
-          snapshot={projectRegistrySnapshot}
-          windowContext={projectWindowContext}
-          operationStatuses={projectOperationStatuses}
-          busy={projectRegistryBusy}
-          error={projectRegistryError}
-          preview={projectTabsPreviewRequested}
-          onAdd={() => void chooseProject()}
-          onCreateWorktree={(projectId, baseWorktreeId) => void createProjectWorktree(projectId, baseWorktreeId)}
-          onOpen={(projectId, worktreeId) => void selectProjectTab(projectId, worktreeId)}
-          onSelect={(projectId, worktreeId) => void selectProjectTab(projectId, worktreeId)}
-          onClose={(projectId, worktreeId) => void closeProjectTab(projectId, worktreeId)}
-          onReassociate={(projectId) => void reassociateProject(projectId)}
-        />
 
       {mirrorAutomationNotice && !mirrorOpen && <div className="mirror-dialog__notice mirror-autonomy-toast" role="status" aria-live="polite"><span>{mirrorAutomationNotice}</span><button type="button" className="secondary-button" onClick={() => setMirrorAutomationNotice(null)}>Dispensar</button></div>}
 

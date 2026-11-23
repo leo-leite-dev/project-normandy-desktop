@@ -17,7 +17,42 @@ const state = {
   lastToolNames: [],
   lastRoundHasTodoTool: false,
   lastRoundHasPriorToolResult: false,
+  phase4b2: {
+    progressByTree: {},
+    completionsByTree: {},
+    cancellationsByTree: {},
+    pendingByTree: {},
+  },
 };
+
+function phase4b2Tree(body) {
+  const messages = Array.isArray(body.messages) ? body.messages : [];
+  const lastUser = [...messages].reverse().find((message) => message?.role === 'user');
+  const content = typeof lastUser?.content === 'string'
+    ? lastUser.content
+    : Array.isArray(lastUser?.content) ? lastUser.content.map((part) => part?.text ?? '').join(' ') : '';
+  return /PHASE4B2_TREE_B/.test(content) ? 'B' : /PHASE4B2_TREE_A/.test(content) ? 'A' : null;
+}
+
+function holdPhase4b2Response(tree, response) {
+  return new Promise((resolve) => {
+    let settled = false;
+    const finish = (released) => {
+      if (settled) return;
+      settled = true;
+      response.off('close', onClose);
+      delete state.phase4b2.pendingByTree[tree];
+      resolve(released);
+    };
+    const onClose = () => {
+      state.phase4b2.cancellationsByTree[tree] = (state.phase4b2.cancellationsByTree[tree] ?? 0) + 1;
+      finish(false);
+    };
+    state.phase4b2.pendingByTree[tree] = () => finish(true);
+    response.once('close', onClose);
+    if (response.destroyed || response.writableEnded) onClose();
+  });
+}
 
 if (!Number.isInteger(PORT) || PORT < 1 || PORT > 65_535) {
   throw new Error('NORMANDY_PHASE3_MOCK_PORT precisa ser uma porta TCP válida.');
@@ -113,12 +148,20 @@ function streamChunk(response, id, created, choices) {
 }
 
 async function sendStream(response, body) {
-  const id = `chatcmpl-phase3-${state.completions + 1}`;
+  const id = `chatcmpl-phase3-${state.requests}`;
   const created = Math.floor(Date.now() / 1000);
+  const tree = phase4b2Tree(body);
   const hasPriorToolResult = isToolRound(body);
   const todoStatus = lastTodoStatus(body);
-  const toolRound = hasTodoTool(body) && todoStatus !== 'completed';
-  const delayMs = toolRound ? 0 : state.delays.shift() ?? 12_000;
+  const toolRound = hasTodoTool(body) && (tree ? todoStatus === null : todoStatus !== 'completed');
+  if (tree && toolRound) {
+    state.phase4b2.progressByTree[tree] = `phase4b2-${tree}-private-progress`;
+  }
+  if (tree && hasPriorToolResult && todoStatus === 'in_progress') {
+    const released = await holdPhase4b2Response(tree, response);
+    if (!released || response.destroyed || response.writableEnded) return;
+  }
+  const delayMs = toolRound || tree ? 0 : state.delays.shift() ?? 12_000;
   if (delayMs > 0) {
     await new Promise((resolve) => {
       let entry;
@@ -150,7 +193,7 @@ async function sendStream(response, body) {
   if (toolRound) {
     const status = todoStatus === 'in_progress' ? 'completed' : 'in_progress';
     const args = JSON.stringify({
-      todos: [{ content: 'phase3-A-private-progress', status }],
+      todos: [{ content: tree ? `phase4b2-${tree}-private-progress` : 'phase3-A-private-progress', status }],
     });
     streamChunk(response, id, created, [{
       index: 0,
@@ -168,11 +211,13 @@ async function sendStream(response, body) {
     streamChunk(response, id, created, [{ index: 0, delta: {}, finish_reason: 'tool_calls' }]);
     state.toolCalls += 1;
   } else {
-    const text = 'PHASE3_A_DONE — resultado determinístico do provedor local.';
+    const text = tree ? `PHASE4B2_TREE_${tree}_DONE — resposta determinística do mock local.`
+      : 'PHASE3_A_DONE — resultado determinístico do provedor local.';
     streamChunk(response, id, created, [{ index: 0, delta: { role: 'assistant' }, finish_reason: null }]);
     streamChunk(response, id, created, [{ index: 0, delta: { content: text }, finish_reason: null }]);
     streamChunk(response, id, created, [{ index: 0, delta: {}, finish_reason: 'stop' }]);
     state.terminalResponses += 1;
+    if (tree) state.phase4b2.completionsByTree[tree] = (state.phase4b2.completionsByTree[tree] ?? 0) + 1;
   }
   state.lastRoundHasPriorToolResult = hasPriorToolResult;
   response.write('data: [DONE]\n\n');
@@ -195,8 +240,26 @@ const server = createServer(async (request, response) => {
     sendJson(response, 200, {
       ...state,
       openResponses: state.openResponses.size,
+      phase4b2: {
+        progressByTree: state.phase4b2.progressByTree,
+        completionsByTree: state.phase4b2.completionsByTree,
+        cancellationsByTree: state.phase4b2.cancellationsByTree,
+        pendingTrees: Object.keys(state.phase4b2.pendingByTree),
+      },
       provider: 'loopback-deterministic-mock',
     });
+    return;
+  }
+  if (request.method === 'POST' && url.pathname === '/__control/phase4b2/release') {
+    const body = await readJson(request).catch(() => null);
+    const tree = body?.tree;
+    const release = tree === 'A' || tree === 'B' ? state.phase4b2.pendingByTree[tree] : null;
+    if (!release) {
+      sendJson(response, 409, { error: 'No held Phase 4B.2 response for that worktree.' });
+      return;
+    }
+    release();
+    sendJson(response, 200, { released: tree });
     return;
   }
   if (request.method === 'POST' && url.pathname === '/__control/delay') {
