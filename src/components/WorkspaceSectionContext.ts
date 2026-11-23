@@ -3,7 +3,7 @@ import type { OAuthStart } from '../services/opencode';
 import type { ConnectionState, MirrorReadResult, SessionExecutionStatus } from '../types';
 import type { OperationReference, WorkspaceContext } from '../services/workspace-state';
 
-export type WorkspaceSection = 'chat' | 'project' | 'sessions' | 'assets' | 'models3d' | 'mirror' | 'settings';
+export type WorkspaceSection = 'chat' | 'project' | 'sessions' | 'assets' | 'models3d' | 'mirror' | 'visualqa' | 'settings';
 
 export interface WorkspaceSectionContextValue {
   section: WorkspaceSection;

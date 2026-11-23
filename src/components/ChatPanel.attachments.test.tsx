@@ -34,11 +34,27 @@ function pngFile(name: string, marker = 1): File {
   return file;
 }
 
+function jpegFile(name: string, marker = 1): File {
+  const bytes = new Uint8Array([0xff, 0xd8, 0xff, 0xdb, marker, 0xff, 0xd9]);
+  const file = new File([bytes], name, { type: 'image/jpeg' });
+  Object.defineProperty(file, 'arrayBuffer', { value: async () => bytes.slice().buffer });
+  return file;
+}
+
 function worktreeSnapshot(directory: string) {
   return {
     repositoryRoot: directory, selectedDirectory: directory, projectRelativePath: '',
     worktrees: [{ path: directory, projectDirectory: directory, projectDirectoryAvailable: true,
       branch: 'feature', head: '1'.repeat(40), current: true, detached: false, dirty: false, changedFiles: 0, locked: false, prunable: false }],
+  };
+}
+
+function plainProjectSnapshot(directory: string) {
+  return {
+    repositoryRoot: directory, selectedDirectory: directory, projectRelativePath: '',
+    worktrees: [{ path: directory, projectDirectory: directory, projectDirectoryAvailable: true,
+      versionControl: 'none', branch: null, head: '', current: true, detached: false,
+      dirty: false, changedFiles: 0, locked: false, prunable: false }],
   };
 }
 
@@ -155,6 +171,66 @@ describe('anexos e comparação visual', () => {
     expect(screen.getByText('OBJETIVO')).toBeTruthy();
     expect(screen.getByText('Como quero que fique')).toBeTruthy();
     expect((screen.getByRole('button', { name: 'Enviar mensagem' }) as HTMLButtonElement).disabled).toBe(true);
+  });
+
+  it('preserva PNG/JPEG e papéis Atual/Objetivo ao importar a comparação pela biblioteca do Projeto', async () => {
+    render(<ChatPanel {...baseProps} workMode="visual_analysis" assetDirectory="C:/work/site" />);
+    fireEvent.click(screen.getByRole('button', { name: /Comparar visual/ }));
+    await waitFor(() => expect(invokeMock).toHaveBeenCalledWith('project_worktrees', { directory: 'C:/work/site' }));
+
+    fireEvent.change(screen.getByLabelText('Selecionar imagem ATUAL'), { target: { files: [pngFile('atual.png')] } });
+    expect(await screen.findByText('atual.png')).toBeTruthy();
+    fireEvent.change(screen.getByLabelText('Selecionar imagem OBJETIVO'), { target: { files: [jpegFile('objetivo.jpg')] } });
+    expect(await screen.findByText('objetivo.jpg')).toBeTruthy();
+
+    const imports = invokeMock.mock.calls
+      .filter(([command]) => command === 'project_asset_import')
+      .map(([, args]) => args?.attachment);
+    expect(imports).toHaveLength(2);
+    expect(imports[0]).toMatchObject({ filename: 'atual.png', mime: 'image/png', role: 'current', usage: 'visual_reference' });
+    expect(imports[1]).toMatchObject({ filename: 'objetivo.jpg', mime: 'image/jpeg', role: 'target', usage: 'visual_reference' });
+  });
+
+  it('anexa Actual/Objetivo pelo escopo da raiz cadastrada sem Git sem tocar em providers', async () => {
+    invokeMock.mockImplementation(async (command: string, args?: { directory?: string; attachment?: { filename: string; mime: string; size: number } }) => {
+      if (command === 'project_worktrees') return plainProjectSnapshot(args?.directory ?? 'C:/projects/klondike');
+      if (command === 'project_asset_import' && args?.attachment) {
+        const assetId = args.attachment.filename === 'atual.png' ? '1'.repeat(64) : '2'.repeat(64);
+        return { assetId, profileId: 'project', projectId: 'project-hash', filename: args.attachment.filename, mime: args.attachment.mime, size: args.attachment.size, sha256: assetId, addedAt: 1, available: true, fileAvailable: true, referenceCount: 0, exports: [] };
+      }
+      throw new Error(`unexpected command ${command}`);
+    });
+    render(<ChatPanel {...baseProps} workMode="visual_analysis" assetDirectory="C:/projects/klondike" />);
+    fireEvent.click(screen.getByRole('button', { name: /Comparar visual/ }));
+    await waitFor(() => expect(invokeMock).toHaveBeenCalledWith('project_worktrees', { directory: 'C:/projects/klondike' }));
+
+    fireEvent.change(screen.getByLabelText('Selecionar imagem ATUAL'), { target: { files: [pngFile('atual.png')] } });
+    expect(await screen.findByText('atual.png')).toBeTruthy();
+    fireEvent.change(screen.getByLabelText('Selecionar imagem OBJETIVO'), { target: { files: [jpegFile('objetivo.jpg')] } });
+    expect(await screen.findByText('objetivo.jpg')).toBeTruthy();
+
+    const imports = invokeMock.mock.calls
+      .filter(([command]) => command === 'project_asset_import')
+      .map(([, args]) => args?.attachment);
+    expect(imports).toHaveLength(2);
+    expect(imports[0]).toMatchObject({ filename: 'atual.png', mime: 'image/png', role: 'current' });
+    expect(imports[1]).toMatchObject({ filename: 'objetivo.jpg', mime: 'image/jpeg', role: 'target' });
+    expect(invokeMock).not.toHaveBeenCalledWith('project_registry_get');
+    expect(invokeMock).not.toHaveBeenCalledWith('project_visual_analysis_run', expect.anything());
+  });
+
+  it('exibe o diagnóstico string devolvido pelo IPC em vez da mensagem genérica', async () => {
+    invokeMock.mockImplementation(async (command: string, args?: { directory?: string }) => {
+      if (command === 'project_worktrees') return worktreeSnapshot(args?.directory ?? 'C:/work/site');
+      if (command === 'project_asset_import') return Promise.reject('A assinatura ou o conteúdo não corresponde ao formato do arquivo.');
+      throw new Error(`unexpected command ${command}`);
+    });
+    render(<ChatPanel {...baseProps} workMode="visual_analysis" assetDirectory="C:/work/site" />);
+    fireEvent.click(screen.getByRole('button', { name: /Comparar visual/ }));
+    fireEvent.change(screen.getByLabelText('Selecionar imagem ATUAL'), { target: { files: [pngFile('assinatura-invalida.png')] } });
+
+    expect((await screen.findByRole('alert')).textContent).toContain('A assinatura ou o conteúdo não corresponde ao formato do arquivo.');
+    expect(screen.queryByText('Não foi possível validar o anexo.')).toBeNull();
   });
 
   it('move a consulta ao histórico para o cabeçalho e mantém o histórico disponível fora do compositor', async () => {
@@ -598,6 +674,129 @@ describe('anexos e comparação visual', () => {
     ));
   });
 
+  it('investiga um mapa v2 válido e mostra histórico isolado por projeto, worktree e sessão', async () => {
+    const projectId = 'project-visual-fixture';
+    const worktreeId = 'worktree-visual-fixture';
+    const sessionId = 'ses_visual_fixture';
+    const directory = 'C:/work/site';
+    const context = { instance: 'project' as const, projectId, worktreeId, directory };
+    workspaceStateStore.patchWorkspace(context, {});
+    const referenceLayoutMap = {
+      schemaVersion: 2 as const,
+      coordinateSpace: 'normalized_0_1' as const,
+      regions: [{
+        regionId: 'region-account-summary', componentRole: 'title' as const, parentRegionId: null,
+        targetBounds: { x: 0.1, y: 0.1, width: 0.5, height: 0.2 }, correspondence: 'matched' as const,
+        existingComponentVisualDescription: 'Account Summary', currentBounds: { x: 0.1, y: 0.1, width: 0.5, height: 0.2 },
+        evidence: 'Account Summary appears in the current image.', confidence: 'high' as const,
+      }],
+      unmatchedCurrentComponents: [], observations: [], estimates: [], uncertainties: [],
+      projectIdentityStatus: 'pending_project_inspection' as const,
+    };
+    const analysis = {
+      schemaVersion: 1, analysisId: 'visual-map-ui', projectId: 'c'.repeat(64), sessionId, requestId: 'visual-map-ui',
+      sourceKind: 'attachments' as const,
+      sources: [
+        { filename: 'current.png', mime: 'image/png', size: 10, sha256: 'a'.repeat(64), role: 'current' as const },
+        { filename: 'target.png', mime: 'image/png', size: 10, sha256: 'b'.repeat(64), role: 'target' as const },
+      ],
+      response: 'Mapa visual fixture local.', referenceLayoutMap, modelId: 'fixture-model', providerId: 'fixture-provider',
+      modelVariant: null, analysisSessionId: null, elapsedMs: 1, vulkanDevice: 'fixture', gpuLayers: null,
+      modelMemory: null, warnings: [], visionEvidence: null, createdAt: 1, promptSha256: 'd'.repeat(64),
+      deliveryMessageIds: [], deliveryEvidence: [],
+    };
+    const association = {
+      schemaVersion: 1, projectId, worktreeId, sessionId, analysisId: 'visual-map-ui', createdAt: 20,
+      index: { root: directory, files: [{ relativePath: 'src/AccountSummary.ts', size: 88, sha256: 'e'.repeat(64), lineCount: 1 }], omittedFiles: 0 },
+      regions: [{
+        regionId: 'region-account-summary', status: 'matched' as const,
+        candidates: [{
+          kind: 'component_definition', name: 'AccountSummary', relativePath: 'src/AccountSummary.ts', line: 1, endLine: 1,
+          fileSha256: 'e'.repeat(64), selector: null, styleDeclarations: [], styleSources: [], bindings: [],
+          evidence: 'Declaração React observada na linha 1.', confidence: 'high' as const,
+        }],
+      }],
+    };
+    const renderedAssociation = {
+      ...association,
+      schemaVersion: 2,
+      renderedPage: {
+        origin: 'http://127.0.0.1:5173', route: '/dashboard', worktreeId, verifiedForWorktree: true,
+        capturedAt: 30, viewportWidth: 1440, viewportHeight: 900, blockedExternalRequests: 0, truncated: false,
+      },
+      regions: association.regions.map((region) => ({
+        ...region,
+        renderedStatus: 'confirmed' as const,
+        renderedElements: [{
+          elementIndex: 4, parentIndex: 2, tagName: 'section', id: 'account-summary', classes: ['account-summary'],
+          testId: 'account-summary', role: null, bounds: { x: 0.1, y: 0.1, width: 0.5, height: 0.2 },
+          geometryOverlap: 0.82,
+          computedStyle: { display: 'flex', position: 'absolute', flexDirection: 'row', gap: '8px', width: '720px', height: '180px', fontSize: '16px', textAlign: 'start' },
+          selector: '#account-summary.account-summary[data-testid=account-summary]', relativePath: 'src/AccountSummary.ts',
+          line: 1, endLine: 1, fileSha256: 'e'.repeat(64), evidence: 'Seletor local encontrou um elemento visível único na rota /dashboard.',
+        }],
+      })),
+    };
+    invokeMock.mockImplementation(async (command: string, args?: { directory?: string; analysisId?: string; route?: string; attachment?: { filename: string; mime: string; size: number } }) => {
+      if (command === 'project_worktrees') return worktreeSnapshot(args?.directory ?? directory);
+      if (command === 'project_dev_server_status') return { state: 'connected', url: 'http://127.0.0.1:5173/', worktreePath: directory, scriptName: 'dev', verifiedForWorktree: true, httpStatus: 200, error: null, logs: null };
+      if (command === 'project_asset_import' && args?.attachment) {
+        return { assetId: 'a'.repeat(64), profileId: 'project', projectId: 'c'.repeat(64), filename: args.attachment.filename, mime: args.attachment.mime, size: args.attachment.size, sha256: 'a'.repeat(64), addedAt: 1, available: true, fileAvailable: true, referenceCount: 0, exports: [] };
+      }
+      if (command === 'project_visual_code_associations') return { ...association, analysisId: args?.analysisId ?? association.analysisId };
+      if (command === 'project_visual_code_associations_rendered') return { ...renderedAssociation, analysisId: args?.analysisId ?? renderedAssociation.analysisId, renderedPage: { ...renderedAssociation.renderedPage, route: args?.route ?? renderedAssociation.renderedPage.route } };
+      if (command === 'project_visual_code_associations_list') return [{
+        ...association, createdAt: 10,
+        index: { ...association.index, files: [{ ...association.index.files[0], relativePath: 'src/PreviousAccountSummary.ts', sha256: 'd'.repeat(64) }] },
+        regions: association.regions.map((region) => ({
+          ...region,
+          candidates: region.candidates.map((candidate) => ({
+            ...candidate, relativePath: 'src/PreviousAccountSummary.ts', fileSha256: 'd'.repeat(64),
+          })),
+        })),
+      }];
+      throw new Error(`unexpected command ${command}`);
+    });
+    const onAnalyzeVisual = vi.fn(async (_attachments: ChatAttachment[], _kind: string, analysisId: string) => ({ ...analysis, analysisId, requestId: analysisId }));
+    const view = render(<ChatPanel {...baseProps} workMode="visual_analysis" assetDirectory={directory} activeSessionId={sessionId} providers={visualAnalysisProviders} selectedModel={{ providerID: 'openai', modelID: 'gpt-5.5' }} onAnalyzeVisual={onAnalyzeVisual} />);
+    fireEvent.change(screen.getByLabelText('Selecionar anexos'), { target: { files: [pngFile('current.png')] } });
+    await waitFor(() => expect(screen.getByText('current.png')).toBeTruthy());
+    fireEvent.click(screen.getByRole('button', { name: 'Interpretar com modelo atual' }));
+    const investigateButton = await screen.findByRole('button', { name: 'Investigar componentes do projeto' });
+    expect(investigateButton).toBeTruthy();
+    fireEvent.click(investigateButton);
+    await waitFor(() => expect(view.container.querySelector('.visual-code-associations__record')).not.toBeNull());
+    const currentResult = within(view.container.querySelector('.visual-code-associations__record') as HTMLElement);
+    expect(currentResult.getByText('AccountSummary')).toBeTruthy();
+    expect(currentResult.getByText('src/AccountSummary.ts:1')).toBeTruthy();
+    expect(currentResult.getByText(/Confiança: Alta · heurística/)).toBeTruthy();
+    expect(invokeMock).toHaveBeenCalledWith('project_visual_code_associations', {
+      projectId, worktreeId, sessionId, analysisId: expect.stringMatching(/^visual-/), directory,
+    });
+    expect(await screen.findByRole('region', { name: 'Registros anteriores de associações ao código' })).toBeTruthy();
+    const previousRecord = screen.getByText(/visual-map-ui · .*1 região\(ões\)/);
+    const previousDetails = previousRecord.closest('details');
+    expect(previousDetails).not.toBeNull();
+    fireEvent.click(previousRecord);
+    await waitFor(() => expect(previousDetails?.hasAttribute('open')).toBe(true));
+    expect(previousDetails?.querySelector('code')?.textContent).toBe('src/PreviousAccountSummary.ts:1');
+    expect(invokeMock).toHaveBeenCalledWith('project_visual_code_associations_list', {
+      projectId, worktreeId, sessionId, directory,
+    });
+    fireEvent.change(screen.getByRole('textbox', { name: 'Rota do preview DOM' }), { target: { value: '/dashboard' } });
+    fireEvent.click(screen.getByRole('button', { name: 'Confirmar no DOM renderizado' }));
+    await waitFor(() => expect(view.container.querySelector('.visual-code-associations__record')?.textContent).toContain('Confirmada no DOM'));
+    const renderedResult = within(view.container.querySelector('.visual-code-associations__record') as HTMLElement);
+    expect(renderedResult.getByText(/DOM real: http:\/\/127\.0\.0\.1:5173\/dashboard/)).toBeTruthy();
+    expect(renderedResult.getByText('DOM · <section>#account-summary.account-summary')).toBeTruthy();
+    expect(renderedResult.getByText(/Sobreposição com a caixa Atual.*82.0%/)).toBeTruthy();
+    expect(renderedResult.getByText(/Estilo computado: flex · absolute/)).toBeTruthy();
+    expect(invokeMock).toHaveBeenCalledWith('project_dev_server_status', { directory });
+    expect(invokeMock).toHaveBeenCalledWith('project_visual_code_associations_rendered', {
+      projectId, worktreeId, sessionId, analysisId: expect.stringMatching(/^visual-/), directory, route: '/dashboard',
+    });
+  });
+
   it.each([
     { providerID: 'openai', modelID: 'gpt-5.5', variant: 'high' },
     { providerID: 'opencode', modelID: 'big-pickle', variant: undefined },
@@ -608,7 +807,7 @@ describe('anexos e comparação visual', () => {
       response: 'Observações comprováveis: formas geométricas visíveis. Estimativas: Nenhuma. Incertezas: Nenhuma.', modelId: selectedModel.modelID, providerId: selectedModel.providerID, modelVariant: selectedModel.variant ?? null, analysisSessionId: 'ses_visual_retry', elapsedMs: 180, vulkanDevice: 'OpenCode', gpuLayers: null, modelMemory: null, warnings: [], visionEvidence: null, createdAt: 1, promptSha256: 'b'.repeat(64), deliveryMessageIds: [], deliveryEvidence: [],
     };
     const onAnalyzeVisual = vi.fn()
-      .mockRejectedValueOnce(new Error(`O provedor ${selectedModel.providerID} não está autenticado no perfil ativo.`))
+      .mockRejectedValueOnce(`O provedor ${selectedModel.providerID} não está autenticado no perfil ativo.`)
       .mockImplementationOnce(async (_attachments: ChatAttachment[], _sourceKind: string, analysisId: string, model: typeof selectedModel) => ({
         ...record, analysisId, requestId: analysisId, modelId: model.modelID, providerId: model.providerID, modelVariant: model.variant ?? null,
       }));
@@ -780,7 +979,7 @@ describe('anexos e comparação visual', () => {
 
   it('envia os cartões de comparação com papéis Atual e Objetivo explícitos', async () => {
     const onSend = vi.fn().mockResolvedValue(true);
-    render(<ChatPanel {...baseProps} workMode="visual_analysis" onSend={onSend} />);
+    render(<ChatPanel {...baseProps} workMode="visual_analysis" assetDirectory="C:/work/site" onSend={onSend} />);
     fireEvent.click(screen.getByRole('button', { name: /Comparar visual/ }));
     fireEvent.change(screen.getByLabelText('Selecionar imagem ATUAL'), { target: { files: [pngFile('atual.png')] } });
     await waitFor(() => expect(screen.getByText('atual.png')).toBeTruthy());
@@ -789,11 +988,18 @@ describe('anexos e comparação visual', () => {
     fireEvent.change(screen.getByLabelText('Mensagem'), { target: { value: 'Compare a interface' } });
     fireEvent.click(screen.getByRole('button', { name: 'Enviar mensagem' }));
     await waitFor(() => expect(onSend).toHaveBeenCalledOnce());
-    const [, attachments] = onSend.mock.calls[0] as [string, Array<{ filename: string; role: string | null; usage?: string }>];
+    const [, attachments] = onSend.mock.calls[0] as [string, Array<{ filename: string; role: string | null; usage?: string; assetId?: string }>];
     expect(attachments.map(({ filename, role }) => [filename, role])).toEqual([
       ['atual.png', 'current'], ['objetivo.png', 'target'],
     ]);
     expect(attachments.map(({ usage }) => usage)).toEqual(['visual_reference', 'visual_reference']);
+    const libraryImports = invokeMock.mock.calls.filter(([command]) => command === 'project_asset_import');
+    expect(libraryImports).toHaveLength(2);
+    expect(libraryImports.map(([, args]) => args?.attachment)).toEqual([
+      expect.objectContaining({ role: 'current', usage: 'visual_reference' }),
+      expect.objectContaining({ role: 'target', usage: 'visual_reference' }),
+    ]);
+    expect(attachments.map(({ assetId }) => assetId)).toEqual(['a'.repeat(64), 'a'.repeat(64)]);
   });
 
   it('registra as duas imagens do Objetivo no projeto e preserva a escolha explícita por assetId', async () => {

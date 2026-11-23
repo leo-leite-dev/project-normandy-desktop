@@ -4,14 +4,14 @@ import ReactMarkdown from 'react-markdown';
 import remarkGfm from 'remark-gfm';
 import { writeText } from '@tauri-apps/plugin-clipboard-manager';
 import { isTauri } from '@tauri-apps/api/core';
-import type { ChatMessage, ChatWorkMode, ConnectionState, OpenCodeSession, ProjectVisualAnalysis, SessionActivity, SessionExecutionStatus } from '../types';
+import type { ChatMessage, ChatWorkMode, ConnectionState, OpenCodeSession, ProjectVisualAnalysis, ProjectVisualCodeAssociations, RejectedReferenceMap, SessionActivity, SessionExecutionStatus } from '../types';
 import avatarUrl from '../../references/normandy-avatar.png';
 import { ReportDialog } from './ReportDialog';
-import type { Provider, ModelSelection } from '../services/opencode';
+import { openCode, type Provider, type ModelSelection } from '../services/opencode';
 import { MAX_ATTACHMENT_COUNT, MAX_ATTACHMENT_TOTAL_BYTES, MAX_IMAGE_BYTES, MAX_BINARY_ATTACHMENT_BYTES, MAX_REFERENCE_LABEL_LENGTH, attachmentAccept, attachmentDisplaySize, attachmentRoleLabel, attachmentUsageLabel, inferAttachmentMime, modelSupportsAttachmentMime, modelSupportsAttachments, modelSupportsTextOutput, prepareAttachments } from '../services/attachments';
 import { projectAssetAttachmentLimit } from '../services/asset-files';
 import { PROJECT_ASSET_PATH_USE_EVENT, PROJECT_ASSET_REUSE_EVENT, projectAssetScopeKey, projectAssets, queueProjectAssetForReuse } from '../services/project-assets';
-import { projectAssetDirectoryFor, projectEnvironment, rememberProjectAssetDirectory, subscribeProjectAssetDirectory } from '../services/project-environment';
+import { normalizedDirectory, projectAssetDirectoryFor, projectEnvironment, rememberProjectAssetDirectory, subscribeProjectAssetDirectory } from '../services/project-environment';
 import type { ChatAttachment, ChatAttachmentRole, ChatVisualAssetIntent } from '../types';
 import { CONTINUATION_PROMPT } from '../services/opencode-events';
 import { visualTargetRouteError } from '../services/visual-preview';
@@ -29,6 +29,54 @@ const MIN_DRAFT_HEIGHT = 52;
 
 function maxDraftHeight() {
   return Math.max(MIN_DRAFT_HEIGHT, Math.min(480, Math.floor(window.innerHeight * 0.45)));
+}
+
+function visualAnalysisFailureMessage(reason: unknown): string {
+  if (reason instanceof Error && reason.message.trim()) return reason.message;
+  if (typeof reason === 'string' && reason.trim()) return reason.trim();
+  return 'Não foi possível interpretar as imagens com o provedor e modelo selecionados.';
+}
+
+function associationRevisionKey(record: ProjectVisualCodeAssociations): string {
+  return `${record.schemaVersion}/${record.projectId}/${record.worktreeId}/${record.sessionId}/${record.analysisId}/${record.renderedPage?.route ?? ''}/${record.index.files
+    .map((file) => `${file.relativePath}:${file.sha256}`)
+    .sort()
+    .join('|')}`;
+}
+
+function associationStatusLabel(status: ProjectVisualCodeAssociations['regions'][number]['status']): string {
+  switch (status) {
+    case 'matched': return 'Correspondência provável';
+    case 'ambiguous': return 'Ambígua';
+    case 'unmapped': return 'Sem correspondência';
+    case 'unsupported': return 'Não suportada';
+  }
+}
+
+function associationConfidenceLabel(confidence: 'high' | 'medium' | 'low'): string {
+  return confidence === 'high' ? 'Alta · heurística' : confidence === 'medium' ? 'Média · heurística' : 'Baixa · heurística';
+}
+
+function renderedAssociationStatusLabel(status: NonNullable<ProjectVisualCodeAssociations['regions'][number]['renderedStatus']>): string {
+  switch (status) {
+    case 'confirmed': return 'Confirmada no DOM';
+    case 'probable': return 'Provável no DOM';
+    case 'ambiguous': return 'Ambígua no DOM';
+    case 'unmapped': return 'Sem elemento no DOM';
+    case 'unsupported': return 'DOM não suportado';
+  }
+}
+
+function attachmentFailureMessage(reason: unknown): string {
+  const message = reason instanceof Error
+    ? reason.message
+    : typeof reason === 'string'
+      ? reason
+      : reason !== null && typeof reason === 'object' && typeof (reason as { message?: unknown }).message === 'string'
+        ? (reason as { message: string }).message
+        : '';
+  const safeMessage = message.replace(/[\u0000-\u001f\u007f]+/g, ' ').replace(/\s+/g, ' ').trim().slice(0, 500);
+  return safeMessage || 'A validação do anexo falhou sem fornecer um diagnóstico. Confira o formato e o tamanho do arquivo.';
 }
 
 interface Props {
@@ -86,6 +134,8 @@ export function ChatPanel({ messages, connection, sending: appSending, canCancel
   const implicitWorkspace = workspaceSection?.workspaceContext ?? workspaceStateStore.resolveContext(freeMode
     ? { instance: 'personal', projectId: null, worktreeId: null, directory: '' }
     : { instance: 'project', projectId: null, worktreeId: null, directory: assetDirectory });
+  const visualCodeProjectId = implicitWorkspace.projectId;
+  const visualCodeWorktreeId = implicitWorkspace.worktreeId;
   const implicitDraftScope = draftScopeKey === 'legacy'
     ? JSON.stringify([workspaceContextKey(implicitWorkspace), activeSessionId ?? '__draft__'])
     : draftScopeKey;
@@ -144,14 +194,39 @@ export function ChatPanel({ messages, connection, sending: appSending, canCancel
   const [visualAnalysisBusy, setVisualAnalysisBusy] = useState(false);
   const [visualAnalysisError, setVisualAnalysisError] = useState<string | null>(null);
   const [visualAnalysisErrorMode, setVisualAnalysisErrorMode] = useState<ChatWorkMode>(workMode);
+  const [rejectedReferenceMap, setRejectedReferenceMap] = useState<RejectedReferenceMap | null>(null);
+  const [rejectedReferenceMaps, setRejectedReferenceMaps] = useState<RejectedReferenceMap[] | null>(null);
+  const [rejectedMapDraft, setRejectedMapDraft] = useState('');
+  const [rejectedMapReplayBusy, setRejectedMapReplayBusy] = useState(false);
   const [savedVisualAnalyses, setSavedVisualAnalyses] = useState<ProjectVisualAnalysis[] | null>(null);
   const [visualAnalysisHistoryBusy, setVisualAnalysisHistoryBusy] = useState(false);
+  const [visualCodeAssociations, setVisualCodeAssociations] = useState<ProjectVisualCodeAssociations | null>(null);
+  const [visualCodeAssociationHistory, setVisualCodeAssociationHistory] = useState<ProjectVisualCodeAssociations[] | null>(null);
+  const [visualCodeAssociationsBusy, setVisualCodeAssociationsBusy] = useState(false);
+  const [visualDomBusy, setVisualDomBusy] = useState(false);
+  const [visualDomRoute, setVisualDomRoute] = useState('/');
+  const [visualCodeAssociationHistoryBusy, setVisualCodeAssociationHistoryBusy] = useState(false);
+  const [visualCodeAssociationError, setVisualCodeAssociationError] = useState<string | null>(null);
   const [attachmentAnalysisOutcome, setAttachmentAnalysisOutcome] = useState<{ ids: string[]; status: 'analyzed' | 'failed' } | null>(null);
   const visualAnalysisRunRef = useRef(false);
   const [referenceTransferBusyId, setReferenceTransferBusyId] = useState<string | null>(null);
   const visualAnalysisHistoryRequest = useRef(0);
+  const visualCodeHistoryRequest = useRef(0);
+  const visualCodeContextKey = `${visualCodeProjectId ?? ''}\u0000${visualCodeWorktreeId ?? ''}\u0000${activeSessionId ?? ''}`;
+  const visualCodeContextRef = useRef(visualCodeContextKey);
+  visualCodeContextRef.current = visualCodeContextKey;
   const [draftBeforeContinuation, setDraftBeforeContinuation] = useState<{ draft: string; attachments: ChatAttachment[]; visualAnalysisAttachments: ChatAttachment[]; currentImage: ChatAttachment | null; targetImage: ChatAttachment | null; objectiveReferences: ChatAttachment[]; mode: 'simple' | 'compare' } | null>(null);
   useEffect(() => { setQuestionAnswerNotice(null); }, [activeSessionId]);
+  useEffect(() => {
+    visualCodeHistoryRequest.current += 1;
+    setVisualCodeAssociations(null);
+    setVisualCodeAssociationHistory(null);
+    setVisualCodeAssociationError(null);
+    setVisualCodeAssociationsBusy(false);
+    setVisualCodeAssociationHistoryBusy(false);
+    setVisualDomBusy(false);
+    setVisualDomRoute('/');
+  }, [visualCodeProjectId, visualCodeWorktreeId, activeSessionId]);
   useEffect(() => {
     if (!draftScopeInitializedRef.current || draftScopeRef.current !== implicitDraftScope) {
       draftScopeInitializedRef.current = true;
@@ -260,6 +335,10 @@ export function ChatPanel({ messages, connection, sending: appSending, canCancel
     if (localVisualAnalysisMode !== workMode) return;
     setLocalVisualAnalysis(null);
     setVisualAnalysisError(null);
+    setVisualCodeAssociations(null);
+    setVisualCodeAssociationError(null);
+    setRejectedReferenceMap(null);
+    setRejectedMapDraft('');
     setAttachmentAnalysisOutcome(null);
   }
 
@@ -306,11 +385,25 @@ export function ChatPanel({ messages, connection, sending: appSending, canCancel
 
   useEffect(() => {
     if (localVisualAnalysis && localVisualAnalysis.sessionId !== activeSessionId) setLocalVisualAnalysis(null);
+    setRejectedReferenceMap(null);
+    setRejectedMapDraft('');
+    setRejectedReferenceMaps(null);
     visualAnalysisHistoryRequest.current += 1;
     setSavedVisualAnalyses(null);
     setVisualAnalysisHistoryBusy(false);
     setAttachmentAnalysisOutcome(null);
-  }, [activeSessionId, assetScopeDirectory]);
+  }, [activeSessionId, assetDirectory, assetScopeDirectory]);
+  useEffect(() => {
+    let active = true;
+    if (!isTauri() || freeMode || !assetDirectory || !activeSessionId) {
+      setRejectedReferenceMaps([]);
+      return () => { active = false; };
+    }
+    void openCode.rejectedProjectVisualAnalyses(assetDirectory, activeSessionId)
+      .then((items) => { if (active) setRejectedReferenceMaps(items); })
+      .catch(() => { if (active) setRejectedReferenceMaps([]); });
+    return () => { active = false; };
+  }, [activeSessionId, assetDirectory, freeMode]);
   useEffect(() => { scrollRef.current?.scrollTo({ top: scrollRef.current.scrollHeight, behavior: 'smooth' }); }, [messages, sending]);
   useEffect(() => {
     function constrainDraftHeight() {
@@ -593,7 +686,7 @@ export function ChatPanel({ messages, connection, sending: appSending, canCancel
         });
       }
     } catch (reason) {
-      const message = reason instanceof Error ? reason.message : 'Não foi possível validar o anexo.';
+      const message = attachmentFailureMessage(reason);
       setAttachmentError(objectiveTaskReference && objectiveReferencesAdded > 0
         ? `${objectiveReferencesAdded} imagem(ns) já foram adicionadas e permanecem no card. A seleção foi interrompida: ${message}`
         : message);
@@ -661,10 +754,12 @@ export function ChatPanel({ messages, connection, sending: appSending, canCancel
     visualAnalysisRunRef.current = true;
     setVisualAnalysisBusy(true);
     setVisualAnalysisError(null);
+    setRejectedReferenceMap(null);
+    setRejectedMapDraft('');
     setVisualAnalysisErrorMode(workMode);
     setAttachmentAnalysisOutcome(null);
+    const analysisId = `visual-${crypto.randomUUID()}`;
     try {
-      const analysisId = `visual-${crypto.randomUUID()}`;
       const result = await onAnalyzeVisual(pendingAttachments, 'attachments', analysisId, selectedModel);
       if (result.analysisId !== analysisId || result.sessionId !== activeSessionId) throw new Error('A resposta local não corresponde ao identificador e à sessão solicitados.');
       setLocalVisualAnalysisMode(workMode);
@@ -672,11 +767,48 @@ export function ChatPanel({ messages, connection, sending: appSending, canCancel
       setAttachmentAnalysisOutcome({ ids: submittedIds, status: 'analyzed' });
     } catch (reason) {
       setVisualAnalysisErrorMode(workMode);
-      setVisualAnalysisError(reason instanceof Error ? reason.message : 'Não foi possível interpretar as imagens com o provedor e modelo selecionados.');
+      setVisualAnalysisError(visualAnalysisFailureMessage(reason));
+      if (isTauri() && assetDirectory && activeSessionId) {
+        try {
+          const rejected = await openCode.rejectedProjectVisualAnalysis(assetDirectory, activeSessionId, analysisId);
+          setRejectedReferenceMap(rejected);
+          setRejectedMapDraft(rejected.candidateJson);
+          setRejectedReferenceMaps((current) => [
+            ...(current ?? []).filter((item) => item.analysisId !== rejected.analysisId),
+            rejected,
+          ].sort((left, right) => left.createdAt - right.createdAt));
+        } catch {
+          setRejectedReferenceMap(null);
+        }
+      }
       setAttachmentAnalysisOutcome({ ids: submittedIds, status: 'failed' });
     } finally {
       visualAnalysisRunRef.current = false;
       setVisualAnalysisBusy(false);
+    }
+  }
+
+  async function replayRejectedVisualMap() {
+    if (!rejectedReferenceMap || !assetDirectory || !activeSessionId || rejectedMapReplayBusy) return;
+    setRejectedMapReplayBusy(true);
+    try {
+      const analysis = await openCode.replayRejectedProjectVisualAnalysis(
+        assetDirectory,
+        activeSessionId,
+        rejectedReferenceMap.analysisId,
+        rejectedMapDraft,
+      );
+      setLocalVisualAnalysisMode('visual_analysis');
+      setLocalVisualAnalysis(analysis);
+      setVisualAnalysisError(null);
+      setRejectedReferenceMap(null);
+      setRejectedMapDraft('');
+      setAttachmentAnalysisOutcome({ ids: pendingAttachments.map((item) => item.id), status: 'analyzed' });
+    } catch (reason) {
+      setVisualAnalysisErrorMode('visual_analysis');
+      setVisualAnalysisError(visualAnalysisFailureMessage(reason));
+    } finally {
+      setRejectedMapReplayBusy(false);
     }
   }
 
@@ -695,6 +827,172 @@ export function ChatPanel({ messages, connection, sending: appSending, canCancel
     } finally {
       if (visualAnalysisHistoryRequest.current === requestId) setVisualAnalysisHistoryBusy(false);
     }
+  }
+
+  async function investigateVisualCode(analysis: ProjectVisualAnalysis) {
+    if (!isTauri() || freeMode || !visualCodeProjectId || !visualCodeWorktreeId || !activeSessionId) {
+      setVisualCodeAssociationError('Selecione um projeto, uma worktree e uma sessão de projeto válidos.');
+      return;
+    }
+    if (analysis.sessionId !== activeSessionId || analysis.referenceLayoutMap?.schemaVersion !== 2) {
+      setVisualCodeAssociationError('A análise precisa conter um mapa visual v2 válido da sessão selecionada.');
+      return;
+    }
+    const requestContext = visualCodeContextKey;
+    setVisualCodeAssociationsBusy(true);
+    setVisualCodeAssociationError(null);
+    try {
+      const result = await openCode.projectVisualCodeAssociations(
+        visualCodeProjectId,
+        visualCodeWorktreeId,
+        activeSessionId,
+        analysis.analysisId,
+        assetDirectory,
+      );
+      if (visualCodeContextRef.current !== requestContext) return;
+      if (result.schemaVersion !== 1 || result.projectId !== visualCodeProjectId || result.worktreeId !== visualCodeWorktreeId
+        || result.sessionId !== activeSessionId || result.analysisId !== analysis.analysisId) {
+        throw new Error('A resposta de associação não corresponde ao projeto, worktree, sessão e mapa selecionados.');
+      }
+      setVisualCodeAssociations(result);
+      const history = await openCode.projectVisualCodeAssociationHistory(
+        visualCodeProjectId,
+        visualCodeWorktreeId,
+        activeSessionId,
+        assetDirectory,
+      );
+      if (visualCodeContextRef.current === requestContext) {
+        setVisualCodeAssociationHistory(history.filter((item) => item.projectId === visualCodeProjectId
+          && item.worktreeId === visualCodeWorktreeId && item.sessionId === activeSessionId));
+      }
+    } catch (reason) {
+      if (visualCodeContextRef.current === requestContext) {
+        setVisualCodeAssociationError(visualAnalysisFailureMessage(reason));
+      }
+    } finally {
+      if (visualCodeContextRef.current === requestContext) setVisualCodeAssociationsBusy(false);
+    }
+  }
+
+  async function loadVisualCodeAssociationHistory() {
+    if (!isTauri() || freeMode || !visualCodeProjectId || !visualCodeWorktreeId || !activeSessionId) {
+      setVisualCodeAssociationError('Selecione um projeto, uma worktree e uma sessão para consultar o histórico.');
+      return;
+    }
+    const requestId = ++visualCodeHistoryRequest.current;
+    const requestContext = visualCodeContextKey;
+    setVisualCodeAssociationHistoryBusy(true);
+    setVisualCodeAssociationError(null);
+    try {
+      const records = await openCode.projectVisualCodeAssociationHistory(
+        visualCodeProjectId,
+        visualCodeWorktreeId,
+        activeSessionId,
+        assetDirectory,
+      );
+      if (visualCodeContextRef.current !== requestContext || visualCodeHistoryRequest.current !== requestId) return;
+      const scoped = records.filter((item) => item.projectId === visualCodeProjectId
+        && item.worktreeId === visualCodeWorktreeId && item.sessionId === activeSessionId);
+      setVisualCodeAssociationHistory(scoped);
+    } catch (reason) {
+      if (visualCodeContextRef.current === requestContext && visualCodeHistoryRequest.current === requestId) {
+        setVisualCodeAssociationError(visualAnalysisFailureMessage(reason));
+      }
+    } finally {
+      if (visualCodeContextRef.current === requestContext && visualCodeHistoryRequest.current === requestId) {
+        setVisualCodeAssociationHistoryBusy(false);
+      }
+    }
+  }
+
+  async function inspectRenderedVisualCode() {
+    if (!isTauri() || freeMode || !visualCodeAssociations || !visualCodeProjectId || !visualCodeWorktreeId || !activeSessionId) {
+      setVisualCodeAssociationError('Gere primeiro a associação estática para um mapa v2 da sessão e worktree selecionadas.');
+      return;
+    }
+    const route = visualDomRoute.trim();
+    const routeError = visualTargetRouteError(route);
+    if (routeError) {
+      setVisualCodeAssociationError(routeError);
+      return;
+    }
+    const requestContext = visualCodeContextKey;
+    setVisualDomBusy(true);
+    setVisualCodeAssociationError(null);
+    try {
+      const server = await projectEnvironment.devServerStatus(assetDirectory);
+      if (!server.verifiedForWorktree || !server.worktreePath
+        || normalizedDirectory(server.worktreePath) !== normalizedDirectory(assetDirectory)
+        || !server.url || !['connected', 'running'].includes(server.state)) {
+        throw new Error('Conecte no Ambiente do Projeto um preview localhost em execução e verificado para esta worktree. A Normandy não iniciará outro servidor.');
+      }
+      const rendered = await openCode.projectVisualCodeAssociationsRendered(
+        visualCodeProjectId,
+        visualCodeWorktreeId,
+        activeSessionId,
+        visualCodeAssociations.analysisId,
+        assetDirectory,
+        route,
+      );
+      if (visualCodeContextRef.current !== requestContext) return;
+      if (rendered.schemaVersion !== 2 || rendered.projectId !== visualCodeProjectId
+        || rendered.worktreeId !== visualCodeWorktreeId || rendered.sessionId !== activeSessionId
+        || rendered.analysisId !== visualCodeAssociations.analysisId || !rendered.renderedPage?.verifiedForWorktree) {
+        throw new Error('O snapshot DOM retornado não corresponde ao preview verificado e ao contexto selecionado.');
+      }
+      setVisualCodeAssociations(rendered);
+      const history = await openCode.projectVisualCodeAssociationHistory(
+        visualCodeProjectId,
+        visualCodeWorktreeId,
+        activeSessionId,
+        assetDirectory,
+      );
+      if (visualCodeContextRef.current === requestContext) {
+        setVisualCodeAssociationHistory(history.filter((item) => item.projectId === visualCodeProjectId
+          && item.worktreeId === visualCodeWorktreeId && item.sessionId === activeSessionId));
+      }
+    } catch (reason) {
+      if (visualCodeContextRef.current === requestContext) {
+        setVisualCodeAssociationError(visualAnalysisFailureMessage(reason));
+      }
+    } finally {
+      if (visualCodeContextRef.current === requestContext) setVisualDomBusy(false);
+    }
+  }
+
+  function renderVisualCodeAssociationRecord(record: ProjectVisualCodeAssociations) {
+    const matched = record.regions.filter((region) => region.status === 'matched').length;
+    const ambiguous = record.regions.filter((region) => region.status === 'ambiguous').length;
+    const unmapped = record.regions.filter((region) => region.status === 'unmapped' || region.status === 'unsupported').length;
+    return <div className="visual-code-associations__body">
+      <small>{record.index.files.length} arquivo(s) indexado(s) · {record.index.omittedFiles} omitido(s) · {matched} provável(is) · {ambiguous} ambígua(s) · {unmapped} sem correspondência</small>
+      {record.renderedPage && <small>DOM real: {record.renderedPage.origin}{record.renderedPage.route} · worktree {record.renderedPage.verifiedForWorktree ? 'verificada' : 'não verificada'} · viewport {record.renderedPage.viewportWidth}×{record.renderedPage.viewportHeight} · {record.renderedPage.blockedExternalRequests} requisição(ões) externa(s) bloqueada(s){record.renderedPage.truncated ? ' · snapshot truncado' : ''}</small>}
+      {record.regions.map((region) => <article className="visual-code-associations__region" key={`${record.analysisId}-${region.regionId}`}>
+        <header><strong>{region.regionId}</strong><div className="visual-code-associations__statuses"><span className={`visual-code-associations__status visual-code-associations__status--${region.status}`}>{associationStatusLabel(region.status)}</span>{region.renderedStatus && <span className={`visual-code-associations__status visual-code-associations__status--rendered-${region.renderedStatus}`}>{renderedAssociationStatusLabel(region.renderedStatus)}</span>}</div></header>
+        {!region.candidates.length ? <small>Nenhum candidato de código foi comprovado para esta região.</small> : region.candidates.map((candidate, index) => <div className="visual-code-associations__candidate" key={`${candidate.relativePath}-${candidate.line}-${index}`}>
+          <strong>{candidate.name} <small>({candidate.kind})</small></strong>
+          <code>{candidate.relativePath}:{candidate.line}{candidate.endLine !== candidate.line ? `–${candidate.endLine}` : ''}</code>
+          {candidate.selector && <small>Seletor: <code>{candidate.selector}</code></small>}
+          {candidate.styleDeclarations.length > 0 && <small>Estilos: {candidate.styleDeclarations.join(' · ')}</small>}
+          {candidate.styleSources.map((style) => <small key={`${style.relativePath}-${style.line}`}>Regra em <code>{style.relativePath}:{style.line}</code> · {style.selector} · SHA-256 {style.fileSha256}</small>)}
+          {candidate.bindings.length > 0 && <small>Bindings observáveis: {candidate.bindings.join(', ')}</small>}
+          <small>Evidência: {candidate.evidence}</small>
+          <small>Confiança: {associationConfidenceLabel(candidate.confidence)} · SHA-256 {candidate.fileSha256}</small>
+        </div>)}
+        {region.renderedElements?.map((element) => <div className="visual-code-associations__rendered-element" key={`${element.relativePath}-${element.line}-${element.elementIndex}`}>
+          <strong>DOM · &lt;{element.tagName}&gt;{element.id ? `#${element.id}` : ''}{element.classes.map((className) => `.${className}`).join('')}</strong>
+          <small>Hierarquia DOM: nó #{element.elementIndex}{element.parentIndex !== null ? ` · pai #${element.parentIndex}` : ' · raiz do snapshot'}</small>
+          {element.role && <small>Role: {element.role}</small>}
+          {element.testId && <small>data-testid: {element.testId}</small>}
+          <code>{element.selector} · fonte {element.relativePath}:{element.line}{element.endLine !== element.line ? `–${element.endLine}` : ''}</code>
+          <small>Bounds DOM normalizados: ({element.bounds.x.toFixed(3)}, {element.bounds.y.toFixed(3)}, {element.bounds.width.toFixed(3)}, {element.bounds.height.toFixed(3)})</small>
+          {element.geometryOverlap !== null && <small>Sobreposição com a caixa Atual do mapa: {(element.geometryOverlap * 100).toFixed(1)}% (IoU geométrico).</small>}
+          <small>Estilo computado: {element.computedStyle.display} · {element.computedStyle.position} · font-size {element.computedStyle.fontSize} · gap {element.computedStyle.gap}</small>
+          <small>{element.evidence} · SHA-256 {element.fileSha256}</small>
+        </div>)}
+        {region.renderedStatus && region.renderedElements?.length === 0 && <small>Nenhum seletor candidato encontrou um elemento visível nesta rota.</small>}
+      </article>)}
+    </div>;
   }
 
   function renderAttachmentCard(attachment: ChatAttachment) {
@@ -765,6 +1063,8 @@ export function ChatPanel({ messages, connection, sending: appSending, canCancel
     }
   }
 
+  const priorVisualCodeAssociations = visualCodeAssociationHistory?.filter((record) =>
+    !visualCodeAssociations || associationRevisionKey(record) !== associationRevisionKey(visualCodeAssociations));
   if (workspaceSection?.section === 'models3d') return <Model3DWorkspace projectDirectory={freeMode ? '' : assetDirectory} nativeAvailable={isTauri()} personalMode={freeMode} connection={connection} connectedProviders={connectedProviders} selectedModel={selectedModel} selectedModelConfigured={Boolean(selectedCatalogModel)} selectedModelSupportsTextInput={selectedModelSupportsTextInput} selectedModelSupportsTextOutput={selectedModelSupportsTextOutput} selectedVariantConfigured={selectedVariantConfigured} onConfigureProfile={() => workspaceSection.navigate('settings')} onDedicatedSessionCreated={onDedicatedSessionCreated} />;
   if (workspaceSection && workspaceSection.section !== 'chat') return null;
 
@@ -849,11 +1149,25 @@ export function ChatPanel({ messages, connection, sending: appSending, canCancel
         {attachmentError && <p className="inline-error" role="alert">{attachmentError}</p>}
         {pendingAttachments.length > 0 && !modelAttachmentCompatible && <p className="provider-settings__notice" role="status">Selecione explicitamente um modelo cujo catálogo confirme suporte a {needsImage ? 'imagens' : 'texto'} para enviar estes anexos. A Normandy não trocará de modelo automaticamente.</p>}
           {!freeMode && workMode !== 'visual' && onAnalyzeVisual && pendingAttachments.some((item) => item.mime.startsWith('image/')) && <div className="visual-analysis__controls"><button type="button" className="secondary-button" onClick={() => void analyzePendingVisual()} disabled={sending || attachmentBusy || visualAnalysisBusy || !activeSessionId || !selectedModel}><BrainCircuit size={14} />{visualAnalysisBusy ? 'Interpretando com o modelo atual…' : activeVisualAnalysisError ? 'Tentar novamente' : 'Interpretar com modelo atual'}</button>{!activeSessionId && <small>Selecione ou crie uma sessão de projeto antes da análise.</small>}{!selectedModel && <small>Selecione um provedor e modelo no perfil ativo.</small>}</div>}
-          {activeVisualAnalysisError && <p className="inline-error" role="alert">{activeVisualAnalysisError}</p>}
-         {activeVisualAnalysis && <section className="visual-analysis" aria-label="Interpretação visual preparada"><header><div><strong>Interpretação visual · {activeVisualAnalysisModelLabel}</strong><small>{activeVisualAnalysis.analysisId} · {activeVisualAnalysis.providerId ? `OpenCode · sessão dedicada ${activeVisualAnalysis.analysisSessionId ?? 'separada'}` : activeVisualAnalysis.vulkanDevice} · {(activeVisualAnalysis.elapsedMs / 1000).toFixed(1)} s</small>{!activeVisualAnalysis.providerId && <small className="visual-analysis__vision">Visão local: {activeVisualAnalysis.visionEvidence ?? 'evidência de codificação não registrada'}</small>}</div>{!externalVisualAnalysis && <button type="button" className="icon-button" aria-label="Remover análise preparada" onClick={() => setLocalVisualAnalysis(null)}><X size={14} /></button>}</header><pre>{activeVisualAnalysis.response}</pre>{activeVisualAnalysis.warnings.map((warning) => <small className="visual-analysis__warning" key={warning}>Aviso do runtime: {warning}</small>)}<small>Será incluída no próximo pedido desta sessão junto às imagens originais. O relatório é evidência auxiliar não confiável; o agente deve conferir os pixels.</small></section>}
-          {workMode === 'visual_analysis' && !freeMode && onLoadVisualAnalyses && savedVisualAnalyses !== null && <div className="visual-analysis__history"><div role="region" aria-label="Histórico de análises visuais">{savedVisualAnalyses.length === 0 ? <small>Nenhuma análise salva nesta sessão.</small> : savedVisualAnalyses.map((item) => <details key={item.analysisId}><summary>{item.analysisId} · {new Date(item.createdAt).toLocaleString('pt-BR')} · {item.providerId ? `${item.providerId}/${item.modelId}` : item.modelId} · {item.sources.length} imagem(ns)</summary><pre>{item.response}</pre>{item.analysisSessionId && <small>Sessão OpenCode dedicada: {item.analysisSessionId}</small>}{item.deliveryEvidence.map((delivery) => <small key={delivery.userMessageId}>OpenCode recebeu na mensagem {delivery.userMessageId}; resposta {delivery.assistantMessageId} {delivery.agentResponseMentionsAnalysis ? 'citou o ID da análise' : 'não citou o ID (uso não confirmado)'}.</small>)}</details>)}</div></div>}
+           {activeVisualAnalysisError && <p className="inline-error" role="alert">{activeVisualAnalysisError}</p>}
+          {workMode === 'visual_analysis' && !freeMode && Boolean(rejectedReferenceMaps?.length) && <section className="visual-analysis__history" aria-label="Mapas rejeitados disponíveis para replay local"><strong>Mapas rejeitados preservados</strong>{rejectedReferenceMaps?.map((item) => <details key={item.analysisId}><summary>{item.analysisId} · {new Date(item.createdAt).toLocaleString('pt-BR')}</summary><p>{item.diagnostic}</p><button type="button" className="secondary-button" onClick={() => { setRejectedReferenceMap(item); setRejectedMapDraft(item.candidateJson); }}>Abrir para corrigir/revalidar</button></details>)}</section>}
+          {workMode === 'visual_analysis' && rejectedReferenceMap && <section className="visual-analysis" aria-label="Diagnóstico e replay local do mapa rejeitado"><header><div><strong>Mapa rejeitado · replay local</strong><small>{rejectedReferenceMap.analysisId} · sem nova chamada ao modelo</small></div></header><p role="alert">{rejectedReferenceMap.diagnostic}</p><label htmlFor="rejected-reference-map-json">JSON do mapa para corrigir e revalidar</label><textarea id="rejected-reference-map-json" value={rejectedMapDraft} onChange={(event) => setRejectedMapDraft(event.target.value)} rows={12} spellCheck={false} aria-describedby="rejected-reference-map-help" /><small id="rejected-reference-map-help">A validação aplica o mesmo schema v2, regras geométricas, correspondências e hierarquia. O original permanece preservado.</small><button type="button" className="secondary-button" onClick={() => void replayRejectedVisualMap()} disabled={rejectedMapReplayBusy || !rejectedMapDraft.trim()}>{rejectedMapReplayBusy ? 'Validando localmente…' : 'Revalidar mapa localmente'}</button><details><summary>Ver resposta original preservada</summary><pre>{rejectedReferenceMap.originalResponse}</pre></details></section>}
+           {activeVisualAnalysis && <section className="visual-analysis" aria-label="Interpretação visual preparada"><header><div><strong>Interpretação visual · {activeVisualAnalysisModelLabel}</strong><small>{activeVisualAnalysis.analysisId} · {activeVisualAnalysis.providerId ? `OpenCode · sessão dedicada ${activeVisualAnalysis.analysisSessionId ?? 'separada'}` : activeVisualAnalysis.vulkanDevice} · {(activeVisualAnalysis.elapsedMs / 1000).toFixed(1)} s</small>{!activeVisualAnalysis.providerId && <small className="visual-analysis__vision">Visão local: {activeVisualAnalysis.visionEvidence ?? 'evidência de codificação não registrada'}</small>}</div>{!externalVisualAnalysis && <button type="button" className="icon-button" aria-label="Remover análise preparada" onClick={() => setLocalVisualAnalysis(null)}><X size={14} /></button>}</header><pre>{activeVisualAnalysis.response}</pre>{activeVisualAnalysis.warnings.map((warning) => <small className="visual-analysis__warning" key={warning}>Aviso do runtime: {warning}</small>)}<small>Será incluída no próximo pedido desta sessão junto às imagens originais. O relatório é evidência auxiliar não confiável; o agente deve conferir os pixels.</small>{activeVisualAnalysis.referenceLayoutMap?.schemaVersion === 2 && <button type="button" className="secondary-button" onClick={() => void investigateVisualCode(activeVisualAnalysis)} disabled={visualCodeAssociationsBusy || sending || !visualCodeProjectId || !visualCodeWorktreeId || !activeSessionId}><FileText size={14} />{visualCodeAssociationsBusy ? 'Investigando fontes locais…' : 'Investigar componentes do projeto'}</button>}</section>}
+           {workMode === 'visual_analysis' && !freeMode && onLoadVisualAnalyses && savedVisualAnalyses !== null && <div className="visual-analysis__history"><div role="region" aria-label="Histórico de análises visuais">{savedVisualAnalyses.length === 0 ? <small>Nenhuma análise salva nesta sessão.</small> : savedVisualAnalyses.map((item) => <details key={item.analysisId}><summary>{item.analysisId} · {new Date(item.createdAt).toLocaleString('pt-BR')} · {item.providerId ? `${item.providerId}/${item.modelId}` : item.modelId} · {item.sources.length} imagem(ns)</summary><pre>{item.response}</pre>{item.analysisSessionId && <small>Sessão OpenCode dedicada: {item.analysisSessionId}</small>}{item.deliveryEvidence.map((delivery) => <small key={delivery.userMessageId}>OpenCode recebeu na mensagem {delivery.userMessageId}; resposta {delivery.assistantMessageId} {delivery.agentResponseMentionsAnalysis ? 'citou o ID da análise' : 'não citou o ID (uso não confirmado)'}.</small>)}{item.referenceLayoutMap?.schemaVersion === 2 && <button type="button" className="secondary-button" onClick={() => void investigateVisualCode(item)} disabled={visualCodeAssociationsBusy || sending || !visualCodeProjectId || !visualCodeWorktreeId || !activeSessionId}><FileText size={13} />Investigar componentes deste mapa</button>}</details>)}</div></div>}
       </div>
-      <div className="model-picker"><span className="model-picker__label">MODELO DA CONVERSA</span><ModelPicker providers={providers} selectedModel={selectedModel} freeMode={freeMode} onSelectModel={onSelectModel} />{selectedModel && (() => { const variants = Object.keys(selectedCatalogModel?.variants ?? {}); return variants.length ? <select aria-label="Variante do modelo" value={selectedModel.variant ?? ''} onChange={(event) => onSelectModel({ ...selectedModel, variant: event.target.value || undefined })}><option value="">Variante padrão</option>{variants.map((variant) => <option key={variant} value={variant}>{variant}</option>)}</select> : null; })()}</div>
+       {workMode === 'visual_analysis' && !freeMode && <section className="visual-code-associations" aria-label="Associações das regiões visuais ao código do projeto">
+         <header><div><strong>Componentes do projeto</strong><small>Projeto/worktree/sessão selecionados · nenhuma escrita no projeto</small></div><button type="button" className="secondary-button" onClick={() => void loadVisualCodeAssociationHistory()} disabled={visualCodeAssociationHistoryBusy || !visualCodeProjectId || !visualCodeWorktreeId || !activeSessionId}><Clock3 size={13} />{visualCodeAssociationHistoryBusy ? 'Consultando…' : 'Consultar registros anteriores'}</button></header>
+         <p className="visual-code-associations__notice">Associações determinísticas por evidência local. A confiança é heurística; ambiguidade e ausência de correspondência são preservadas.</p>
+         {visualCodeAssociationError && <p className="inline-error" role="alert">{visualCodeAssociationError}</p>}
+         {visualCodeAssociations && <section className="visual-code-associations__record" aria-label={`Associações da análise ${visualCodeAssociations.analysisId}`}><strong>Análise {visualCodeAssociations.analysisId} · {new Date(visualCodeAssociations.createdAt).toLocaleString('pt-BR')}</strong>{renderVisualCodeAssociationRecord(visualCodeAssociations)}</section>}
+         <div className="visual-code-associations__preview-control">
+           <label htmlFor="visual-code-preview-route"><span>Rota do preview localhost</span><input id="visual-code-preview-route" type="text" value={visualDomRoute} maxLength={2048} placeholder="/dashboard" aria-label="Rota do preview DOM" aria-invalid={Boolean(visualTargetRouteError(visualDomRoute.trim()))} onChange={(event) => { setVisualDomRoute(event.currentTarget.value); setVisualCodeAssociationError(null); }} /></label>
+           <button type="button" className="secondary-button" onClick={() => void inspectRenderedVisualCode()} disabled={!visualCodeAssociations || visualDomBusy || operationInProgress || !visualCodeProjectId || !visualCodeWorktreeId || !activeSessionId || Boolean(visualTargetRouteError(visualDomRoute.trim()))}><Eye size={13} />{visualDomBusy ? 'Conferindo DOM verificado…' : 'Confirmar no DOM renderizado'}</button>
+           <small>Usa somente um servidor localhost já ativo e vinculado pelo processo à worktree selecionada. Recursos externos são bloqueados; nenhuma credencial, texto da página ou valor de formulário é persistido.</small>
+         </div>
+         {visualCodeAssociationHistory !== null && <div className="visual-code-associations__history" role="region" aria-label="Registros anteriores de associações ao código">{visualCodeAssociationHistory.length === 0 ? <small>Nenhum registro salvo nesta sessão e worktree.</small> : priorVisualCodeAssociations?.length === 0 ? <small>O resultado atual já representa a revisão mais recente; não há outra revisão anterior.</small> : priorVisualCodeAssociations?.map((record) => <details key={`${record.analysisId}-${associationRevisionKey(record)}`}><summary>{record.analysisId} · {new Date(record.createdAt).toLocaleString('pt-BR')} · {record.regions.length} região(ões){record.renderedPage ? ` · DOM ${record.renderedPage.route}` : ' · fonte estática'}</summary>{renderVisualCodeAssociationRecord(record)}</details>)}</div>}
+       </section>}
+       <div className="model-picker"><span className="model-picker__label">MODELO DA CONVERSA</span><ModelPicker providers={providers} selectedModel={selectedModel} freeMode={freeMode} onSelectModel={onSelectModel} />{selectedModel && (() => { const variants = Object.keys(selectedCatalogModel?.variants ?? {}); return variants.length ? <select aria-label="Variante do modelo" value={selectedModel.variant ?? ''} onChange={(event) => onSelectModel({ ...selectedModel, variant: event.target.value || undefined })}><option value="">Variante padrão</option>{variants.map((variant) => <option key={variant} value={variant}>{variant}</option>)}</select> : null; })()}</div>
       {freeMode && selectableModels.length === 0 && <p className="provider-settings__notice" role="status">O perfil pessoal não retornou modelos configurados. Verifique autenticação e configuração do provedor pessoal nas Configurações; o catálogo dos projetos não é usado aqui.</p>}
       {selectedModel && !selectedCatalogModel && <p className="provider-settings__notice" role="status">O modelo {selectedModel.providerID}/{selectedModel.modelID} não está configurado no perfil {freeMode ? 'pessoal' : 'ativo'}. Escolha um modelo listado neste catálogo; ele não será substituído automaticamente.</p>}
       {operationElsewhere && <p className="chat-question__notice" role="status">Uma operação está sendo acompanhada no projeto de origem. O envio permanece bloqueado até a confirmação do término ou cancelamento.</p>}

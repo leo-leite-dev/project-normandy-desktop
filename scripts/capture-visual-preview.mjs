@@ -165,12 +165,14 @@ async function main() {
     || !Number.isSafeInteger(settleMs) || settleMs < 0 || settleMs > 15_000) {
     throw new Error('As dimensões ou o tempo de estabilização da captura estão fora dos limites permitidos.');
   }
+  const domOutput = argument('--dom-output');
+  const domOnly = process.argv.includes('--dom-only');
   if (process.argv.includes('--link-dependencies')) {
     if (!project || !dependencies || !packageDirectory) throw new Error('staging, dependências ou package.json ausentes');
     await linkPreviewDependencies(project, dependencies, packageDirectory);
     return;
   }
-  if ((!project && !baseUrl) || !output) throw new Error('projeto/URL ou saída ausente');
+  if ((!project && !baseUrl) || (!output && !domOutput) || (domOnly && !domOutput)) throw new Error('projeto/URL ou saída de captura/snapshot ausente');
   const target = baseUrl ? localTargetUrl(baseUrl, route) : null;
   if (openRpGuestName !== undefined) {
     if (!target || target.origin !== 'http://127.0.0.1:8787' || target.pathname !== '/' || target.search
@@ -221,6 +223,19 @@ async function main() {
       const page = await browser.newPage({ viewport: { width, height }, deviceScaleFactor: 1 });
       const renderErrors = [];
       const failedLocalAssets = [];
+      let blockedExternalRequests = 0;
+      if (domOnly) {
+        const selectedOrigin = new URL(targetUrl).origin;
+        await page.route('**/*', async (routeRequest) => {
+          let requestOrigin = '';
+          try { requestOrigin = new URL(routeRequest.request().url()).origin; } catch { /* block malformed/opaque request URLs */ }
+          if (requestOrigin === selectedOrigin) await routeRequest.continue();
+          else {
+            blockedExternalRequests += 1;
+            await routeRequest.abort('blockedbyclient').catch(() => undefined);
+          }
+        });
+      }
       page.on('pageerror', (error) => renderErrors.push(`Erro JavaScript: ${error.message}`));
       page.on('framenavigated', (frame) => {
         if (interactive && frame === page.mainFrame()) {
@@ -390,8 +405,81 @@ async function main() {
       if (renderState.visibleBodyChildren === 0 && renderState.visibleCanvasCount === 0) {
         throw new Error(`Página sem conteúdo visível após a inicialização. Título: ${renderState.title || '(vazio)'}`);
       }
-      await fs.mkdir(path.dirname(path.resolve(output)), { recursive: true });
-      await page.screenshot({ path: output, fullPage: !process.argv.includes('--viewport-only') });
+      if (domOutput) {
+        const snapshot = await page.evaluate(({ maxElements, maxIdentifierLength, externalBlocks }) => {
+          const safeIdentifier = (value) => {
+            const candidate = (value ?? '').trim();
+            if (!candidate || candidate.length > maxIdentifierLength
+              || !/^[A-Za-z_-][A-Za-z0-9_-]*$/.test(candidate)
+              || /\d{8,}/.test(candidate)) return null;
+            return candidate;
+          };
+          const viewportWidth = Math.max(1, window.innerWidth);
+          const viewportHeight = Math.max(1, window.innerHeight);
+          const nodes = Array.from(document.body?.querySelectorAll('*') ?? []).filter((element) => {
+            const style = getComputedStyle(element);
+            const rect = element.getBoundingClientRect();
+            return style.display !== 'none' && style.visibility !== 'hidden' && rect.width > 0 && rect.height > 0;
+          }).slice(0, maxElements);
+          const nodeIndex = new Map(nodes.map((element, index) => [element, index]));
+          const elements = nodes.map((element, index) => {
+            const style = getComputedStyle(element);
+            const rect = element.getBoundingClientRect();
+            let parent = element.parentElement;
+            while (parent && !nodeIndex.has(parent)) parent = parent.parentElement;
+            const classes = Array.from(element.classList ?? [])
+              .map((item) => safeIdentifier(item))
+              .filter(Boolean)
+              .slice(0, 16);
+            const id = safeIdentifier(element.getAttribute('id'));
+            const testId = safeIdentifier(element.getAttribute('data-testid'));
+            const role = safeIdentifier(element.getAttribute('role'));
+            const normalize = (value, total) => Math.max(0, Math.min(1, value / total));
+            return {
+              index,
+              parentIndex: parent ? nodeIndex.get(parent) ?? null : null,
+              tagName: element.tagName.toLowerCase(),
+              id,
+              classes,
+              testId,
+              role,
+              bounds: {
+                x: normalize(rect.left, viewportWidth),
+                y: normalize(rect.top, viewportHeight),
+                width: normalize(rect.width, viewportWidth),
+                height: normalize(rect.height, viewportHeight),
+              },
+              computedStyle: {
+                display: style.display.slice(0, 32),
+                position: style.position.slice(0, 32),
+                flexDirection: style.flexDirection.slice(0, 32),
+                gap: style.gap.slice(0, 32),
+                width: style.width.slice(0, 32),
+                height: style.height.slice(0, 32),
+                fontSize: style.fontSize.slice(0, 32),
+                textAlign: style.textAlign.slice(0, 32),
+              },
+            };
+          });
+          return {
+            schemaVersion: 1,
+            origin: location.origin,
+            route: location.pathname,
+            viewportWidth,
+            viewportHeight,
+            blockedExternalRequests: externalBlocks,
+            truncated: nodes.length >= maxElements,
+            elements,
+          };
+        }, { maxElements: 1_000, maxIdentifierLength: 80, externalBlocks: blockedExternalRequests });
+        const serialized = JSON.stringify(snapshot);
+        if (Buffer.byteLength(serialized, 'utf8') > 1024 * 1024) throw new Error('O snapshot DOM excede o limite de 1 MiB.');
+        await fs.writeFile(domOutput, serialized, { encoding: 'utf8', flag: 'wx' });
+      }
+      if (output && !domOnly) {
+        await fs.mkdir(path.dirname(path.resolve(output)), { recursive: true });
+        await page.screenshot({ path: output, fullPage: !process.argv.includes('--viewport-only') });
+      }
     } finally { await browser.close(); }
   } finally {
     if (closeStatic) closeStatic();

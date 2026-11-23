@@ -3234,6 +3234,7 @@ mod tests {
                 super::super::project_visual_analysis::VisualAnalysisSource { filename: attachments[1].filename.clone(), mime: attachments[1].mime.clone(), size: second_image_bytes.len(), sha256: second_asset_id, role: Some("reference".into()) },
             ],
             response: "Observações comprováveis: um cartão azul no canto superior esquerdo. Estimativas: nenhuma. Incertezas: texto pequeno.".into(),
+            reference_layout_map: None,
             model_id: "Qwen3-VL-2B-Instruct-Q4_K_M".into(), provider_id: None, model_variant: None, analysis_session_id: None, elapsed_ms: 50, vulkan_device: "Vulkan0".into(), gpu_layers: Some("29/29".into()), model_memory: None,
             warnings: vec![], vision_evidence: Some("mtmd batch encoding done in 42 ms".into()), created_at: 1, prompt_sha256: String::new(), delivery_message_ids: vec![], delivery_evidence: vec![],
         };
