@@ -23,6 +23,7 @@ mod activity_dismissals;
 mod local_image_generator;
 mod local_vision_model;
 mod mobile_bridge;
+mod normandy_qa_bridge;
 mod opencode_v2;
 mod project_assets;
 mod project_environment;
@@ -6281,7 +6282,12 @@ pub(crate) fn start_session_event_watch(
                                         &session_id,
                                     );
                                 }
-                                emit_task_operation(&app, operation);
+                                emit_task_operation(&app, operation.clone());
+                                if let Some(bridge) =
+                                    app.try_state::<normandy_qa_bridge::NormandyQaBridge>()
+                                {
+                                    bridge.publish_runtime_activity(&operation, &event);
+                                }
                             }
                             if !seen.insert(event.event_id.clone()) {
                                 continue;
@@ -7770,6 +7776,9 @@ fn emit_task_operation<R: tauri::Runtime>(
     app: &AppHandle<R>,
     operation: task_coordinator::TaskOperation,
 ) {
+    if let Some(bridge) = app.try_state::<normandy_qa_bridge::NormandyQaBridge>() {
+        bridge.publish_operation(&operation);
+    }
     let _ = app.emit("normandy:task-operation-updated", operation);
 }
 
@@ -7793,16 +7802,16 @@ fn record_task_send_response<R: tauri::Runtime>(
         .and_then(|info| info.get("sessionID"))
         .and_then(serde_json::Value::as_str)
         .or(fallback_session_id);
-    let request_id = info
-        .and_then(|info| info.get("parentID"))
-        .and_then(serde_json::Value::as_str);
+    // The assistant parentID can identify a grouped OpenCode turn rather than the submitted user request.
+    // The send response was already correlated to this operation; confirm using its original RequestId.
+    let request_id = coordinator.operation_request_id(operation_id)?;
     let operation = match (session_id, request_id) {
         (Some(session_id), Some(request_id)) => coordinator.confirm_response(
             operation_id,
             instance_id,
             directory,
             session_id,
-            request_id,
+            &request_id,
             info.and_then(|info| info.get("id"))
                 .and_then(serde_json::Value::as_str)
                 .map(str::to_string),
@@ -11229,6 +11238,7 @@ pub fn run() {
         .manage(project_finish_stage::ProjectFinishStageService::default())
         .manage(project_registry::ProjectRegistryService::default())
         .manage(mobile_bridge::MobileBridge::default())
+        .manage(normandy_qa_bridge::NormandyQaBridge::default())
         .manage(studio3d_generation::GenerationState::default())
         .manage(studio3d_trellis_generation::TrellisGenerationState::default())
         .manage(visual_qa_capture::VisualQaCaptureState::default())
@@ -11246,6 +11256,14 @@ pub fn run() {
             service
                 .configure_project_profile(app.handle())
                 .map_err(|error| std::io::Error::other(error))?;
+            let bridge = app.state::<normandy_qa_bridge::NormandyQaBridge>();
+            let registry = app.state::<project_registry::ProjectRegistryService>();
+            bridge
+                .restore(app.handle(), &registry)
+                .map_err(std::io::Error::other)?;
+            let coordinator = app.state::<task_coordinator::TaskCoordinator>();
+            let snapshot = coordinator.snapshot().map_err(std::io::Error::other)?;
+            bridge.seed_snapshot(&snapshot.operations);
             Ok(())
         })
         .invoke_handler(tauri::generate_handler![
@@ -11267,6 +11285,11 @@ pub fn run() {
             mobile_bridge::mobile_bridge_message_claim,
             mobile_bridge::mobile_bridge_message_complete,
             mobile_bridge::mobile_bridge_message_status,
+            normandy_qa_bridge::normandy_qa_bridge_status,
+            normandy_qa_bridge::normandy_qa_bridge_snapshot,
+            normandy_qa_bridge::normandy_qa_bridge_capture,
+            normandy_qa_bridge::normandy_qa_bridge_configure,
+            normandy_qa_bridge::normandy_qa_bridge_disable,
             opencode_structured_planning_get,
             opencode_structured_planning_set,
             opencode_auto_health,

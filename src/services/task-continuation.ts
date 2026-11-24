@@ -79,7 +79,7 @@ export function reserveAutomaticContinuation(
   const records = readRecords();
   const index = records.findIndex((record) => sameScope(record.scope, scope));
   if (index < 0) return { kind: 'unauthorized' };
-  if (progress.terminalOutcome !== 'succeeded' && progress.terminalOutcome !== 'failed') return { kind: 'blocked' };
+  if (progress.terminalOutcome !== 'succeeded') return { kind: 'blocked' };
   if (!taskNeedsContinuation(progress.steps)) return { kind: 'complete' };
   if (taskContinuationBlocked(progress.steps)) return { kind: 'blocked' };
   const authorization = records[index]!;
@@ -97,8 +97,8 @@ function stepNeedsContinuation(step: TaskProgressStep): boolean {
 }
 
 function stepBlocksAutomaticContinuation(step: TaskProgressStep): boolean {
-  if (['interrupted', 'cancelled', 'unconfirmed', 'executing'].includes(step.status)) return true;
-  return Boolean(step.subtasks?.some((subtask) => ['interrupted', 'cancelled', 'unconfirmed', 'executing'].includes(subtask.status)));
+  if (['failed', 'interrupted', 'cancelled', 'unconfirmed', 'executing'].includes(step.status)) return true;
+  return Boolean(step.subtasks?.some((subtask) => ['failed', 'interrupted', 'cancelled', 'unconfirmed', 'executing'].includes(subtask.status)));
 }
 
 function readRecords(): TaskContinuationAuthorization[] {

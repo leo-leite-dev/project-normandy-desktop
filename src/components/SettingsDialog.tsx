@@ -1,7 +1,10 @@
 import { useContext, useEffect, useRef, useState, type FormEvent } from 'react';
+import { listen } from '@tauri-apps/api/event';
 import { openUrl } from '@tauri-apps/plugin-opener';
 import { LoaderCircle, RefreshCw, X } from 'lucide-react';
 import type { ModelSelection, OAuthStart, Provider, ProviderAccount, ProviderAuthMethod } from '../services/opencode';
+import { normandyQaBridge, type NormandyQaBridgeStatus } from '../services/normandy-qa-bridge';
+import '../styles/normandy-qa-bridge.scss';
 import type { PersonalProviderCatalogState, StructuredPlanningSettings } from '../types';
 import { WorkspaceSectionContext } from './WorkspaceSectionContext';
 
@@ -58,6 +61,9 @@ export function SettingsDialog({
 }: Props) {
   const workspaceContext = useContext(WorkspaceSectionContext);
   const projectProviderOAuth = workspaceContext?.projectProviderOAuth ?? null;
+  const onCaptureQaScreenshot = () => new Promise<void>((resolve, reject) => {
+    window.dispatchEvent(new CustomEvent('normandy:qa-capture-requested', { detail: { resolve, reject } }));
+  });
   const isEmbedded = embedded || workspaceContext?.section === 'settings';
   const closeDialog = () => {
     onClose();
@@ -72,6 +78,13 @@ export function SettingsDialog({
   const [oauthState, setOauthState] = useState<'idle' | 'starting' | 'waiting' | 'completing' | 'cancelling' | 'completed' | 'failed'>('idle');
   const [oauthFlow, setOauthFlow] = useState<OAuthStart | null>(null);
   const [oauthCode, setOauthCode] = useState('');
+  const [qaBridgeStatus, setQaBridgeStatus] = useState<NormandyQaBridgeStatus | null>(null);
+  const [qaBridgeEndpoint, setQaBridgeEndpoint] = useState('http://127.0.0.1:8787');
+  const [qaBridgeToken, setQaBridgeToken] = useState('');
+  const [qaBridgeBusy, setQaBridgeBusy] = useState(false);
+  const [qaCaptureBusy, setQaCaptureBusy] = useState(false);
+  const [qaBridgeError, setQaBridgeError] = useState<string | null>(null);
+  const [qaBridgeNotice, setQaBridgeNotice] = useState<string | null>(null);
   const [confirmAccountSwitch, setConfirmAccountSwitch] = useState(false);
   const [oauthMethodOverride, setOauthMethodOverride] = useState<string | null>(null);
   const [openCodeOAuthMethodOverride, setOpenCodeOAuthMethodOverride] = useState<string | null>(null);
@@ -95,6 +108,27 @@ export function SettingsDialog({
   const addingSecondWithKnownClientBug = openaiConnected
     && selectedOAuthMethod?.methodId === 'chatgpt-token-sharing';
   const opencodeConnected = connectedProviders.includes('opencode');
+  const bridgeWorkspace = workspaceContext?.workspaceContext;
+
+  useEffect(() => {
+    if (personalProfile || visualPreview || !('__TAURI_INTERNALS__' in window)) return;
+    let active = true;
+    let unlisten: (() => void) | undefined;
+    void listen<NormandyQaBridgeStatus>('normandy:qa-bridge-status', ({ payload }) => {
+      if (active) setQaBridgeStatus(payload);
+    }).then((stop) => {
+      if (active) unlisten = stop;
+      else stop();
+    }).catch(() => undefined);
+    void normandyQaBridge.status().then((status) => {
+      if (!active) return;
+      setQaBridgeStatus(status);
+      if (status.endpoint) setQaBridgeEndpoint(status.endpoint);
+    }).catch((reason: unknown) => {
+      if (active) setQaBridgeError(reason instanceof Error ? reason.message : 'Não foi possível consultar a ponte QA local.');
+    });
+    return () => { active = false; unlisten?.(); };
+  }, [personalProfile, visualPreview]);
 
   useEffect(() => {
     if (!oauthFlow || (oauthState !== 'waiting' && oauthState !== 'completing')) return;
@@ -128,6 +162,71 @@ export function SettingsDialog({
     } catch (reason) {
       setError(reason instanceof Error ? reason.message : 'Não foi possível salvar a preferência de planejamento estruturado.');
     } finally { setBusy(false); }
+  }
+
+  async function configureQaBridge(event: FormEvent<HTMLFormElement>) {
+    event.preventDefault();
+    const target = bridgeWorkspace;
+    if (!target || target.instance !== 'project' || !target.projectId || !target.worktreeId || !target.directory) {
+      setQaBridgeError('Selecione uma worktree de projeto registrada antes de vincular a Normandy QA.');
+      return;
+    }
+    if (!/^[a-f0-9]{64}$/i.test(qaBridgeToken)) {
+      setQaBridgeError('Informe o token local de 32 bytes (64 caracteres hexadecimais).');
+      return;
+    }
+    setQaBridgeBusy(true);
+    setQaBridgeError(null);
+    setQaBridgeNotice(null);
+    try {
+      await normandyQaBridge.configure({
+        endpoint: qaBridgeEndpoint.trim(),
+        projectId: target.projectId,
+        worktreeId: target.worktreeId,
+        directory: target.directory,
+        token: qaBridgeToken,
+      });
+      const status = await normandyQaBridge.status();
+      setQaBridgeStatus(status);
+      setQaBridgeToken('');
+      setQaBridgeNotice('Ponte configurada para esta worktree. O token foi guardado no Credential Manager do Windows.');
+    } catch (reason) {
+      setQaBridgeError(reason instanceof Error ? reason.message : 'Não foi possível configurar a ponte Normandy QA.');
+    } finally {
+      setQaBridgeToken('');
+      setQaBridgeBusy(false);
+    }
+  }
+
+  async function disableQaBridge() {
+    if (!window.confirm('Desconectar a Normandy QA desta worktree e remover o token salvo no Credential Manager?')) return;
+    setQaBridgeBusy(true);
+    setQaBridgeError(null);
+    setQaBridgeNotice(null);
+    try {
+      const status = await normandyQaBridge.disable();
+      setQaBridgeStatus(status);
+      setQaBridgeNotice('Ponte desconectada e credencial local removida.');
+    } catch (reason) {
+      setQaBridgeError(reason instanceof Error ? reason.message : 'Não foi possível desconectar a ponte Normandy QA.');
+    } finally {
+      setQaBridgeBusy(false);
+    }
+  }
+
+  async function captureQaScreenshot() {
+    if (!onCaptureQaScreenshot || qaCaptureBusy) return;
+    setQaCaptureBusy(true);
+    setQaBridgeError(null);
+    setQaBridgeNotice(null);
+    try {
+      await onCaptureQaScreenshot();
+      setQaBridgeNotice('Screenshot recebida do renderer do OpenRP e analisada com o modelo selecionado. Revise o resultado no chat.');
+    } catch (reason) {
+      setQaBridgeError(reason instanceof Error ? reason.message : 'Não foi possível capturar e analisar a screenshot do OpenRP.');
+    } finally {
+      setQaCaptureBusy(false);
+    }
   }
 
   async function connectApiKey(event: FormEvent<HTMLFormElement>) {
@@ -351,6 +450,23 @@ export function SettingsDialog({
           <p>Comunicação local por loopback e senha temporária mantida no processo nativo.</p>
           {otherInstanceDetected && <p className="service-settings__notice">Outra instância OpenCode não foi reutilizada; a Normandy iniciou seu próprio servidor.</p>}
         </section>
+        {!personalProfile && <section className="provider-settings qa-bridge-settings" aria-labelledby="qa-bridge-title">
+          <div className="provider-settings__heading"><div><span className="eyebrow">OPENRP LOCAL</span><h3 id="qa-bridge-title">Normandy QA</h3></div><strong className={`provider-state${qaBridgeStatus?.connected ? ' provider-state--connected' : ''}`}>{qaBridgeStatus?.connected ? 'Conectada' : qaBridgeStatus?.configured ? 'Reconectando' : 'Desconectada'}</strong></div>
+          <p>Publica somente estados e atividades da worktree OpenRP vinculada. A Normandy usa o agente OpenCode desta instância; nenhuma resposta, prompt, caminho ou saída de ferramenta é enviada ao jogo.</p>
+          <p className="provider-settings__notice qa-bridge-settings__target" role="note">Seleção atual: {bridgeWorkspace?.instance === 'project' && bridgeWorkspace.projectId && bridgeWorkspace.worktreeId ? `${bridgeWorkspace.projectId} / ${bridgeWorkspace.worktreeId}` : 'nenhuma worktree de projeto registrada'}.</p>
+          <form className="provider-settings__keyform" onSubmit={(event) => void configureQaBridge(event)}>
+            <label htmlFor="normandy-qa-endpoint">Endpoint Worker local (IP loopback)</label>
+            <input id="normandy-qa-endpoint" type="url" value={qaBridgeEndpoint} onChange={(event) => setQaBridgeEndpoint(event.target.value)} placeholder="http://127.0.0.1:8787" disabled={qaBridgeBusy || visualPreview} />
+            <label htmlFor="normandy-qa-token">Token NORMANDY_QA_BRIDGE_TOKEN</label>
+            <input id="normandy-qa-token" type="password" autoComplete="new-password" value={qaBridgeToken} onChange={(event) => setQaBridgeToken(event.target.value)} placeholder={qaBridgeStatus?.configured ? 'Token salvo no Credential Manager' : '32 bytes / 64 caracteres hexadecimais'} disabled={qaBridgeBusy || visualPreview} />
+            <button type="submit" className="primary-button" disabled={qaBridgeBusy || visualPreview || personalProfile || !bridgeWorkspace?.projectId || !bridgeWorkspace.worktreeId || !qaBridgeToken.trim()}>{qaBridgeBusy ? 'Conectando…' : qaBridgeStatus?.configured ? 'Atualizar vínculo seguro' : 'Conectar à ponte local'}</button>
+            {qaBridgeStatus?.configured && <button type="button" className="secondary-button" disabled={qaBridgeBusy || visualPreview} onClick={() => void disableQaBridge()}>Desconectar e remover token</button>}
+            {qaBridgeStatus?.configured && <button type="button" className="secondary-button" disabled={qaBridgeBusy || qaCaptureBusy || !qaBridgeStatus.connected || visualPreview || !onCaptureQaScreenshot || !selectedModel || !bridgeWorkspace?.projectId || bridgeWorkspace.projectId !== qaBridgeStatus.projectId || bridgeWorkspace.worktreeId !== qaBridgeStatus.worktreeId} onClick={() => void captureQaScreenshot()}>{qaCaptureBusy ? 'Aguardando cliente F8 e análise…' : 'Capturar OpenRP e analisar'}</button>}
+          </form>
+          {qaBridgeError && <p className="provider-settings__notice" role="alert">{qaBridgeError}</p>}
+          {qaBridgeNotice && <p className="provider-settings__notice" role="status">{qaBridgeNotice}</p>}
+          <p className="provider-settings__notice" role="note">O token é enviado somente ao código nativo, guardado no Credential Manager do Windows e nunca retornado à interface. Configure NORMANDY_QA_BRIDGE_ENABLED=true e o mesmo token somente no `.dev.vars` local do OpenRP; não habilite no Cloudflare.</p>
+        </section>}
         {!personalProfile && <section className="provider-settings structured-planning-settings" aria-labelledby="structured-planning-title">
           <div className="provider-settings__heading"><div><span className="eyebrow">PROJETOS ABERTOS NO NORMANDY</span><h3 id="structured-planning-title">Planejamento estruturado</h3></div></div>
           <label className="structured-planning-settings__toggle" htmlFor="structured-planning-enabled">

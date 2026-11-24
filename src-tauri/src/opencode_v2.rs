@@ -1622,19 +1622,23 @@ fn assistant_response_for_user(
         .iter()
         .position(|message| message["info"]["id"].as_str() == Some(user_message_id))
         .ok_or("A mensagem enviada não apareceu no histórico OpenCode v2.")?;
-    let terminal = projected
+    let terminal_position = projected
         .iter()
+        .enumerate()
         .skip(user_position + 1)
-        .take_while(|message| message["info"]["role"].as_str() != Some("user"))
-        .find(|message| {
+        .take_while(|(_, message)| message["info"]["role"].as_str() != Some("user"))
+        .find(|(_, message)| {
             message["info"]["role"].as_str() == Some("idle")
                 && message["info"]["requestIDs"]
                     .as_array()
                     .is_some_and(|ids| ids.iter().any(|id| id.as_str() == Some(user_message_id)))
-        });
-    if terminal.is_some_and(|message| message["info"]["outcome"].as_str() == Some("failed")) {
-        let error = terminal
-            .and_then(|message| message["info"]["error"]["message"].as_str())
+        })
+        .map(|(index, _)| index)
+        .ok_or("A execução terminou sem evento idle associado ao RequestId enviado.")?;
+    let terminal = &projected[terminal_position];
+    if terminal["info"]["outcome"].as_str() == Some("failed") {
+        let error = terminal["info"]["error"]["message"]
+            .as_str()
             .map(|message| bounded_text(&redact_command_secrets(message), 2_000))
             .filter(|message| !message.trim().is_empty())
             .unwrap_or_else(|| {
@@ -1642,16 +1646,34 @@ fn assistant_response_for_user(
             });
         return Err(format!("A execução OpenCode falhou: {error}"));
     }
-    if terminal.is_some_and(|message| message["info"]["outcome"].as_str() == Some("interrupted")) {
+    if terminal["info"]["outcome"].as_str() == Some("interrupted") {
         return Err("A execução OpenCode foi interrompida antes de produzir uma resposta.".into());
     }
+    if terminal["info"]["outcome"].as_str() != Some("succeeded") {
+        return Err(
+            "O histórico não confirmou conclusão bem-sucedida para o RequestId enviado.".into(),
+        );
+    }
+    let terminal_request_ids = terminal["info"]["requestIDs"].as_array();
     let response = projected
         .iter()
         .skip(user_position + 1)
-        .take_while(|message| !matches!(message["info"]["role"].as_str(), Some("user" | "idle")))
+        .take(terminal_position.saturating_sub(user_position + 1))
         .filter(|message| {
-            message["info"]["role"].as_str() == Some("assistant")
-                && message["info"]["parentID"].as_str() == Some(user_message_id)
+            if message["info"]["role"].as_str() != Some("assistant")
+                || message["info"]["sessionID"].as_str()
+                    != projected[user_position]["info"]["sessionID"].as_str()
+            {
+                return false;
+            }
+            match message["info"]["parentID"].as_str() {
+                Some(parent_id) => {
+                    parent_id == user_message_id
+                        || terminal_request_ids
+                            .is_some_and(|ids| ids.iter().any(|id| id.as_str() == Some(parent_id)))
+                }
+                None => true,
+            }
         })
         .last()
         .cloned();
@@ -2888,10 +2910,12 @@ mod tests {
     #[test]
     fn send_response_is_bound_to_its_user_message_not_a_later_turn() {
         let projected = vec![
-            json!({"info":{"id":"msg_user_first","role":"user"},"parts":[]}),
-            json!({"info":{"id":"msg_assistant_first","parentID":"msg_user_first","role":"assistant"},"parts":[{"type":"text","text":"Resposta da primeira requisição"}]}),
-            json!({"info":{"id":"msg_user_second","role":"user"},"parts":[]}),
-            json!({"info":{"id":"msg_assistant_second","parentID":"msg_user_second","role":"assistant"},"parts":[{"type":"text","text":"Resposta da requisição posterior"}]}),
+            json!({"info":{"id":"msg_user_first","sessionID":"ses_fixture","role":"user"},"parts":[]}),
+            json!({"info":{"id":"msg_assistant_first","sessionID":"ses_fixture","parentID":"msg_user_first","role":"assistant"},"parts":[{"type":"text","text":"Resposta da primeira requisição"}]}),
+            json!({"info":{"id":"msg_idle_first","sessionID":"ses_fixture","role":"idle","outcome":"succeeded","requestIDs":["msg_user_first"]},"parts":[]}),
+            json!({"info":{"id":"msg_user_second","sessionID":"ses_fixture","role":"user"},"parts":[]}),
+            json!({"info":{"id":"msg_assistant_second","sessionID":"ses_fixture","parentID":"msg_user_second","role":"assistant"},"parts":[{"type":"text","text":"Resposta da requisição posterior"}]}),
+            json!({"info":{"id":"msg_idle_second","sessionID":"ses_fixture","role":"idle","outcome":"succeeded","requestIDs":["msg_user_second"]},"parts":[]}),
         ];
         let response = assistant_response_for_user(&projected, "msg_user_first")
             .expect("matching assistant turn");
@@ -2903,11 +2927,37 @@ mod tests {
         assert!(assistant_response_for_user(&projected, "msg_user_missing").is_err());
 
         let no_associated_response = vec![
-            json!({"info":{"id":"msg_user_first","role":"user"},"parts":[]}),
-            json!({"info":{"id":"msg_user_second","role":"user"},"parts":[]}),
-            json!({"info":{"id":"msg_assistant_second","parentID":"msg_user_second","role":"assistant"},"parts":[{"type":"text","text":"Não pertence à primeira requisição"}]}),
+            json!({"info":{"id":"msg_user_first","sessionID":"ses_fixture","role":"user"},"parts":[]}),
+            json!({"info":{"id":"msg_assistant_second","sessionID":"ses_fixture","parentID":"msg_user_second","role":"assistant"},"parts":[{"type":"text","text":"Não pertence à primeira requisição"}]}),
+            json!({"info":{"id":"msg_idle_first","sessionID":"ses_fixture","role":"idle","outcome":"succeeded","requestIDs":["msg_user_first"]},"parts":[]}),
         ];
         assert!(assistant_response_for_user(&no_associated_response, "msg_user_first").is_err());
+    }
+
+    #[test]
+    fn send_response_uses_matching_terminal_request_ids_when_assistant_parent_is_grouped() {
+        let projected = vec![
+            json!({"info":{"id":"msg_user_sent","sessionID":"ses_fixture","role":"user"},"parts":[]}),
+            json!({"info":{"id":"msg_assistant","sessionID":"ses_fixture","parentID":"msg_user_grouped","role":"assistant"},"parts":[{"type":"text","text":"Resposta do mesmo turno"}]}),
+            json!({"info":{"id":"msg_idle","sessionID":"ses_fixture","role":"idle","outcome":"succeeded","requestIDs":["msg_user_sent","msg_user_grouped"]},"parts":[]}),
+        ];
+        let response = assistant_response_for_user(&projected, "msg_user_sent")
+            .expect("assistant turn correlated by matching terminal request IDs");
+        assert_eq!(response["info"]["id"], "msg_assistant");
+
+        let wrong_turn = vec![
+            projected[0].clone(),
+            projected[1].clone(),
+            json!({"info":{"id":"msg_idle","sessionID":"ses_fixture","role":"idle","outcome":"succeeded","requestIDs":["another_request"]},"parts":[]}),
+        ];
+        assert!(assistant_response_for_user(&wrong_turn, "msg_user_sent").is_err());
+
+        let wrong_session = vec![
+            projected[0].clone(),
+            json!({"info":{"id":"msg_assistant_other_session","sessionID":"ses_other","parentID":"msg_user_sent","role":"assistant"},"parts":[{"type":"text","text":"Não deve ser reutilizada"}]}),
+            projected[2].clone(),
+        ];
+        assert!(assistant_response_for_user(&wrong_session, "msg_user_sent").is_err());
     }
 
     #[test]

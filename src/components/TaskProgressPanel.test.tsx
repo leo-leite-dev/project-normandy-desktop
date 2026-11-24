@@ -45,7 +45,7 @@ it('distingue turno encerrado de tarefa incompleta', () => {
       executionStatus="completed" sessionId="ses_a" connection="connected"
     />
   </ExecutionPresentationContext.Provider>);
-  expect(screen.getByRole('status').textContent).toContain('Turno concluído · tarefa incompleta');
+  expect(screen.getByRole('status').textContent).toContain('Turno encerrado · tarefa incompleta');
 });
 
 it('emite autorização de continuação vinculada à sessão, projeto e worktree visíveis', () => {

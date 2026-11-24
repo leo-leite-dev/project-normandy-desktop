@@ -1,5 +1,5 @@
 // @vitest-environment jsdom
-import { act, cleanup, fireEvent, render, screen, waitFor } from '@testing-library/react';
+import { act, cleanup, fireEvent, render, screen, waitFor, within } from '@testing-library/react';
 import { afterEach, describe, expect, it, vi } from 'vitest';
 import { SettingsDialog } from './SettingsDialog';
 import type { Provider } from '../services/opencode';
@@ -214,7 +214,7 @@ describe('gestão visual de provedores', () => {
 
   it('mostra ação de autenticação apropriada quando OpenAI está desconectada', () => {
     render(<SettingsDialog {...baseProps} connectedProviders={[]} />);
-    expect(screen.getByText('Desconectada')).toBeTruthy();
+    expect(within(screen.getByRole('region', { name: 'Conta OpenAI' })).getByText('Desconectada')).toBeTruthy();
     expect(screen.getByRole('button', { name: 'Entrar com ChatGPT' })).toBeTruthy();
     expect(screen.queryByRole('button', { name: 'Conectar com API key' })).toBeNull();
   });

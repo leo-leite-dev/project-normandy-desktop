@@ -1,0 +1,30 @@
+.qa-bridge-settings {
+  .provider-settings__keyform {
+    display: grid;
+    gap: 0.65rem;
+    margin-top: 0.9rem;
+
+    input {
+      min-width: 0;
+      width: 100%;
+      box-sizing: border-box;
+    }
+
+    button {
+      justify-self: start;
+    }
+  }
+
+  .qa-bridge-settings__target {
+    overflow-wrap: anywhere;
+    font-family: var(--font-mono, monospace);
+    font-size: 0.78rem;
+  }
+}
+
+@media (max-width: 600px) {
+  .qa-bridge-settings .provider-settings__keyform button {
+    width: 100%;
+    justify-self: stretch;
+  }
+}

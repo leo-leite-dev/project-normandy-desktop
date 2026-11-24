@@ -194,3 +194,12 @@ O build cria `artifacts/msix/NormandyDesktop-x64.msix`, não assinado. Não use 
 - Aplicativos desktop full-trust dentro de MSIX podem acessar arquivos locais selecionados pelo usuário e chamar o servidor loopback local. Acesso a projetos e loopback continuam pendentes de verificação instalada/certificação da Store.
 - A política Smart App Control bloqueou anteriormente o executável de desenvolvimento. Não instalamos certificado nem tentamos executar o MSIX sem assinatura confiável. A instalação local e o teste pós-instalação aguardam a assinatura confiável disponibilizada pelo fluxo da Store.
 - WinApp CLI `pack` no guia assina usando certificado. Não foi executado porque não há CLI instalado e certificados autoassinados estão expressamente fora do escopo.
+
+
+### Continuidade de tarefas e Normandy QA (preparação seletiva)
+
+A continuação manual também pode retomar um checkpoint após um turno bem-sucedido incompleto. A continuação automática permanece opt-in, limitada a três turnos e escopada à sessão/tarefa/worktree; só reserva e envia após terminal `succeeded`, com etapas pendentes não bloqueadas. Falhas, cancelamentos, interrupções, atividades sem confirmação e mudança de contexto exigem intervenção.
+
+A seção Normandy QA em Configurações conecta somente um Worker HTTP em IP loopback à worktree vinculada. O token é mantido pelo backend no Windows Credential Manager. Eventos enviados são sanitizados e limitados a identidade/estado/atividade permitida; a captura OpenRP só é encaminhada à conversa após validação PNG, mantendo modelo e sessão selecionados. Consulte `docs/NORMANDY-QA-INTEGRATION.md` para contrato e limites de validação.
+
+Esta implementação está em worktree isolada, ainda não integrada à `main`. Projetos sem escolha explícita de workspace/sessão usam `openai/gpt-6-luna · medium` como padrão para novas sessões; escolhas existentes e modelos restaurados do histórico OpenCode continuam prioritários. Se o modelo não estiver disponível/autenticado, não há fallback. A recuperação de respostas exige correlação por sessão/RequestId/terminal; caminhos sem worktree registrada não herdam o contexto selecionado.

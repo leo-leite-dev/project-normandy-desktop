@@ -1,5 +1,5 @@
 import { describe, expect, it } from 'vitest';
-import { appendAssistantDelta, associateLatestUserMessageWithRequest, createSingleFlightGate, dedupeRuntimeEvents, finalizeAssistantMessage, preservePartialAssistantMessages, reconcileConversationHistory } from './conversation';
+import { appendAssistantDelta, associateLatestUserMessageWithRequest, assistantResponseFromHistory, createSingleFlightGate, dedupeRuntimeEvents, finalizeAssistantMessage, preservePartialAssistantMessages, reconcileConversationHistory } from './conversation';
 import type { ChatMessage, OpenCodeRuntimeEvent } from '../types';
 
 const delta = (eventId: string, textDelta: string): OpenCodeRuntimeEvent => ({
@@ -8,6 +8,40 @@ const delta = (eventId: string, textDelta: string): OpenCodeRuntimeEvent => ({
 });
 
 describe('transcrição progressiva de conversa', () => {
+  it('recupera somente resposta textual do turno concluído, sessão e RequestId correspondentes', () => {
+    const history = [
+      { info: { id: 'user_request', sessionID: 'ses_expected', role: 'user' }, parts: [] },
+      { info: { id: 'assistant_match', sessionID: 'ses_expected', parentID: 'user_grouped', role: 'assistant', time: { created: 20 } }, parts: [{ type: 'text', text: 'Análise da captura.' }] },
+      { info: { id: 'idle_match', sessionID: 'ses_expected', role: 'idle', outcome: 'succeeded', requestIDs: ['user_request', 'user_grouped'] }, parts: [] },
+      { info: { id: 'user_later', sessionID: 'ses_expected', role: 'user' }, parts: [] },
+      { info: { id: 'assistant_later', sessionID: 'ses_expected', parentID: 'user_later', role: 'assistant' }, parts: [{ type: 'text', text: 'Outra resposta.' }] },
+      { info: { id: 'idle_later', sessionID: 'ses_expected', role: 'idle', outcome: 'succeeded', requestIDs: ['user_later'] }, parts: [] },
+    ];
+
+    expect(assistantResponseFromHistory(history, 'ses_expected', 'user_request')).toMatchObject({
+      id: 'assistant_match', sessionId: 'ses_expected', requestId: 'user_request', text: 'Análise da captura.', final: true,
+    });
+    expect(assistantResponseFromHistory(history, 'ses_wrong', 'user_request')).toBeNull();
+    expect(assistantResponseFromHistory(history, 'ses_expected', 'user_later')).toMatchObject({ id: 'assistant_later', text: 'Outra resposta.' });
+    expect(assistantResponseFromHistory(history, 'ses_expected', 'missing_request')).toBeNull();
+  });
+
+  it('não recupera resposta sem terminal correspondente, sem texto ou de outra sessão', () => {
+    const user = { info: { id: 'user_request', sessionID: 'ses_expected', role: 'user' }, parts: [] };
+    const assistant = { info: { id: 'assistant_match', sessionID: 'ses_expected', parentID: 'user_request', role: 'assistant' }, parts: [{ type: 'text', text: 'Análise.' }] };
+    expect(assistantResponseFromHistory([user, assistant], 'ses_expected', 'user_request')).toBeNull();
+    expect(assistantResponseFromHistory([
+      user,
+      { ...assistant, parts: [{ type: 'text', text: '  ' }] },
+      { info: { id: 'idle_match', sessionID: 'ses_expected', role: 'idle', outcome: 'succeeded', requestIDs: ['user_request'] }, parts: [] },
+    ], 'ses_expected', 'user_request')).toBeNull();
+    expect(assistantResponseFromHistory([
+      user,
+      { ...assistant, info: { ...assistant.info, sessionID: 'ses_wrong' } },
+      { info: { id: 'idle_match', sessionID: 'ses_expected', role: 'idle', outcome: 'succeeded', requestIDs: ['user_request'] }, parts: [] },
+    ], 'ses_expected', 'user_request')).toBeNull();
+  });
+
   it('bloqueia dois envios simultâneos e libera o slot após a resposta do OpenCode', () => {
     const gate = createSingleFlightGate();
     const releaseFirst = gate.acquire();

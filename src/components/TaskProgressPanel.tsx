@@ -34,6 +34,7 @@ function stepIcon(status: TaskProgressStatus) {
 
 export function TaskProgressPanel({ progress, executionStatus, sessionId, connection, taskLabel }: Props) {
   const [collapsed, setCollapsed] = useState(false);
+  const taskContinuationPreview = import.meta.env.DEV && new URLSearchParams(window.location.search).get('visual-test') === 'task-continuation';
   const contextualTaskLabel = useContext(ActivityTaskLabelContext);
   const executionPresentation = useContext(ExecutionPresentationContext);
   const workspaceSection = useContext(WorkspaceSectionContext);
@@ -57,7 +58,7 @@ export function TaskProgressPanel({ progress, executionStatus, sessionId, connec
   const continuationBlocked = taskContinuationBlocked(progress.steps)
     || Boolean(progress.terminalOutcome && !['succeeded', 'failed'].includes(progress.terminalOutcome));
   const displayedStatusLabel = displayedStatus === 'completed' && taskIncomplete
-    ? 'Turno concluído · tarefa incompleta'
+    ? 'Turno encerrado · tarefa incompleta'
     : executionStatusLabel(displayedStatus);
 
   function toggleAutomaticContinuation(): void {
@@ -74,7 +75,7 @@ export function TaskProgressPanel({ progress, executionStatus, sessionId, connec
       <span className={`task-progress-panel__state task-progress-panel__state--${displayedStatus}`} role="status">
         {displayedStatus === 'running' || displayedStatus === 'running_tool' || displayedStatus === 'testing' || displayedStatus === 'processing'
           ? <LoaderCircle size={11} className="spin" /> : <i />}
-        {connection === 'connected' ? displayedStatusLabel : 'OpenCode desconectado'}
+        {connection === 'connected' || connection === 'web_preview' ? displayedStatusLabel : 'OpenCode desconectado'}
       </span>
       <button type="button" className="panel-collapse-button" aria-expanded={!collapsed} aria-label={collapsed ? 'Expandir Tasks' : 'Minimizar Tasks'} onClick={() => setCollapsed((value) => !value)}><ChevronDown size={14} /></button>
     </header>
@@ -84,6 +85,7 @@ export function TaskProgressPanel({ progress, executionStatus, sessionId, connec
       <div className="task-progress-panel__meter" role="progressbar" aria-label="Progresso das tarefas" aria-valuemin={0} aria-valuemax={100} aria-valuenow={percentage}><span style={{ width: `${percentage}%` }} /></div>
     </div>}
     <div className="task-progress-panel__body">
+      {taskContinuationPreview && <p className="task-progress-panel__preview-note">PRÉVIA VISUAL — checklist e checkpoint sintéticos; nenhuma execução OpenCode foi realizada.</p>}
       {!sessionId
         ? <p className="task-progress-panel__empty">Selecione uma sessão para ver o progresso registrado.</p>
         : progress.steps.length === 0

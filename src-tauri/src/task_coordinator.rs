@@ -244,6 +244,11 @@ impl TaskCoordinator {
         })
     }
 
+    pub(crate) fn operation_request_id(&self, operation_id: &str) -> Result<Option<String>, String> {
+        let operations = self.operations.lock().map_err(|_| "O coordenador de operações está indisponível.".to_string())?;
+        Ok(operations.get(operation_id).and_then(|operation| operation.request_id.clone()))
+    }
+
     pub(crate) fn attach_session(
         &self,
         operation_id: &str,
@@ -596,6 +601,7 @@ mod tests {
     fn blocks_the_same_worktree_but_isolates_equal_session_ids_across_worktrees() {
         let coordinator = TaskCoordinator::with_max_concurrent_operations(2);
         coordinator.begin(operation("operation-a")).unwrap();
+        assert_eq!(coordinator.operation_request_id("operation-a").unwrap().as_deref(), Some("request-a"));
 
         let mut same_worktree = operation("operation-b");
         same_worktree.session_id = Some("ses-b".into());

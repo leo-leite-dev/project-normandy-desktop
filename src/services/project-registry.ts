@@ -53,6 +53,22 @@ export interface ProjectExecutionContext {
   operationId: string | null;
 }
 
+function normalizedProjectDirectory(directory: string): string {
+  return directory.replaceAll('/', '\\').replace(/\\+$/, '').toLowerCase();
+}
+
+export function projectWorkspaceContextForDirectory(
+  snapshot: ProjectRegistrySnapshot | null,
+  directory: string,
+): { instance: 'project'; projectId: string | null; worktreeId: string | null; directory: string } {
+  const normalizedDirectory = normalizedProjectDirectory(directory);
+  const project = normalizedDirectory
+    ? snapshot?.projects.find((candidate) => candidate.worktrees.some((worktree) => normalizedProjectDirectory(worktree.directory) === normalizedDirectory))
+    : undefined;
+  const worktree = project?.worktrees.find((candidate) => normalizedProjectDirectory(candidate.directory) === normalizedDirectory);
+  return { instance: 'project', projectId: project?.id ?? null, worktreeId: worktree?.id ?? null, directory };
+}
+
 export interface ProjectWindowContext {
   visibleProjectId: string | null;
   visibleWorktreeId: string | null;
@@ -136,7 +152,7 @@ export function legacyProjectDirectoryCandidates(snapshot: ProjectRegistrySnapsh
   const seen = new Set<string>();
   return [project.directory, ...project.alternateDirectories, ...project.worktrees.map((worktree) => worktree.directory)]
     .filter((directory) => {
-      const key = directory.replaceAll('/', '\\').replace(/\\+$/, '').toLowerCase();
+      const key = normalizedProjectDirectory(directory);
       if (!directory || seen.has(key)) return false;
       seen.add(key);
       return true;

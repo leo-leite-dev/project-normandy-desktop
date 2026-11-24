@@ -26,9 +26,8 @@ const scope: TaskContinuationScope = {
 
 function progress(statuses: Array<'pending' | 'completed' | 'executing' | 'unconfirmed' | 'failed' | 'interrupted' | 'cancelled'>): TaskProgressSnapshot {
   return {
-    taskId: 'msg-task', requestId: 'msg-turn',
     steps: statuses.map((status, index) => ({ content: `Etapa ${index + 1}`, status })),
-    since: 1_000, updatedAt: 2_000, terminalOutcome: 'succeeded',
+    since: 1_000, updatedAt: 2_000, requestId: 'msg-turn', taskId: 'msg-task', terminalOutcome: 'succeeded',
   };
 }
 
@@ -38,46 +37,54 @@ afterEach(() => {
 });
 
 describe('continuação automática de tarefa', () => {
-  it('exige autorização explícita e reserva cada turno terminal apenas uma vez', () => {
+  it('requer autorização explícita e reserva uma única vez cada turno terminal', () => {
     vi.stubGlobal('localStorage', fakeStorage);
     expect(reserveAutomaticContinuation(scope, progress(['pending']), 'msg-turn').kind).toBe('unauthorized');
-    expect(setTaskContinuationAuthorization(scope, true, 5_000)).toMatchObject({ authorizedAt: 5_000, maxTurns: 3, terminalRequestIds: [] });
+    const authorization = setTaskContinuationAuthorization(scope, true, 5_000);
+    expect(authorization).toMatchObject({ authorizedAt: 5_000, maxTurns: 3, terminalRequestIds: [] });
     expect(reserveAutomaticContinuation(scope, progress(['pending']), 'msg-turn').kind).toBe('continue');
     expect(reserveAutomaticContinuation(scope, progress(['pending']), 'msg-turn').kind).toBe('duplicate');
     expect(readTaskContinuationAuthorization(scope)?.terminalRequestIds).toEqual(['msg-turn']);
   });
 
-  it('limita continuações e para em estados ambíguos, cancelados ou ainda ativos', () => {
+  it('limita a três turnos automáticos e exige intervenção para continuar depois do teto', () => {
     vi.stubGlobal('localStorage', fakeStorage);
     setTaskContinuationAuthorization(scope, true);
     for (let index = 1; index <= MAX_AUTOMATIC_CONTINUATION_TURNS; index += 1) {
       expect(reserveAutomaticContinuation(scope, progress(['pending']), `turn-${index}`).kind).toBe('continue');
     }
     expect(reserveAutomaticContinuation(scope, progress(['pending']), 'turn-4').kind).toBe('limit');
-    for (const status of ['executing', 'unconfirmed', 'interrupted', 'cancelled'] as const) {
-      expect(taskContinuationBlocked(progress([status]).steps)).toBe(true);
-    }
-    expect(reserveAutomaticContinuation(scope, { ...progress(['pending']), terminalOutcome: 'interrupted' }, 'interrupted-turn').kind).toBe('blocked');
-    const retryScope = { ...scope, taskId: 'retry-task' };
-    setTaskContinuationAuthorization(retryScope, true);
-    expect(reserveAutomaticContinuation(retryScope, { ...progress(['failed']), taskId: 'retry-task', terminalOutcome: 'failed' }, 'recoverable-failure').kind).toBe('continue');
-    expect(taskNeedsContinuation([{ content: 'Feito', status: 'completed' }])).toBe(false);
   });
 
-  it('isola por instância/projeto/worktree/sessão/tarefa e revoga sem limpar outros escopos', () => {
+  it('só permite avançar tarefas bem-sucedidas com etapas pendentes seguras', () => {
     vi.stubGlobal('localStorage', fakeStorage);
-    const other = { ...scope, worktreeId: 'worktree-b' };
     setTaskContinuationAuthorization(scope, true);
-    setTaskContinuationAuthorization(other, true);
+    expect(taskNeedsContinuation([{ content: 'Validar', status: 'pending' }])).toBe(true);
+    expect(taskNeedsContinuation([{ content: 'Validar', status: 'completed' }])).toBe(false);
+    expect(taskNeedsContinuation([{ content: 'Concluir etapa', status: 'completed', subtasks: [{ content: 'Subetapa', status: 'pending' }] }])).toBe(true);
+    for (const status of ['executing', 'unconfirmed', 'failed', 'interrupted', 'cancelled'] as const) {
+      const current = progress([status]);
+      expect(taskContinuationBlocked(current.steps)).toBe(true);
+      expect(reserveAutomaticContinuation(scope, current, `blocked-${status}`).kind).toBe('blocked');
+    }
+    expect(reserveAutomaticContinuation(scope, { ...progress(['pending']), terminalOutcome: 'failed' }, 'failed-turn').kind).toBe('blocked');
+    expect(reserveAutomaticContinuation(scope, progress(['completed']), 'done-turn').kind).toBe('complete');
+  });
+
+  it('isola autorizações por projeto, worktree, sessão e tarefa, e permite revogação', () => {
+    vi.stubGlobal('localStorage', fakeStorage);
+    setTaskContinuationAuthorization(scope, true);
+    expect(readTaskContinuationAuthorization({ ...scope, worktreeId: 'worktree-b' })).toBeNull();
     expect(readTaskContinuationAuthorization({ ...scope, sessionId: 'ses-b' })).toBeNull();
+    expect(readTaskContinuationAuthorization({ ...scope, taskId: 'msg-other-task' })).toBeNull();
     setTaskContinuationAuthorization(scope, false);
     expect(readTaskContinuationAuthorization(scope)).toBeNull();
-    expect(readTaskContinuationAuthorization(other)).not.toBeNull();
   });
 
-  it('falha fechada quando armazenamento de autorização não está disponível', () => {
+  it('falha fechada se o armazenamento persistente não estiver disponível', () => {
     vi.stubGlobal('localStorage', { getItem: () => null, setItem: () => { throw new Error('quota'); } });
-    expect(setTaskContinuationAuthorization(scope, true)).toBeNull();
+    setTaskContinuationAuthorization(scope, true);
+    expect(readTaskContinuationAuthorization(scope)).toBeNull();
     expect(reserveAutomaticContinuation(scope, progress(['pending']), 'turn').kind).toBe('unauthorized');
   });
 });

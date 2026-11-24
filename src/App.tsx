@@ -27,7 +27,7 @@ import { automaticScreenshotRequestKey, captureAutomaticVisualScreenshot } from 
 import { listenForProjectScreenshotAnalysis } from './services/project-screenshot-analysis';
 import { instructionAgentEvidenceFromHistory } from './services/instruction-context';
 import { isSessionExecutionMutationLocked, openCodeSessionDisplayState, reconcileSessionsFromServer, updateSessionActiveFromQuery, updateSessionExecutionFromEvent } from './services/session-status';
-import { appendAssistantDelta, associateLatestUserMessageWithRequest, chatMessagesFromHistory, createSingleFlightGate, dedupeRuntimeEvents, finalizeAssistantMessage, preservePartialAssistantMessages, reconcileConversationHistory } from './services/conversation';
+import { appendAssistantDelta, associateLatestUserMessageWithRequest, assistantResponseFromHistory, chatMessagesFromHistory, createSingleFlightGate, dedupeRuntimeEvents, finalizeAssistantMessage, preservePartialAssistantMessages, reconcileConversationHistory } from './services/conversation';
 import { MAX_ATTACHMENT_COUNT, MAX_ATTACHMENT_TOTAL_BYTES, modelSupportsAttachments, modelSupportsTextOutput, restoreHistoricalAttachments } from './services/attachments';
 import { extractMirrorAutonomyDecision, extractMirrorObservation, mirrorComparisonPrompt, mirrorDecisionReason, mirrorGenerationPrompt, mirrorImageAttachment, mirrorImageDataUrl, mirrorObservationPrompt, personalMirrorReflectionPrompt } from './services/personal-mirror';
 import { runLocalMirrorAutonomy, type LocalMirrorOutcome } from './services/local-mirror-autonomy';
@@ -42,10 +42,13 @@ import type { VisualPreviewAnalysisRequest } from './services/project-visual-ana
 import { sessionActivityKey } from './services/activity-session';
 import type { OpenCodeFormAnswer, OpenCodePendingForm } from './services/opencode-forms';
 import { visualPreviewMessagesFromHistory } from './services/visual-preview-conversation';
-import { projectRegistry, type ProjectExecutionContext, type ProjectRecord, type ProjectRegistrySnapshot, type ProjectWindowContext } from './services/project-registry';
+import { projectRegistry, projectWorkspaceContextForDirectory, type ProjectExecutionContext, type ProjectRecord, type ProjectRegistrySnapshot, type ProjectWindowContext } from './services/project-registry';
 import { emptyWorkspaceSessionState, workspaceContextKey, workspaceSessionKey, workspaceStateStore, type OperationReference, type WorkspaceContext } from './services/workspace-state';
 import { createSingleFlightRequest, startHealthPolling } from './services/connection-health';
 import { taskCoordinator } from './services/task-coordinator';
+import { projectDefaultModel, sameModelSelection } from './services/model-preferences';
+import { normandyQaBridge } from './services/normandy-qa-bridge';
+import { requireOpenRpScreenshotResponse, sendCapturedOpenRpScreenshot } from './services/openrp-qa-screenshot';
 import { readTaskContinuationAuthorization, reserveAutomaticContinuation, setTaskContinuationAuthorization, TASK_CONTINUATION_AUTHORIZATION_EVENT, taskNeedsContinuation, type TaskContinuationAuthorizationRequest, type TaskContinuationScope } from './services/task-continuation';
 import { mobileModelSelectionFromTarget, mobileOpenCodeOutcome, mobileOpenCodeOutcomeFromHistory, mobileOutcomeAfterSendError, mobileRequestErrorCode, type MobileBridgeContextInput, type MobileBridgeContextSnapshot, type MobileBridgeSendOutcome } from './services/mobile-bridge';
 
@@ -297,15 +300,16 @@ function App() {
   const isReportDialogPreview = isReportVisualPreview && new URLSearchParams(window.location.search).get('report-dialog') === '1';
   const isOpenAIIdentityVisualPreview = import.meta.env.DEV && new URLSearchParams(window.location.search).get('visual-test') === 'openai-identity';
   const activityPreviewRequested = import.meta.env.DEV && new URLSearchParams(window.location.search).get('visual-test') === 'activity-monitor';
+  const taskContinuationPreviewRequested = import.meta.env.DEV && new URLSearchParams(window.location.search).get('visual-test') === 'task-continuation';
   const sessionMenuPreview = import.meta.env.DEV && new URLSearchParams(window.location.search).get('visual-test') === 'session-menu';
   const instructionsPreview = import.meta.env.DEV && new URLSearchParams(window.location.search).get('visual-test') === 'project-instructions';
   const personalityPreview = import.meta.env.DEV && new URLSearchParams(window.location.search).get('visual-test') === 'personal-personality';
   const questionFormPreviewRequested = import.meta.env.DEV && new URLSearchParams(window.location.search).get('visual-test') === 'question-form';
   const projectTabsPreviewRequested = import.meta.env.DEV && new URLSearchParams(window.location.search).get('visual-test') === 'project-tabs';
-  const activityPreviewMode: ActivityPreviewMode = activityPreviewRequested && ['running', 'failed', 'completed'].includes(new URLSearchParams(window.location.search).get('activity-state') ?? '')
+  const activityPreviewMode: ActivityPreviewMode = (activityPreviewRequested || taskContinuationPreviewRequested) && ['running', 'failed', 'completed'].includes(new URLSearchParams(window.location.search).get('activity-state') ?? '')
     ? new URLSearchParams(window.location.search).get('activity-state') as ActivityPreviewMode
-    : 'running';
-  const isActivityVisualPreview = activityPreviewRequested;
+    : taskContinuationPreviewRequested ? 'completed' : 'running';
+  const isActivityVisualPreview = activityPreviewRequested || taskContinuationPreviewRequested;
   const webPreviewRequested = !isTauri() || isActivityVisualPreview || sessionMenuPreview || instructionsPreview || personalityPreview || questionFormPreviewRequested || projectTabsPreviewRequested;
   const [connection, setConnection] = useState<ConnectionState>(() => webPreviewRequested ? 'web_preview' : 'checking');
   const [personalConnection, setPersonalConnection] = useState<ConnectionState>(() => webPreviewRequested || isReportVisualPreview || isOpenAIIdentityVisualPreview ? 'web_preview' : 'checking');
@@ -394,22 +398,38 @@ function App() {
     ? { openai: [{ type: 'oauth', label: 'ChatGPT Pro/Plus (browser)' }] as ProviderAuthMethod[] }
     : {});
   const [providerAccounts, setProviderAccounts] = useState<Record<string, ProviderAccount[]>>({});
-  const [defaultModel, setDefaultModelState] = useState<ModelSelection | null>(null);
+  const [defaultModel, setDefaultModelState] = useState<ModelSelection | null>(() => projectDefaultModel(null));
   const [personalDefaultModel, setPersonalDefaultModel] = useState<ModelSelection | null>(null);
   const [selectedModels, setSelectedModels] = useState<Record<string, ModelSelection>>({});
   const [personalSelectedModels, setPersonalSelectedModels] = useState<Record<string, ModelSelection>>({});
   const [workspaceDefaultModels, setWorkspaceDefaultModels] = useState<Record<string, ModelSelection | null>>({});
   const setDefaultModel = useCallback((model: ModelSelection | null) => {
-    setDefaultModelState(model);
-    setWorkspaceDefaultModels((current) => ({ ...current, [workspaceKey]: model }));
-    workspaceStateStore.patchWorkspace(workspaceContext, { defaultModel: model });
+    setDefaultModelState((current) => sameModelSelection(current, model) ? current : model);
+    setWorkspaceDefaultModels((current) => Object.prototype.hasOwnProperty.call(current, workspaceKey)
+      && sameModelSelection(current[workspaceKey], model)
+      ? current
+      : { ...current, [workspaceKey]: model });
+    if (!sameModelSelection(workspaceStateStore.get(workspaceContext).defaultModel, model)) {
+      workspaceStateStore.patchWorkspace(workspaceContext, { defaultModel: model });
+    }
   }, [workspaceContext, workspaceKey]);
   const [activitiesBySession, setActivitiesBySession] = useState<Record<string, SessionActivity[]>>((): Record<string, SessionActivity[]> => isActivityVisualPreview ? { [sessionActivityKey('project', activityPreviewSession, project)]: makeActivityPreview(activityPreviewMode) } : questionFormPreviewRequested ? { [sessionActivityKey('project', questionFormPreviewSession, project)]: [questionFormPreviewActivity] } : {});
   const activitiesBySessionRef = useRef(activitiesBySession);
   activitiesBySessionRef.current = activitiesBySession;
   const [activityDismissalsBySession, setActivityDismissalsBySession] = useState<Record<string, ActivityDismissal[]>>({});
   const [conclusionsBySession, setConclusionsBySession] = useState<Record<string, TaskConclusion[]>>({});
-  const [taskProgressBySession, setTaskProgressBySession] = useState<Record<string, TaskProgressSnapshot>>({});
+  const [taskProgressBySession, setTaskProgressBySession] = useState<Record<string, TaskProgressSnapshot>>(() => taskContinuationPreviewRequested ? {
+    [sessionActivityKey('project', activityPreviewSession, project)]: {
+      taskId: 'user_task_preview', requestId: 'user_turn_preview', since: Date.now() - 120_000, updatedAt: Date.now(),
+      source: 'todowrite', terminalOutcome: 'succeeded',
+      steps: [
+        { content: 'Inspecionar o projeto', status: 'completed' },
+        { content: 'Implementar a alteração', status: 'completed' },
+        { content: 'Executar verificações pendentes', status: 'pending' },
+        { content: 'Revisar o resultado e relatar', status: 'pending' },
+      ],
+    },
+  } : {});
   const [executionStatus, setExecutionStatus] = useState<SessionExecutionStatus>(() => isActivityVisualPreview ? activityPreviewMode === 'running' ? 'testing' : activityPreviewMode : questionFormPreviewRequested ? 'awaiting_input' : 'idle');
   const [executionError, setExecutionError] = useState<string | null>(null);
   const [visualPreviewState, setVisualPreview] = useState<VisualPreviewRecord | null>(null);
@@ -492,9 +512,13 @@ function App() {
   const instructionStatusRequestRef = useRef(0);
   const textStreamSourceByMessageRef = useRef<Map<string, string>>(new Map());
   const eventListenerReadyRef = useRef<Promise<void>>(Promise.resolve());
-  const contextualDefaultModel = Object.prototype.hasOwnProperty.call(workspaceDefaultModels, workspaceKey)
-    ? workspaceDefaultModels[workspaceKey] ?? null
-    : defaultModel;
+  const explicitWorkspaceModel = Object.prototype.hasOwnProperty.call(workspaceDefaultModels, workspaceKey)
+    ? workspaceDefaultModels[workspaceKey]
+    : workspaceState.defaultModel;
+  const contextualDefaultModel = useMemo(
+    () => projectDefaultModel(explicitWorkspaceModel),
+    [explicitWorkspaceModel],
+  );
   const selectedModel = personalMode
     ? sessionId ? personalSelectedModels[sessionId] ?? personalDefaultModel : personalDefaultModel
     : sessionId ? selectedModels[workspaceSessionKey(workspaceContext, sessionId)] ?? workspaceState.sessionStates[sessionId]?.selectedModel ?? contextualDefaultModel : contextualDefaultModel;
@@ -559,19 +583,7 @@ function App() {
 
   function workspaceContextForDirectory(directory: string, instance: 'project' | 'personal' = 'project'): WorkspaceContext {
     if (instance === 'personal') return { instance, projectId: null, worktreeId: null, directory: '' };
-    const normalized = normalizedDirectory(directory);
-    const record = projectRegistrySnapshotRef.current?.projects.find((item) => [item.directory, ...item.alternateDirectories, ...item.worktrees.map((worktree) => worktree.directory)]
-      .some((candidate) => normalizedDirectory(candidate) === normalized));
-    const worktree = record?.worktrees.find((item) => normalizedDirectory(item.directory) === normalized);
-    if (record && worktree) return { instance, projectId: record.id, worktreeId: worktree.id, directory };
-    if (normalizedDirectory(projectRef.current) === normalized) {
-      const currentProjectId = projectRegistrySnapshotRef.current?.selectedProjectId ?? null;
-      const currentProject = currentProjectId
-        ? projectRegistrySnapshotRef.current?.projects.find((item) => item.id === currentProjectId)
-        : undefined;
-      return { instance, projectId: currentProjectId, worktreeId: currentProject?.selectedWorktreeId ?? null, directory };
-    }
-    return { instance, projectId: null, worktreeId: null, directory };
+    return projectWorkspaceContextForDirectory(projectRegistrySnapshotRef.current, directory);
   }
 
   useLayoutEffect(() => {
@@ -586,8 +598,9 @@ function App() {
     setSessions(restored.sessions);
     setSessionId(restoredSessionId);
     setMessages(restoredSession?.messages ?? []);
-    setDefaultModel(restored.defaultModel);
-    setWorkspaceDefaultModels((current) => ({ ...current, [workspaceKey]: restored.defaultModel }));
+    const restoredDefaultModel = projectDefaultModel(restored.defaultModel);
+    setDefaultModel(restoredDefaultModel);
+    setWorkspaceDefaultModels((current) => ({ ...current, [workspaceKey]: restoredDefaultModel }));
     setExecutionStatus(restoredSession?.executionStatus ?? 'idle');
     setExecutionError(restoredSession?.executionError ?? null);
     setError(restoredSession?.error ?? null);
@@ -1387,23 +1400,21 @@ function App() {
     try {
       const snapshot = await openCode.providerCatalog(directory);
       const targetContext = directory ? workspaceContextForDirectory(directory) : null;
-      if (targetContext) {
-        const configuredDefault = snapshot.configured.default ?? null;
-        if (!Object.prototype.hasOwnProperty.call(workspaceDefaultModels, workspaceContextKey(targetContext))) {
-          workspaceStateStore.patchWorkspace(targetContext, { defaultModel: configuredDefault });
-          setWorkspaceDefaultModels((current) => ({ ...current, [workspaceContextKey(targetContext)]: configuredDefault }));
-        }
+      if (targetContext && !Object.prototype.hasOwnProperty.call(workspaceDefaultModels, workspaceContextKey(targetContext))) {
+        const initialModel = projectDefaultModel(workspaceStateStore.get(targetContext).defaultModel);
+        workspaceStateStore.patchWorkspace(targetContext, { defaultModel: initialModel });
+        setWorkspaceDefaultModels((current) => ({ ...current, [workspaceContextKey(targetContext)]: initialModel }));
       }
       if (directory && normalizedDirectory(projectRef.current) !== normalizedDirectory(directory)) return snapshot.catalog.connected;
       setConnectedProviders(snapshot.catalog.connected);
       setProviderAuthMethods(snapshot.authMethods);
       setProviderAccounts(snapshot.accounts);
       setProviders(snapshot.catalog.all);
-      const contextModel = directory ? workspaceStateStore.get(workspaceContextForDirectory(directory)).defaultModel : null;
-      setDefaultModel(contextModel ?? defaultModel ?? snapshot.configured.default ?? null);
+      const contextModel = targetContext ? workspaceStateStore.get(targetContext).defaultModel : null;
+      setDefaultModel(projectDefaultModel(contextModel));
       return snapshot.catalog.connected;
     } catch (reason) { setError(friendlyError(reason)); throw reason; }
-  }, [project, projectRegistrySnapshot, workspaceContext, workspaceDefaultModels, defaultModel]);
+  }, [project, projectRegistrySnapshot, workspaceContext, workspaceDefaultModels]);
   const refreshProvidersRef = useRef(refreshProviders);
   refreshProvidersRef.current = refreshProviders;
   const projectHealthCheckRef = useRef(createSingleFlightRequest<void>());
@@ -3610,6 +3621,36 @@ function App() {
 
   useEffect(() => listenForProjectScreenshotAnalysis(analyzeGalleryScreenshot), [analyzeGalleryScreenshot]);
 
+  const captureAndAnalyzeOpenRpScreenshot = useCallback(async (): Promise<void> => {
+    if (personalMode || !project || !sessionId || !selectedModel || !isTauri()) {
+      throw new Error('Selecione uma sessão e um modelo no projeto OpenRP antes de analisar a captura.');
+    }
+    const requestProject = project;
+    const requestSessionId = sessionId;
+    const bytes = await normandyQaBridge.captureScreenshot();
+    await sendCapturedOpenRpScreenshot(bytes, async (prompt, attachment) => {
+      const scope = visualAnalysisScopeRef.current;
+      if (scope.personalMode || scope.project !== requestProject || scope.sessionId !== requestSessionId
+        || activeInstanceRef.current !== 'project' || activeSessionRef.current !== requestSessionId) {
+        throw new Error('O projeto ou a sessão mudou durante a captura; a imagem não foi enviada a outro contexto.');
+      }
+      const confirmation: { response?: CompletedConversationResponse } = {};
+      const sent = await sendMessage(prompt, [attachment], async (response) => { confirmation.response = response; }, undefined, 'visual_analysis');
+      requireOpenRpScreenshotResponse(requestSessionId, sent, null, confirmation.response ?? null);
+    });
+  }, [personalMode, project, selectedModel, sendMessage, sessionId]);
+
+  useEffect(() => {
+    const handler = (event: Event) => {
+      const detail = (event as CustomEvent<{ resolve?: () => void; reject?: (error: Error) => void }>).detail;
+      void captureAndAnalyzeOpenRpScreenshot().then(() => detail?.resolve?.()).catch((reason: unknown) => {
+        detail?.reject?.(reason instanceof Error ? reason : new Error('Falha na captura/análise OpenRP.'));
+      });
+    };
+    window.addEventListener('normandy:qa-capture-requested', handler);
+    return () => window.removeEventListener('normandy:qa-capture-requested', handler);
+  }, [captureAndAnalyzeOpenRpScreenshot]);
+
   const retryVisualPreviewScreenshot = useCallback(async (
     previewId: string,
     route: string,
@@ -4467,6 +4508,7 @@ function App() {
       let requestWasAccepted = submissionAcknowledged;
       let abortConfirmed = false;
       let confirmedSuccessfulResponse = false;
+      let recoveredHistoryResponse: ChatMessage | null = null;
       if (activeSessionRef.current === activeSession) {
         const reasonText = friendlyError(reason);
         const acceptedPrefix = 'OPENCODE_PROMPT_ACCEPTED:';
@@ -4498,6 +4540,29 @@ function App() {
                 requestModel,
               );
             }
+            if (operation.sessionId === activeSession
+              && operation.requestId
+              && taskProgressOutcomeFromHistory(refreshed.messages, activeSession, operation.requestId) === 'succeeded') {
+              recoveredHistoryResponse = assistantResponseFromHistory(refreshed.messages, activeSession, operation.requestId);
+              if (recoveredHistoryResponse) {
+                const recoveredResponse = recoveredHistoryResponse;
+                const currentState = workspaceStateStore.get(requestWorkspaceContext).sessionStates[activeSession] ?? emptyWorkspaceSessionState();
+                const reconciledMessages = reconcileConversationHistory(currentState.messages, [recoveredResponse]);
+                workspaceStateStore.patchSession(requestWorkspaceContext, activeSession, { messages: reconciledMessages });
+                const visibleContext = workspaceContextForDirectory(projectRef.current, activeInstanceRef.current);
+                if (activeSessionRef.current === activeSession && activeInstanceRef.current === operation.instance
+                  && workspaceContextKey(visibleContext) === workspaceContextKey(requestWorkspaceContext)) {
+                  setMessages((currentMessages) => activeSessionRef.current === activeSession
+                    && activeInstanceRef.current === operation.instance
+                    && workspaceContextKey(workspaceContextForDirectory(projectRef.current, activeInstanceRef.current)) === workspaceContextKey(requestWorkspaceContext)
+                    ? reconcileConversationHistory(currentMessages, [recoveredResponse])
+                    : currentMessages);
+                }
+                if (onCompleted) {
+                  await onCompleted({ sessionId: activeSession, userMessageId: operation.requestId, assistantMessageId: recoveredResponse.id, text: recoveredResponse.text, attachments: recoveredResponse.attachments ?? [] });
+                }
+              }
+            }
           }
         }
         if (activeSession && requestWasAccepted) {
@@ -4514,11 +4579,8 @@ function App() {
         abortConfirmed = activeSession
           ? cancelledSessionsRef.current.has(activeSession) || (abortRequest ? await abortRequest.catch(() => false) : false)
           : false;
-        confirmedSuccessfulResponse = confirmedHistoryOutcome === 'succeeded'
-          && (mobileTarget
-            ? confirmedHistoryMobileOutcome?.status === 'completed'
-              || (!noPublicResponse && confirmedHistoryMobileOutcome === null)
-            : !noPublicResponse);
+        confirmedSuccessfulResponse = Boolean(recoveredHistoryResponse)
+          && (!mobileTarget || confirmedHistoryMobileOutcome?.status === 'completed');
         if (activeSession && abortConfirmed) {
           cancelledSessionsRef.current.delete(activeSession);
           cancelRequestedSessionsRef.current.delete(activeSession);
@@ -4772,7 +4834,11 @@ function App() {
   }
 
   async function prepareContinuation(): Promise<boolean> {
-    if (!sessionId || sending || (executionStatus !== 'failed' && executionStatus !== 'interrupted')) return false;
+    const progressKey = sessionId ? sessionActivityKey(personalMode ? 'personal' : 'project', sessionId, project) : '';
+    const progress = progressKey ? taskProgressBySession[progressKey] : undefined;
+    const incompleteSuccessfulTurn = progress?.terminalOutcome === 'succeeded' && taskNeedsContinuation(progress.steps);
+    if (!sessionId || sending || (!incompleteSuccessfulTurn
+      && executionStatus !== 'failed' && executionStatus !== 'interrupted' && executionStatus !== 'cancelled')) return false;
     try {
       const active = personalMode
         ? await openCode.personalSessionIsActive(sessionId)
@@ -4955,7 +5021,11 @@ function App() {
     .flatMap((activity) => activity.form ? [activity.form] : []);
   const activeTaskLabel = [...messages].reverse().find((message) => message.role === 'user')?.text.replace(/\s+/g, ' ').trim().slice(0, 220) ?? null;
   const visualPreviewCanApply = Boolean(visualPreview && !visualPreview.applied && visualPreview.screenshotKind === 'real' && !visualPreview.screenshotError && !visualPreview.changesError && (visualPreview.changesStatus === undefined || visualPreview.changesStatus === 'captured') && visualPreview.screenshotDataUrl.startsWith('data:image/png;base64,') && visualPreview.changes.length > 0);
-  const canPrepareContinuation = Boolean(sessionId && !sending && activeConnection === 'connected' && (visibleExecutionStatus === 'failed' || visibleExecutionStatus === 'interrupted'));
+  const activeTaskProgress = taskProgressBySession[activeActivityKey] ?? { steps: [], since: 0, updatedAt: null };
+  const canPrepareContinuation = Boolean(sessionId && !sending && activeConnection === 'connected'
+    && (visibleExecutionStatus === 'failed' || visibleExecutionStatus === 'interrupted'
+      || (visibleExecutionStatus === 'cancelled' && activeTaskProgress.steps.length > 0 && taskNeedsContinuation(activeTaskProgress.steps))
+      || (activeTaskProgress.terminalOutcome === 'succeeded' && taskNeedsContinuation(activeTaskProgress.steps))));
   const mirrorGeneratorChoices = useMemo(() => personalImageGenerators.map((generator) => ({
     providerId: generator.providerID,
     modelId: generator.modelID,

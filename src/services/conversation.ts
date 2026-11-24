@@ -41,6 +41,70 @@ export function chatMessagesFromHistory(history: readonly unknown[], sessionId: 
   });
 }
 
+export function assistantResponseFromHistory(
+  history: readonly unknown[],
+  sessionId: string,
+  requestId: string,
+): ChatMessage | null {
+  const entries = history.filter((entry): entry is Record<string, unknown> => Boolean(entry && typeof entry === 'object'));
+  const infoOf = (entry: Record<string, unknown>): Record<string, unknown> | null =>
+    entry.info && typeof entry.info === 'object' ? entry.info as Record<string, unknown> : null;
+  const userIndex = entries.findIndex((entry) => {
+    const info = infoOf(entry);
+    return info?.role === 'user' && info.id === requestId && info.sessionID === sessionId;
+  });
+  if (userIndex < 0) return null;
+
+  const terminalIndex = entries.findIndex((entry, index) => {
+    if (index <= userIndex) return false;
+    const info = infoOf(entry);
+    if (info?.role === 'user') return false;
+    if (info?.role !== 'idle' || info.sessionID !== sessionId || info.outcome !== 'succeeded') return false;
+    const requestIds = Array.isArray(info.requestIDs) ? info.requestIDs : [];
+    return requestIds.includes(requestId) || info.parentID === requestId;
+  });
+  if (terminalIndex < 0 || entries.slice(userIndex + 1, terminalIndex).some((entry) => infoOf(entry)?.role === 'user')) return null;
+
+  const terminalInfo = infoOf(entries[terminalIndex]!);
+  const terminalRequestIds = Array.isArray(terminalInfo?.requestIDs) ? terminalInfo.requestIDs : [];
+  let assistant: Record<string, unknown> | undefined;
+  for (let index = terminalIndex - 1; index > userIndex; index -= 1) {
+    const entry = entries[index]!;
+    const info = infoOf(entry);
+    if (info?.role !== 'assistant' || info.sessionID !== sessionId) continue;
+    if (typeof info.parentID === 'string'
+      && info.parentID !== requestId
+      && !terminalRequestIds.includes(info.parentID)) continue;
+    assistant = entry;
+    break;
+  }
+  if (!assistant) return null;
+
+  const info = infoOf(assistant);
+  const parts = Array.isArray(assistant.parts) ? assistant.parts : [];
+  const text = parts.map((part) => {
+    if (!part || typeof part !== 'object') return '';
+    const candidate = part as { type?: unknown; text?: unknown };
+    return candidate.type === 'text' && typeof candidate.text === 'string' ? candidate.text : '';
+  }).filter(Boolean).join('\n');
+  if (!text.trim() || typeof info?.id !== 'string') return null;
+  const timestamp = info.time && typeof info.time === 'object'
+    && typeof (info.time as { created?: unknown }).created === 'number'
+    ? (info.time as { created: number }).created
+    : undefined;
+  return {
+    id: info.id,
+    sessionId,
+    role: 'assistant',
+    requestId,
+    text,
+    attachments: restoreHistoricalAttachments(assistant.attachments),
+    time: timestamp ? new Date(timestamp).toLocaleTimeString('pt-BR', { hour: '2-digit', minute: '2-digit' }) : '',
+    ...(timestamp !== undefined ? { timestamp } : {}),
+    final: true,
+  };
+}
+
 export function appendAssistantDelta(
   messages: ChatMessage[],
   event: OpenCodeRuntimeEvent,

@@ -1823,6 +1823,10 @@ button:focus-visible, textarea:focus-visible { outline: 2px solid var(--cyan); o
 .task-progress-panel__step ul li small { color: #738da0; font-size: 6px; }
 .task-progress-panel__empty { display: grid; min-height: 90px; place-content: center; margin: 0; padding: 14px; color: #819caf; font-size: 8px; line-height: 1.5; text-align: center; }
 .task-progress-panel__footer { flex: 0 0 auto; padding-top: 6px; border-top: 1px solid #17364a; color: #6c889d; font-size: 7px; }
+.task-progress-panel__continuation { display: grid; flex: 0 0 auto; gap: 6px; margin-top: 8px; padding: 8px; border: 1px solid #214c64; border-radius: 7px; background: #081a28; }
+.task-progress-panel__continuation p { margin: 0; color: #9bb5c7; font-size: 8px; line-height: 1.45; }
+.task-progress-panel__continuation .secondary-button { justify-self: start; padding: 5px 8px; font-size: 8px; }
+.task-progress-panel__preview-note { margin: 5px 0; padding: 5px; border: 1px solid #805d2b; border-radius: 5px; color: #f0c879; font-size: 7px; line-height: 1.4; }
 
 @media (max-width: 1100px) and (min-width: 761px) {
   .desktop-shell--chat .workspace.workspace--dashboard { grid-template-columns: minmax(160px,.8fr) minmax(260px,1.2fr) minmax(170px,.9fr); grid-template-rows: minmax(min(270px,30dvh),1.35fr) minmax(min(200px,22dvh),1fr) minmax(min(190px,18dvh),.8fr) auto; grid-template-areas: "hero chat files" "session chat tasks" "session logs tasks" "security . preview"; }

@@ -791,7 +791,7 @@ describe('anexos e comparação visual', () => {
     expect(renderedResult.getByText('DOM · <section>#account-summary.account-summary')).toBeTruthy();
     expect(renderedResult.getByText(/Sobreposição com a caixa Atual.*82.0%/)).toBeTruthy();
     expect(renderedResult.getByText(/Estilo computado: flex · absolute/)).toBeTruthy();
-    expect(invokeMock).toHaveBeenCalledWith('project_dev_server_status', { directory });
+    expect(invokeMock).toHaveBeenCalledWith('project_dev_server_status', { directory, excludeUrl: null });
     expect(invokeMock).toHaveBeenCalledWith('project_visual_code_associations_rendered', {
       projectId, worktreeId, sessionId, analysisId: expect.stringMatching(/^visual-/), directory, route: '/dashboard',
     });
