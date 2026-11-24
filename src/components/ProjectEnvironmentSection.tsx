@@ -409,12 +409,12 @@ export function ProjectEnvironmentSection({ activeDirectory, nativeAvailable, fi
     }
   }
 
-  return <section className={`project-environment${compact ? ' project-environment--compact' : ''}`} aria-label="Ambiente do Projeto">
+  return <section className={`project-environment${compact ? ' project-environment--compact' : ''}`} aria-label="Servidor / Worktree">
     <header className="project-environment__header">
       <button type="button" className="project-environment__toggle" aria-expanded={expanded} onClick={() => setExpanded((value) => !value)}>
-        <GitBranch size={14} /><strong>Ambiente do Projeto</strong><small>{activeWorktree ? (activeWorktree.branch ?? 'HEAD destacado') : 'worktrees / localhost'}</small><ChevronDown size={13} className={expanded ? 'project-environment__chevron project-environment__chevron--open' : 'project-environment__chevron'} />
+        <GitBranch size={14} /><strong>Servidor / Worktree</strong><small>{activeWorktree ? (activeWorktree.branch ?? 'HEAD destacado') : 'worktrees / localhost'}</small><ChevronDown size={13} className={expanded ? 'project-environment__chevron project-environment__chevron--open' : 'project-environment__chevron'} />
       </button>
-      <button type="button" className="icon-button" aria-label="Atualizar Ambiente do Projeto" title="Atualizar" disabled={!nativeAvailable || busy} onClick={() => void refresh()}><RefreshCw size={13} /></button>
+      <button type="button" className="icon-button" aria-label="Atualizar Servidor / Worktree" title="Atualizar" disabled={!nativeAvailable || busy} onClick={() => void refresh()}><RefreshCw size={13} /></button>
     </header>
     {expanded && <div className="project-environment__body">
       {error && <p className="project-environment__error" role="alert">{error}</p>}

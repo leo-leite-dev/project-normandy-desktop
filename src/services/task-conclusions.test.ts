@@ -44,7 +44,7 @@ describe('conclusões derivadas do histórico OpenCode', () => {
     expect(conclusions[0]?.operations).toHaveLength(1);
   });
 
-  it('mostra Pendente quando execução terminou mas ainda falta concluir uma etapa da checklist', () => {
+  it('marca como incompleta quando o turno terminou mas ainda falta concluir uma etapa da checklist', () => {
     const progress = {
       since: 1_000, updatedAt: 8_000, terminalOutcome: 'succeeded' as const,
       steps: [
@@ -52,7 +52,7 @@ describe('conclusões derivadas do histórico OpenCode', () => {
         { content: 'Etapa 6', status: 'pending' as const },
       ],
     };
-    expect(taskConclusionStatus('succeeded', progress)).toBe('pending');
+    expect(taskConclusionStatus('succeeded', progress)).toBe('incomplete');
     expect(taskConclusionStatus('succeeded', progress, [{
       projectId: 'project', sessionId: 'ses_one', requestId: 'user_one', stepIndex: 5,
       stepContent: 'Etapa 6', completedAt: 9_000,
@@ -60,7 +60,7 @@ describe('conclusões derivadas do histórico OpenCode', () => {
     expect(taskConclusionStatus('succeeded', progress, [{
       projectId: 'project', sessionId: 'ses_one', requestId: 'user_one', stepIndex: 5,
       stepContent: 'Conteúdo que não corresponde', completedAt: 9_000,
-    }])).toBe('pending');
+    }])).toBe('incomplete');
   });
 
   it('classifica falha parcial somente com evidência de operações concluídas', () => {
@@ -89,6 +89,8 @@ describe('conclusões derivadas do histórico OpenCode', () => {
       { content: 'Concluída', status: 'completed' as const },
       ...interruptedWithoutCompletion.steps,
     ] })).toBe('partially_completed');
+    expect(taskConclusionStatus('failed', { ...failedWithPartialSteps, steps: failedWithPartialSteps.steps.map((step) => ({ ...step, status: 'completed' as const })) })).toBe('partially_completed');
+    expect(taskConclusionStatus('cancelled', interruptedWithoutCompletion)).toBe('paused');
   });
 
   it('classifica execução interrompida e mantém resposta original ausente sem inventar uma', () => {

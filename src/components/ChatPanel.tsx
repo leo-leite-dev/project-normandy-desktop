@@ -1,4 +1,4 @@
-import { ArrowUp, Bot, BrainCircuit, Check, Clipboard, Clock3, Eye, FileText, Flag, ImagePlus, LoaderCircle, Palette, Paperclip, Plus, RotateCcw, Square, UserRound, X, ZoomIn } from 'lucide-react';
+import { ArrowUp, Bot, BrainCircuit, Check, ChevronDown, Clipboard, Clock3, Eye, FileText, Flag, ImagePlus, LoaderCircle, Palette, Paperclip, Plus, RotateCcw, Square, UserRound, X, ZoomIn } from 'lucide-react';
 import { useContext, useEffect, useRef, useState, type ClipboardEvent, type DragEvent, type FormEvent } from 'react';
 import ReactMarkdown from 'react-markdown';
 import remarkGfm from 'remark-gfm';
@@ -164,6 +164,7 @@ export function ChatPanel({ messages, connection, sending: appSending, canCancel
   const error = executionPresentation.error
     ?? (preferSessionState ? visibleSessionState?.error ?? null : appError);
   const [draft, setDraft] = useState(() => workspaceStateStore.get(implicitWorkspace).sessionStates[activeSessionId ?? '__draft__']?.draft ?? '');
+  const [drawerCollapsed, setDrawerCollapsed] = useState(false);
   const draftScopeRef = useRef(implicitDraftScope);
   const draftScopeInitializedRef = useRef(false);
   const [questionAnswerNotice, setQuestionAnswerNotice] = useState<string | null>(null);
@@ -322,6 +323,7 @@ export function ChatPanel({ messages, connection, sending: appSending, canCancel
     ? modelSupportsAttachments(selectedModel?.providerID, selectedModel?.modelID, providers, false)
     : outgoingSourceAttachments.every((item) => modelSupportsAttachmentMime(selectedModel?.providerID, selectedModel?.modelID, providers, item.mime));
    const operationInProgress = sending || ['preparing', 'checking_session', 'waiting_model', 'running', 'running_tool', 'testing', 'awaiting_authorization', 'awaiting_input', 'processing', 'cancelling', 'reconnecting'].includes(executionStatus);
+   useEffect(() => { if (operationInProgress) setDrawerCollapsed(false); }, [operationInProgress]);
   const activeQuestion = !questionFormsEnabled && currentActivity?.tool === 'question' && !currentActivity.formId && ['running', 'waiting'].includes(currentActivity.status) ? currentActivity : null;
   const displayedQuestions = parseOpenCodeQuestions(activeQuestion?.detail);
   const draftHeightMax = maxDraftHeight();
@@ -1069,8 +1071,9 @@ export function ChatPanel({ messages, connection, sending: appSending, canCancel
   if (workspaceSection && workspaceSection.section !== 'chat') return null;
 
   return (
-    <section className={`panel chat${pendingQuestionForms.length > 0 ? ' chat--awaiting-question' : ''}`} aria-label="Conversa com Normandy" onDragOver={(event) => { if (event.dataTransfer.types.includes('Files')) { event.preventDefault(); setDragTarget(workMode === 'visual_analysis' && attachmentMode === 'compare' ? (!currentImage ? 'current' : 'target') : null); } }} onDragLeave={(event) => { if (event.currentTarget === event.target) setDragTarget(null); }} onDrop={(event) => onDrop(event)}>
-      <div className="panel-heading chat__heading"><div><span className="eyebrow">ESPAÇO DE TRABALHO</span><h2>Conversa</h2></div><span className={`chat__connection chat__connection--${connection}${operationInProgress ? ' chat__connection--busy' : ''}`}>{operationInProgress ? <LoaderCircle size={12} className="spin" aria-hidden="true" /> : <i />} {operationInProgress ? executionLabel : connectionLabel[connection]}</span>{workMode === 'visual_analysis' && !freeMode && onLoadVisualAnalyses && <button type="button" className="icon-button" aria-label="Consultar histórico de análises visuais" title="Consultar histórico de análises visuais" disabled={visualAnalysisHistoryBusy || !activeSessionId} onClick={() => void loadSavedVisualAnalyses()}><Clock3 size={14} /></button>}</div>
+    <section className={`panel chat${pendingQuestionForms.length > 0 ? ' chat--awaiting-question' : ''}${drawerCollapsed ? ' chat--drawer-collapsed' : ''}`} aria-label="Conversa com Normandy" onDragOver={(event) => { if (event.dataTransfer.types.includes('Files')) { event.preventDefault(); setDragTarget(workMode === 'visual_analysis' && attachmentMode === 'compare' ? (!currentImage ? 'current' : 'target') : null); } }} onDragLeave={(event) => { if (event.currentTarget === event.target) setDragTarget(null); }} onDrop={(event) => onDrop(event)}>
+      <div className="panel-heading chat__heading"><div><span className="eyebrow">ESPAÇO DE TRABALHO</span><h2>Conversa</h2></div><span className={`chat__connection chat__connection--${connection}${operationInProgress ? ' chat__connection--busy' : ''}`}>{operationInProgress ? <LoaderCircle size={12} className="spin" aria-hidden="true" /> : <i />} {operationInProgress ? executionLabel : connectionLabel[connection]}</span>{workMode === 'visual_analysis' && !freeMode && onLoadVisualAnalyses && <button type="button" className="icon-button" aria-label="Consultar histórico de análises visuais" title="Consultar histórico de análises visuais" disabled={visualAnalysisHistoryBusy || !activeSessionId} onClick={() => void loadSavedVisualAnalyses()}><Clock3 size={14} /></button>}<button type="button" className="panel-collapse-button" aria-expanded={!drawerCollapsed} aria-label={drawerCollapsed ? 'Expandir conversa' : 'Minimizar conversa'} onClick={() => setDrawerCollapsed((value) => !value)}><ChevronDown size={14} /></button></div>
+      {!drawerCollapsed && <>
       {freeMode && <div className="free-mode-notice"><strong>Modo Conversa livre isolada</strong><span>Instância, sessões, instruções e autenticação próprias. Ferramentas de programação bloqueadas.</span></div>}
       {demoLabel && <div className="visual-demo-banner" role="note">{demoLabel}</div>}
       <div className="chat__messages" ref={scrollRef}>
@@ -1218,8 +1221,9 @@ export function ChatPanel({ messages, connection, sending: appSending, canCancel
         </div>
         <textarea id="chat-message-draft" value={draft} onChange={(event) => setDraft(event.target.value)} onPaste={onPaste} placeholder={connected ? 'Escreva para Normandy…' : freeMode ? 'Conecte um provedor pessoal para enviar mensagens' : 'Conecte ao OpenCode para enviar mensagens'} disabled={!connected || sending} rows={4} style={{ height: `${Math.min(draftHeight, draftHeightMax)}px` }} onKeyDown={(event) => { if (event.key === 'Enter' && (event.ctrlKey || event.metaKey)) { event.preventDefault(); event.currentTarget.form?.requestSubmit(); } }} aria-label="Mensagem" />
           <div className="composer__footer"><span>{operationElsewhere ? 'Outra sessão deste worktree está em execução' : sending ? 'Acompanhe o estado em Atividades' : freeMode && !selectedModel ? 'Selecione um modelo pessoal' : freeMode && !selectedCatalogModel ? 'Modelo não configurado no perfil pessoal' : connected ? 'Ctrl + Enter para enviar' : freeMode ? 'Aguardando conexão pessoal' : 'Aguardando conexão local'}</span>{canPrepareContinuation && workMode !== 'visual' && <button className="secondary-button" type="button" disabled={continuationBusy || sending || operationElsewhere} onClick={() => void prepareContinuation()}><RotateCcw size={13} />{continuationBusy ? 'Verificando…' : 'Preparar continuação'}</button>}{canCancel ? <button className="cancel-button" type="button" onClick={() => void onCancel()} aria-label="Cancelar execução" title="Cancelar execução"><Square size={14} /></button> : <button className="send-button" type="submit" disabled={!connected || operationElsewhere || (freeMode && (!selectedModel || !selectedCatalogModel)) || (!draft.trim() && outgoingSourceAttachments.length === 0 && !activeVisualAnalysis) || sending || attachmentBusy || (workMode === 'visual_analysis' && attachmentMode === 'compare' && (!currentImage || !targetImage)) || (outgoingSourceAttachments.length > 0 && !modelAttachmentCompatible)} aria-label="Enviar mensagem"><ArrowUp size={19} /></button>}</div>
-      </form>
-      {freeMode && personalAssetsOpen && <div className="asset-preview-backdrop" role="presentation" onMouseDown={(event) => { if (event.target === event.currentTarget) setPersonalAssetsOpen(false); }}>
+       </form>
+       </>}
+       {freeMode && personalAssetsOpen && <div className="asset-preview-backdrop" role="presentation" onMouseDown={(event) => { if (event.target === event.currentTarget) setPersonalAssetsOpen(false); }}>
         <section className="personal-assets-dialog" role="dialog" aria-modal="true" aria-label="Biblioteca de Assets pessoais">
           <header><strong>Biblioteca de Assets pessoais</strong><button type="button" className="icon-button" aria-label="Fechar Assets pessoais" onClick={() => setPersonalAssetsOpen(false)}><X size={16} /></button></header>
           <ProjectAssetsSection directory="personal" personal nativeAvailable={isTauri()} defaultExpanded />

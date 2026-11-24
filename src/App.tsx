@@ -46,6 +46,7 @@ import { projectRegistry, type ProjectExecutionContext, type ProjectRecord, type
 import { emptyWorkspaceSessionState, workspaceContextKey, workspaceSessionKey, workspaceStateStore, type OperationReference, type WorkspaceContext } from './services/workspace-state';
 import { createSingleFlightRequest, startHealthPolling } from './services/connection-health';
 import { taskCoordinator } from './services/task-coordinator';
+import { readTaskContinuationAuthorization, reserveAutomaticContinuation, setTaskContinuationAuthorization, TASK_CONTINUATION_AUTHORIZATION_EVENT, taskNeedsContinuation, type TaskContinuationAuthorizationRequest, type TaskContinuationScope } from './services/task-continuation';
 import { mobileModelSelectionFromTarget, mobileOpenCodeOutcome, mobileOpenCodeOutcomeFromHistory, mobileOutcomeAfterSendError, mobileRequestErrorCode, type MobileBridgeContextInput, type MobileBridgeContextSnapshot, type MobileBridgeSendOutcome } from './services/mobile-bridge';
 
 const MirrorDialog = lazy(() => import('./components/MirrorDialog').then((module) => ({ default: module.MirrorDialog })));
@@ -455,6 +456,7 @@ function App() {
   const [streamConnectionBySession, setStreamConnectionBySession] = useState<Record<string, 'connected' | 'reconnecting'>>({});
   const [permissionBusyId, setPermissionBusyId] = useState<string | null>(null);
   const activeSessionRef = useRef<string | null>(null);
+  const taskContinuationAuthorizationHandlerRef = useRef<((event: Event) => void) | null>(null);
   const restoredProjectSessionsRef = useRef(new Set<string>());
   const reconciledUnconfirmedOperationsRef = useRef(new Set<string>());
   const activeInstanceRef = useRef<'project' | 'personal'>('personal');
@@ -473,6 +475,7 @@ function App() {
   const taskConclusionRefreshRevisionRef = useRef(new Map<string, number>());
   const sessionFailureMessagesRef = useRef<Map<string, string>>(new Map());
   const inFlightSessionsRef = useRef<Set<string>>(new Set());
+  const pendingAutomaticContinuationKeysRef = useRef(new Set<string>());
   const sendGatesRef = useRef(new Map<string, ReturnType<typeof createSingleFlightGate>>());
   const activeOperationReleasesRef = useRef(new Map<string, () => void>());
   const operationHistoryChecksInFlightRef = useRef(new Set<string>());
@@ -845,6 +848,34 @@ function App() {
     return () => { active = false; window.clearInterval(timer); };
   }, [project, personalMode, sessionId]);
 
+  taskContinuationAuthorizationHandlerRef.current = (event: Event) => {
+    const detail = (event as CustomEvent<TaskContinuationAuthorizationRequest>).detail;
+    if (!detail || detail.sessionId !== activeSessionRef.current || !detail.taskId) return;
+    const personal = activeInstanceRef.current === 'personal';
+    const directory = personal ? '' : projectRef.current ?? '';
+    if (!personal && !directory) return;
+    const scope = continuationScopeFor(detail.sessionId, personal, directory, detail.taskId);
+    const authorization = setTaskContinuationAuthorization(scope, detail.enabled);
+    if (detail.enabled && !authorization) return;
+    if (detail.enabled) {
+      void refreshTaskConclusions(detail.sessionId, personal, directory)
+        .then(({ messages, activityHistory }) => {
+          considerAutomaticContinuation(detail.sessionId, personal, directory, messages, activityHistory);
+        })
+        .catch(() => {
+          if (activeSessionRef.current === detail.sessionId) {
+            setExecutionError('Não foi possível verificar o checkpoint no histórico OpenCode. A autorização foi mantida, sem novo envio.');
+          }
+        });
+    }
+  };
+
+  useEffect(() => {
+    const handleTaskContinuationAuthorization = (event: Event) => taskContinuationAuthorizationHandlerRef.current?.(event);
+    window.addEventListener(TASK_CONTINUATION_AUTHORIZATION_EVENT, handleTaskContinuationAuthorization);
+    return () => window.removeEventListener(TASK_CONTINUATION_AUTHORIZATION_EVENT, handleTaskContinuationAuthorization);
+  }, []);
+
   useEffect(() => {
     if (isActivityVisualPreview || sessionMenuPreview || instructionsPreview || personalityPreview) return;
     if (!isTauri()) return;
@@ -1071,6 +1102,7 @@ function App() {
             .then(({ messages, activityHistory }) => {
               if (taskProgressRequestLifecycleRef.current.get(activityKey)?.startedAt !== lifecycleStartedAt) return;
               reconcileTaskProgressFromHistory(payload.sessionId, terminalInstance, messages, activityHistory, eventDirectory);
+              considerAutomaticContinuation(payload.sessionId, terminalInstance, eventDirectory, messages, activityHistory);
               if (coordinatedEvent?.requestId) {
                 reconcileCoordinatedOperationFromHistory(eventWorkspace, payload.sessionId, coordinatedEvent.requestId, messages);
               }
@@ -1105,6 +1137,7 @@ function App() {
             .then(({ messages, activityHistory }) => {
               if (taskProgressRequestLifecycleRef.current.get(activityKey)?.startedAt !== lifecycleStartedAt) return;
               reconcileTaskProgressFromHistory(payload.sessionId, terminalInstance, messages, activityHistory, eventDirectory);
+              considerAutomaticContinuation(payload.sessionId, terminalInstance, eventDirectory, messages, activityHistory);
               if (coordinatedEvent?.requestId) {
                 reconcileCoordinatedOperationFromHistory(eventWorkspace, payload.sessionId, coordinatedEvent.requestId, messages);
               }
@@ -2624,12 +2657,115 @@ function App() {
     });
   }
 
+  function continuationScopeFor(
+    targetSessionId: string,
+    personal: boolean,
+    directory: string,
+    taskId: string,
+  ): TaskContinuationScope {
+    const context = workspaceContextForDirectory(directory, personal ? 'personal' : 'project');
+    return {
+      instance: personal ? 'personal' : 'project',
+      projectId: personal ? null : context.projectId,
+      worktreeId: personal ? null : context.worktreeId,
+      sessionId: targetSessionId,
+      taskId,
+    };
+  }
+
+  function terminalTaskProgressFromHistory(
+    targetSessionId: string,
+    messages: readonly unknown[],
+    activityHistory: readonly OpenCodeRuntimeEvent[],
+  ): TaskProgressSnapshot | null {
+    const user = latestUserMessage(messages);
+    if (!user.id) return null;
+    const outcome = taskProgressOutcomeFromHistory(messages, targetSessionId, user.id);
+    if (!outcome) return null;
+    const continuation = taskProgressContinuationFromHistory(messages, activityHistory, targetSessionId, user.id, CONTINUATION_PROMPT);
+    const turnEvents = activityHistory.filter((event) => event.taskProgressRequestId === user.id);
+    const progress = continuation ?? taskProgressFromEvents(turnEvents, targetSessionId, user.timestamp, user.text, user.id);
+    progress.requestId = user.id;
+    progress.taskId ??= user.id;
+    return settleTaskProgress(progress, outcome, '', taskProgressTerminalTimestampFromHistory(messages, targetSessionId, user.id));
+  }
+
+  function dispatchAuthorizedContinuation(
+    targetSessionId: string,
+    personal: boolean,
+    directory: string,
+    progress: TaskProgressSnapshot,
+  ): void {
+    const taskId = progress.taskId ?? progress.requestId;
+    const terminalRequestId = progress.requestId;
+    if (!taskId || !terminalRequestId) return;
+    const scope = continuationScopeFor(targetSessionId, personal, directory, taskId);
+    const dispatchKey = [scope.instance, scope.projectId ?? '', scope.worktreeId ?? '', scope.sessionId, scope.taskId, terminalRequestId].join('\0');
+    if (pendingAutomaticContinuationKeysRef.current.has(dispatchKey)) return;
+    pendingAutomaticContinuationKeysRef.current.add(dispatchKey);
+
+    window.setTimeout(() => {
+      void (async () => {
+        try {
+          for (let attempt = 0; attempt < 300; attempt += 1) {
+            if (!readTaskContinuationAuthorization(scope)) return;
+            const sameVisibleContext = activeSessionRef.current === targetSessionId
+              && activeInstanceRef.current === scope.instance
+              && (personal || normalizedDirectory(projectRef.current ?? '') === normalizedDirectory(directory));
+            if (!sameVisibleContext) return;
+            const context = workspaceContextForDirectory(directory, scope.instance);
+            const operation = taskCoordinator.getOperationForSession(context, targetSessionId);
+            if (!inFlightSessionsRef.current.has(targetSessionId) && !operation) {
+              const decision = reserveAutomaticContinuation(scope, progress, terminalRequestId);
+              if (decision.kind === 'limit') {
+                setExecutionError('O limite de três continuações automáticas foi atingido. Revise o checkpoint e continue manualmente ou encerre a tarefa.');
+                return;
+              }
+              if (decision.kind !== 'continue') return;
+              try {
+                const sent = await sendMessage(CONTINUATION_PROMPT, [], undefined, undefined, 'general');
+                if (!sent) setExecutionError('A continuação automática foi bloqueada por um gate da execução. O checkpoint foi preservado para intervenção manual.');
+              } catch (reason) {
+                setExecutionError(`A continuação automática falhou antes da confirmação do envio. O checkpoint foi preservado: ${friendlyError(reason)}`);
+              }
+              return;
+            }
+            await new Promise<void>((resolve) => window.setTimeout(resolve, 100));
+          }
+          if (activeSessionRef.current === targetSessionId) setExecutionError('A operação anterior não liberou o coordenador no prazo. A continuação automática foi pausada; o checkpoint foi preservado.');
+        } catch (reason) {
+          if (activeSessionRef.current === targetSessionId) {
+            setExecutionError(`A continuação automática não pôde ser preparada. O checkpoint foi preservado: ${friendlyError(reason)}`);
+          }
+        } finally {
+          pendingAutomaticContinuationKeysRef.current.delete(dispatchKey);
+        }
+      })();
+    }, 0);
+  }
+
+  function considerAutomaticContinuation(
+    targetSessionId: string,
+    personal: boolean,
+    directory: string,
+    messages: readonly unknown[],
+    activityHistory: readonly OpenCodeRuntimeEvent[],
+  ): void {
+    if (workMode === 'visual') return;
+    const progress = terminalTaskProgressFromHistory(targetSessionId, messages, activityHistory);
+    if (!progress?.taskId || !taskNeedsContinuation(progress.steps)) return;
+    const scope = continuationScopeFor(targetSessionId, personal, directory, progress.taskId);
+    if (!readTaskContinuationAuthorization(scope)) return;
+    if (activeSessionRef.current !== targetSessionId || activeInstanceRef.current !== scope.instance) return;
+    dispatchAuthorizedContinuation(targetSessionId, personal, directory, progress);
+  }
+
   function reconcileCoordinatedOperationFromHistory(
     context: WorkspaceContext,
     targetSessionId: string,
     requestId: string,
     history: readonly unknown[],
-  ): 'succeeded' | 'failed' | 'interrupted' | undefined {
+  ): 'succeeded' | 'failed' | 'interrupted' | 'cancelled' | undefined {
     const operation = taskCoordinator.getOperationForSession(context, targetSessionId, requestId);
     if (!operation || operation.requestId !== requestId || operation.sessionId !== targetSessionId
       || workspaceContextKey(context) !== workspaceContextKey({
@@ -2645,7 +2781,8 @@ function App() {
     const outcome = taskProgressOutcomeFromHistory(history, targetSessionId, requestId);
     if (!outcome) return undefined;
     const terminalStatus: OperationReference['status'] = outcome === 'succeeded' ? 'completed'
-      : outcome === 'interrupted' ? 'interrupted' : 'failed';
+      : outcome === 'cancelled' ? 'cancelled'
+        : outcome === 'interrupted' ? 'interrupted' : 'failed';
     if (['completed', 'failed', 'interrupted', 'cancelled'].includes(operation.status)
       && operation.status !== terminalStatus) return undefined;
 
@@ -3120,35 +3257,36 @@ function App() {
         startedAt: latestUser.timestamp,
       });
       else taskProgressRequestLifecycleRef.current.delete(activityKey);
-        const durableTaskOutcome = latestUser.id ? taskProgressOutcomeFromHistory(history, id, latestUser.id) : undefined;
-        const terminalTaskTimestamp = latestUser.id ? taskProgressTerminalTimestampFromHistory(history, id, latestUser.id) : undefined;
-        if (latestUser.id && durableTaskOutcome) {
-          const operation = taskCoordinator.getOperationForSession(loadingWorkspace, id, latestUser.id);
-          if (operation) {
-            const terminalStatus = durableTaskOutcome === 'succeeded' ? 'completed'
+      const durableTaskOutcome = latestUser.id ? taskProgressOutcomeFromHistory(history, id, latestUser.id) : undefined;
+      const terminalTaskTimestamp = latestUser.id ? taskProgressTerminalTimestampFromHistory(history, id, latestUser.id) : undefined;
+      if (latestUser.id && durableTaskOutcome) {
+        const operation = taskCoordinator.getOperationForSession(loadingWorkspace, id, latestUser.id);
+        if (operation) {
+          const terminalStatus = durableTaskOutcome === 'succeeded' ? 'completed'
+            : durableTaskOutcome === 'cancelled' ? 'cancelled'
               : durableTaskOutcome === 'interrupted' ? 'interrupted' : 'failed';
-           taskCoordinator.finishForRequest(
-             loadingWorkspace,
-             latestUser.id,
-             terminalStatus,
-             terminalStatus === 'failed' ? 'O histórico do OpenCode confirmou a falha desta operação.' : null,
-           );
-          }
-        } else if (latestUser.id && sessionActive === false) {
-          const operation = taskCoordinator.getOperationForSession(loadingWorkspace, id, latestUser.id);
-          if (operation && !['completed', 'failed', 'interrupted', 'cancelled'].includes(operation.status)) {
-            taskCoordinator.markStatus(loadingWorkspace, operation.operationId, 'unconfirmed',
-              'A sessão está inativa, mas o histórico não confirmou um resultado terminal para esta operação.');
-         }
-       }
-       const catalogOutcome = (personalMode ? personalSessions : sessions).find((item) => item.id === id)?.outcome;
+          taskCoordinator.finishForRequest(
+            loadingWorkspace,
+            latestUser.id,
+            terminalStatus,
+            terminalStatus === 'failed' ? 'O histórico do OpenCode confirmou a falha desta operação.' : null,
+          );
+        }
+      } else if (latestUser.id && sessionActive === false) {
+        const operation = taskCoordinator.getOperationForSession(loadingWorkspace, id, latestUser.id);
+        if (operation && !['completed', 'failed', 'interrupted', 'cancelled'].includes(operation.status)) {
+          taskCoordinator.markStatus(loadingWorkspace, operation.operationId, 'unconfirmed',
+            'A sessão está inativa, mas o histórico não confirmou um resultado terminal para esta operação.');
+        }
+      }
+      const catalogOutcome = (personalMode ? personalSessions : sessions).find((item) => item.id === id)?.outcome;
       const sessionOutcome = durableTaskOutcome ?? (sessionActive === false ? catalogOutcome : undefined);
       const finalReport = latestAssistantMessage(history, latestUser.timestamp, latestUser.id);
       const effectiveOutcome = sessionActive === true ? undefined : sessionOutcome ?? (sessionActive === false ? 'inactive' : undefined);
-       const historicalTaskProgress = latestUser.id
-         ? taskProgressContinuationFromHistory(history, activityHistory, id, latestUser.id, CONTINUATION_PROMPT)
-           ?? taskProgressFromEvents(activityHistory, id, latestUser.timestamp, latestUser.text, latestUser.id)
-         : taskProgressFromEvents(activityHistory, id, latestUser.timestamp, latestUser.text);
+      const historicalTaskProgress = latestUser.id
+        ? taskProgressContinuationFromHistory(history, activityHistory, id, latestUser.id, CONTINUATION_PROMPT)
+          ?? taskProgressFromEvents(activityHistory, id, latestUser.timestamp, latestUser.text, latestUser.id)
+        : taskProgressFromEvents(activityHistory, id, latestUser.timestamp, latestUser.text);
       if (latestUser.id) historicalTaskProgress.requestId = latestUser.id;
       const restoredTaskProgress = preferNewerTaskProgress(historicalTaskProgress, taskProgressBySession[activityKey]);
       const resolvedTaskProgress = settleTaskProgress(restoredTaskProgress, effectiveOutcome, finalReport, terminalTaskTimestamp);
@@ -3161,35 +3299,38 @@ function App() {
           terminalTaskTimestamp,
         ),
       }));
-       const stepFailure = resolvedTaskProgress.steps.some((step) => step.status === 'failed');
-       const stepInterruption = resolvedTaskProgress.steps.some((step) => step.status === 'interrupted');
-        const historyPresentationStatus: SessionExecutionStatus = visualConversationLoadError
-          ? 'reconnecting'
-          : activeVisualConversations.length > 0
+      considerAutomaticContinuation(id, personalMode, project, history, activityHistory);
+      const stepFailure = resolvedTaskProgress.steps.some((step) => step.status === 'failed');
+      const stepInterruption = resolvedTaskProgress.steps.some((step) => step.status === 'interrupted');
+      const historyPresentationStatus: SessionExecutionStatus = visualConversationLoadError
+        ? 'reconnecting'
+        : activeVisualConversations.length > 0
           ? 'running'
-         : unconfirmedVisualConversations.length > 0
-           ? 'reconnecting'
-           : processingVisualConversations.length > 0
-             ? 'processing'
-           : sessionActive === true
-         ? 'running'
-        : sessionOutcome === 'failed' || stepFailure
-          ? 'failed'
-          : sessionOutcome === 'interrupted' || stepInterruption
-            ? 'interrupted'
-            : sessionOutcome === 'succeeded'
-             ? 'completed'
-             : sessionActive === false
-               ? 'idle'
-               : 'checking_session';
-        const finalSessionOperation = taskCoordinator.getLatestOperationForSession(loadingWorkspace, id);
-        const coordinatedChatOperation = finalSessionOperation?.kind === 'chat' ? finalSessionOperation : null;
-        const finalExecutionStatus = coordinatedChatOperation
-          ? executionStatusForOperation(coordinatedChatOperation)
-          : historyPresentationStatus;
-        const finalExecutionError = coordinatedChatOperation
-          ? ['failed', 'interrupted', 'unconfirmed'].includes(coordinatedChatOperation.status) ? coordinatedChatOperation.error : null
-          : visualConversationLoadError ?? (unconfirmedVisualConversations.length > 0
+          : unconfirmedVisualConversations.length > 0
+            ? 'reconnecting'
+            : processingVisualConversations.length > 0
+              ? 'processing'
+              : sessionActive === true
+                ? 'running'
+                : sessionOutcome === 'failed' || stepFailure
+                  ? 'failed'
+                  : sessionOutcome === 'cancelled'
+                    ? 'cancelled'
+                    : sessionOutcome === 'interrupted' || stepInterruption
+                      ? 'interrupted'
+                      : sessionOutcome === 'succeeded'
+                        ? 'completed'
+                        : sessionActive === false
+                          ? 'idle'
+                          : 'checking_session';
+      const finalSessionOperation = taskCoordinator.getLatestOperationForSession(loadingWorkspace, id);
+      const coordinatedChatOperation = finalSessionOperation?.kind === 'chat' ? finalSessionOperation : null;
+      const finalExecutionStatus = coordinatedChatOperation
+        ? executionStatusForOperation(coordinatedChatOperation)
+        : historyPresentationStatus;
+      const finalExecutionError = coordinatedChatOperation
+        ? ['failed', 'interrupted', 'unconfirmed'].includes(coordinatedChatOperation.status) ? coordinatedChatOperation.error : null
+        : visualConversationLoadError ?? (unconfirmedVisualConversations.length > 0
             ? 'Há um pedido Mudar visual aceito cujo estado não pôde ser confirmado. Nenhuma nova tarefa será enviada até a reconciliação com o OpenCode.'
             : assetLinkWarning ? `A solicitação e a resposta foram preservadas, mas a associação histórica de um Asset falhou: ${assetLinkWarning}`
               : sessionActive === null ? 'O histórico foi carregado, mas não foi possível confirmar se a sessão ainda está ativa. O envio permanecerá bloqueado até a próxima verificação.'
@@ -4108,7 +4249,7 @@ function App() {
     });
     let activeSession = mobileTarget?.sessionId ?? activeSessionRef.current;
     let backendSessionStillActive: boolean | null = false;
-    let confirmedHistoryOutcome: 'succeeded' | 'failed' | 'interrupted' | undefined;
+    let confirmedHistoryOutcome: 'succeeded' | 'failed' | 'interrupted' | 'cancelled' | undefined;
     let confirmedHistoryMobileOutcome: MobileBridgeSendOutcome | null = null;
     let noPublicResponse = false;
     let mobileModelMismatch = false;
@@ -4310,6 +4451,7 @@ function App() {
       if (activeSessionRef.current === receivedSessionId) {
         const refreshed = await refreshTaskConclusions(receivedSessionId, personalMode, project).catch(() => ({ messages: [], activityHistory: [] }));
         reconcileTaskProgressFromHistory(receivedSessionId, personalMode, refreshed.messages, refreshed.activityHistory);
+        considerAutomaticContinuation(receivedSessionId, personalMode, project, refreshed.messages, refreshed.activityHistory);
         await refreshInstructionContext(receivedSessionId, personalMode, project, instructionAgentEvidenceFromHistory(refreshed.messages, receivedSessionId));
       }
       if (activeSessionRef.current === receivedSessionId) failedSessionsRef.current.delete(receivedSessionId);
@@ -4339,6 +4481,7 @@ function App() {
         if (activeSession) {
           const refreshed = await refreshTaskConclusions(activeSession, personalMode, project).catch(() => ({ messages: [], activityHistory: [] }));
           reconcileTaskProgressFromHistory(activeSession, personalMode, refreshed.messages, refreshed.activityHistory);
+          considerAutomaticContinuation(activeSession, personalMode, project, refreshed.messages, refreshed.activityHistory);
           await refreshInstructionContext(activeSession, personalMode, project, instructionAgentEvidenceFromHistory(refreshed.messages, activeSession));
           const operation = taskCoordinator.getOperation(requestWorkspaceContext, operationId);
           if (operation?.requestId) {
@@ -4388,6 +4531,16 @@ function App() {
             const progress = current[progressKey];
             return progress ? { ...current, [progressKey]: settleTaskProgress(progress, 'cancelled') } : current;
           });
+        } else if (confirmedHistoryOutcome === 'cancelled') {
+          if (activeSession) {
+            cancelledSessionsRef.current.delete(activeSession);
+            cancelRequestedSessionsRef.current.delete(activeSession);
+          }
+          setExecutionStatus('cancelled');
+          setExecutionError(null);
+          setError(null);
+          setCanAbortSession(false);
+          setMessages(preservePartialAssistantMessages);
         } else if (confirmedSuccessfulResponse) {
           if (activeSession) {
             failedSessionsRef.current.delete(activeSession);
@@ -4467,7 +4620,7 @@ function App() {
         const interrupted = interruptedSessionsRef.current.has(activeSession);
         const confirmedHistoryFailure = confirmedHistoryMobileOutcome?.status === 'failed'
           || confirmedHistoryMobileOutcome?.status === 'noResponse';
-        const originStatus: SessionExecutionStatus = cancelled ? 'cancelled'
+        const originStatus: SessionExecutionStatus = cancelled || confirmedHistoryOutcome === 'cancelled' ? 'cancelled'
           : backendSessionStillActive === true ? 'running'
             : backendSessionStillActive === null && requestWasAccepted ? 'reconnecting'
               : confirmedSuccessfulResponse ? 'completed'
@@ -4499,7 +4652,7 @@ function App() {
         const openCodeRequestId = taskCoordinator.getOperation(requestWorkspaceContext, operationId)?.requestId ?? null;
         reportMobileOutcome(mobileOutcomeAfterSendError({
           noPublicResponse,
-          historyOutcome: confirmedHistoryOutcome,
+          historyOutcome: confirmedHistoryOutcome === 'cancelled' ? 'interrupted' : confirmedHistoryOutcome,
           historyResponse: confirmedHistoryMobileOutcome,
           requestAccepted: requestWasAccepted,
           backendSessionStillActive,

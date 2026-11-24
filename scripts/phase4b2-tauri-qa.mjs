@@ -2,7 +2,7 @@ import assert from 'node:assert/strict';
 import { existsSync } from 'node:fs';
 import { spawn, spawnSync } from 'node:child_process';
 import { randomUUID } from 'node:crypto';
-import { mkdtemp, rm, writeFile } from 'node:fs/promises';
+import { mkdir, mkdtemp, readFile, rm, writeFile } from 'node:fs/promises';
 import { createServer } from 'node:net';
 import os from 'node:os';
 import path from 'node:path';
@@ -14,6 +14,7 @@ const fixtureParent = await mkdtemp(path.join(tempParent, 'normandy-phase4b2-'))
 const fixtureId = path.basename(fixtureParent).replace(/[^A-Za-z0-9-]/g, '-');
 const repoA = path.join(fixtureParent, `repo-a-${fixtureId}`);
 const repoB = path.join(fixtureParent, `repo-b-${fixtureId}`);
+const repoC = path.join(fixtureParent, `repo-c-${fixtureId}`);
 const bareRepo = path.join(fixtureParent, `repo-${fixtureId}.git`);
 const config = path.join(root, 'src-tauri', `tauri.phase4b2-qa-${fixtureId}.conf.json`);
 const appIdentifier = `com.normandy.desktop.phase4b2qa-${fixtureId.toLowerCase()}`;
@@ -120,8 +121,13 @@ async function evaluate(expression) {
 }
 
 async function invoke(command, args = {}) {
-  const expression = `(async()=>await window.__TAURI_INTERNALS__.invoke(${JSON.stringify(command)},${JSON.stringify(args)}))()`;
-  return evaluate(expression);
+  const expression = `(async()=>{try{return await window.__TAURI_INTERNALS__.invoke(${JSON.stringify(command)},${JSON.stringify(args)})}
+    catch(error){return {__qaInvokeError: String(error)}}})()`;
+  const result = await evaluate(expression);
+  if (result && typeof result === 'object' && typeof result.__qaInvokeError === 'string') {
+    throw new Error(`${command} falhou no IPC Tauri: ${result.__qaInvokeError}`);
+  }
+  return result;
 }
 
 async function click(selector) {
@@ -270,6 +276,315 @@ async function sendTreeTaskFromComposer(tree, worktreeId, sessionId) {
   }, ({ operation }) => Boolean(operation), 15_000);
 }
 
+async function taskPanelState() {
+  return evaluate(`(() => {
+    const panel = document.querySelector('.task-progress-panel');
+    const fiberKey = panel && Object.keys(panel).find((key) => key.startsWith('__reactFiber$'));
+    let fiber = fiberKey ? panel[fiberKey] : null;
+    while (fiber) {
+      const name = typeof fiber.type === 'function' ? fiber.type.name : fiber.type?.displayName;
+      if (name === 'TaskProgressPanel') {
+        const props = fiber.memoizedProps ?? {};
+        return {
+          sessionId: props.sessionId,
+          taskId: props.progress?.taskId,
+          requestId: props.progress?.requestId,
+          terminalOutcome: props.progress?.terminalOutcome,
+          stepStatuses: props.progress?.steps?.map((step) => step.status) ?? [],
+          text: panel?.innerText ?? '',
+        };
+      }
+      fiber = fiber.return;
+    }
+    return null;
+  })()`);
+}
+
+async function dispatchContinuationAuthorization(sessionId, taskId, enabled) {
+  await evaluate(`window.dispatchEvent(new CustomEvent('normandy:task-continuation-authorization', {
+    detail: ${JSON.stringify({ sessionId, taskId, enabled })},
+  }))`);
+}
+
+async function sendCiuTask(taskId, worktreeId, sessionId) {
+  await selectMockModelForCurrentSession();
+  await fill('textarea[aria-label="Mensagem"]', `NORMANDY_CIU_QA_TASK=${taskId} Use todowrite to record a pending checkpoint. Return exactly CIU_${taskId}_INITIAL_DONE.`);
+  await waitFor(`botão Enviar livre para ${taskId}`, () => evaluate('Boolean(document.querySelector("button[aria-label=\\"Enviar mensagem\\"]:not(:disabled)"))'), Boolean, 15_000);
+  await click('button[aria-label="Enviar mensagem"]');
+  return waitFor(`turno terminal incompleto ${taskId}`, async () => {
+    const [mock, panel, coordinator] = await Promise.all([
+      mockStatus(), taskPanelState(), invoke('opencode_task_operation_snapshot'),
+    ]);
+    return { mock, panel, coordinator };
+  }, ({ mock, panel, coordinator }) => mock.ciu.requestsByTask[taskId] === 2
+    && mock.ciu.terminalResponsesByTask[taskId] === 1
+    && panel?.sessionId === sessionId
+    && panel?.terminalOutcome === 'succeeded'
+    && panel.stepStatuses.includes('pending')
+    && panel.text.includes('Turno concluído · tarefa incompleta')
+    && !coordinator.activeOperations.some((operation) => operation.worktreeId === worktreeId && operation.sessionId === sessionId), 45_000);
+}
+
+async function runCiuContinuationQa({ projectId, project, treeA, treeB, treeC, projectC, sessionA, sessionB, sessionC, profileRoot }) {
+  const globalInstructionPath = path.join(profileRoot, 'opencode-v2.2.5', 'project', 'managed-instructions', 'complex-task-planning.md');
+  const globalInstruction = await readFile(globalInstructionPath, 'utf8');
+  assert.ok(globalInstruction.includes('recupere o contexto em três escopos'), 'A instrução global gerenciada não contém o contrato dos três níveis.');
+
+  const instructionA = await invoke('opencode_auto_instruction_status', { directory: repoA, sessionId: sessionA.id });
+  const instructionB = await invoke('opencode_auto_instruction_status', { directory: repoB, sessionId: sessionB.id });
+  const instructionC = await invoke('opencode_auto_instruction_status', { directory: repoC, sessionId: sessionC.id });
+  const projectInstruction = (status, marker) => status.files.some((file) => file.path.toLowerCase().endsWith('agents.md')
+    && file.origin === 'AGENTS.md do diretório da sessão'
+    && file.appliesToSessionDirectory
+    && markerByPath(file.path, marker));
+  function normalizedInstructionPath(filePath) {
+    const normalizedPath = filePath.startsWith('\\\\?\\') ? filePath.slice(4) : filePath;
+    return path.win32.normalize(normalizedPath).toLowerCase();
+  }
+  function markerByPath(filePath, marker) {
+    const expected = marker === 'A' ? repoA : marker === 'B' ? repoB : repoC;
+    return normalizedInstructionPath(filePath) === path.win32.join(expected, 'AGENTS.md').toLowerCase();
+  }
+  console.log(`Instruction IPC evidence: ${JSON.stringify({
+    A: { state: instructionA.state, workingDirectory: instructionA.workingDirectory, files: instructionA.files, problems: instructionA.problems },
+    B: { state: instructionB.state, workingDirectory: instructionB.workingDirectory, files: instructionB.files, problems: instructionB.problems },
+    C: { state: instructionC.state, workingDirectory: instructionC.workingDirectory, files: instructionC.files, problems: instructionC.problems },
+  })}`);
+  assert.ok(projectInstruction(instructionA, 'A'), 'O nível do projeto não recuperou o AGENTS.md exclusivo da worktree A.');
+  assert.ok(projectInstruction(instructionB, 'B'), 'O nível do projeto não recuperou o AGENTS.md exclusivo da worktree B.');
+  assert.ok(projectInstruction(instructionC, 'C'), 'O nível do projeto não recuperou o AGENTS.md do projeto C.');
+  assert.ok(!instructionA.files.some((file) => normalizedInstructionPath(file.path) === path.win32.join(repoB, 'AGENTS.md').toLowerCase()), 'O AGENTS.md da worktree B vazou para A.');
+  assert.ok(!instructionB.files.some((file) => normalizedInstructionPath(file.path) === path.win32.join(repoA, 'AGENTS.md').toLowerCase()), 'O AGENTS.md da worktree A vazou para B.');
+
+  console.log('OK arquivos de conhecimento: instrução gerenciada no perfil e AGENTS.md resolvido para cada diretório de sessão.');
+
+  const appDataSnapshot = await invoke('project_registry_get');
+  const registeredProject = appDataSnapshot.projects.find((item) => item.id === projectId);
+  const registeredOtherProject = appDataSnapshot.projects.find((item) => item.id === projectC.id);
+  assert.ok(registeredProject && registeredOtherProject && registeredProject.id !== registeredOtherProject.id, 'Projeto C não ficou isolado em ProjectId próprio.');
+  assert.equal(registeredProject.worktrees.length, 2, 'As worktrees A/B não estão isoladas no projeto compartilhado esperado.');
+  assert.notEqual(treeA.id, treeB.id);
+  assert.notEqual(sessionA.id, sessionB.id);
+  assert.notEqual(sessionA.id, sessionC.id);
+  console.log(`OK isolamento: ProjectIds ${registeredProject.id}/${registeredOtherProject.id}, WorktreeIds ${treeA.id}/${treeB.id}/${treeC.id}, SessionIds ${sessionA.id}/${sessionB.id}/${sessionC.id}`);
+
+  await clickWorktreeTab(path.basename(repoA), project.name);
+  await waitForChatSession(sessionA.id, 'A');
+  const authorizedInitial = await sendCiuTask('AUTHORIZED', treeA.id, sessionA.id);
+  assert.equal(authorizedInitial.mock.ciu.requestsByTask.AUTHORIZED, 2, 'Houve envio de continuação sem autorização explícita.');
+  await new Promise((resolve) => setTimeout(resolve, 600));
+  assert.equal((await mockStatus()).ciu.requestsByTask.AUTHORIZED, 2, 'O turno incompleto foi continuado sem autorização explícita.');
+  await click('.task-progress-panel__continuation button');
+  const continued = await waitFor('continuação autorizada e concluída', async () => {
+    const [mock, panel, coordinator, authorization] = await Promise.all([
+      mockStatus(), taskPanelState(), invoke('opencode_task_operation_snapshot'),
+      evaluate(`JSON.parse(localStorage.getItem('normandy.task-continuation.v1') || '[]')`),
+    ]);
+    const alerts = await evaluate(`[...document.querySelectorAll('[role="alert"]')].map((node) => node.innerText)`);
+    const bodyText = await evaluate('document.body.innerText');
+    return { mock, panel, coordinator, authorization, alerts, bodyText };
+  }, ({ mock, panel, coordinator }) => mock.ciu.requestsByTask.AUTHORIZED === 4
+    && mock.ciu.terminalResponsesByTask.AUTHORIZED === 2
+    && panel?.sessionId === sessionA.id
+    && panel?.stepStatuses.includes('completed')
+    && coordinator.operations.some((operation) => operation.sessionId === sessionA.id && operation.status === 'completed'), 45_000);
+  assert.ok(continued.authorization.some((record) => record.scope.projectId === projectId
+    && record.scope.worktreeId === treeA.id && record.scope.sessionId === sessionA.id
+    && record.scope.taskId === continued.panel.taskId), 'A autorização não ficou delimitada a projeto/worktree/sessão/tarefa A.');
+  assert.deepEqual(continued.mock.ciu.todoStatusesByTask.AUTHORIZED, ['pending', 'completed']);
+  assert.deepEqual(continued.mock.ciu.contextEvidenceByTask.AUTHORIZED, {
+    globalPlanningInstruction: true, projectAInstruction: true, projectBInstruction: false,
+    projectCInstruction: false, correlatedTask: true,
+  });
+  console.log(`OK autorização explícita e continuação automática: requisições=${continued.mock.ciu.requestsByTask.AUTHORIZED}, checkpoint=pending→completed, escopo=ProjectId/WorktreeId/SessionId/TaskId.`);
+
+  const revokedInitial = await sendCiuTask('REVOKED', treeA.id, sessionA.id);
+  const revokedTaskId = revokedInitial.panel.taskId;
+  await evaluate(`(() => {
+    const panel = document.querySelector('.task-progress-panel');
+    const key = panel && Object.keys(panel).find((candidate) => candidate.startsWith('__reactFiber$'));
+    let fiber = key ? panel[key] : null;
+    let props = null;
+    while (fiber) {
+      const name = typeof fiber.type === 'function' ? fiber.type.name : fiber.type?.displayName;
+      if (name === 'TaskProgressPanel') { props = fiber.memoizedProps; break; }
+      fiber = fiber.return;
+    }
+    if (!props?.sessionId || !props?.progress?.taskId) throw new Error('TaskProgressPanel não expôs o escopo ativo para a QA.');
+    const detail = { sessionId: props.sessionId, taskId: props.progress.taskId };
+    window.dispatchEvent(new CustomEvent('normandy:task-continuation-authorization', { detail: { ...detail, enabled: true } }));
+    window.dispatchEvent(new CustomEvent('normandy:task-continuation-authorization', { detail: { ...detail, enabled: false } }));
+  })()`);
+  const revoked = await waitFor('revogação refletida no registro de autorização', async () => {
+    const [mock, authorization] = await Promise.all([
+      mockStatus(), evaluate(`JSON.parse(localStorage.getItem('normandy.task-continuation.v1') || '[]')`),
+    ]);
+    return { mock, authorization };
+  }, ({ mock, authorization }) => mock.ciu.requestsByTask.REVOKED === 2
+    && !authorization.some((record) => record.scope.sessionId === sessionA.id && record.scope.taskId === revokedTaskId), 10_000);
+  await new Promise((resolve) => setTimeout(resolve, 700));
+  assert.equal((await mockStatus()).ciu.requestsByTask.REVOKED, 2, 'O dispatcher enviou continuação depois da revogação.');
+  assert.ok(revoked.mock.ciu.contextEvidenceByTask.REVOKED.projectAInstruction
+    && !revoked.mock.ciu.contextEvidenceByTask.REVOKED.projectBInstruction, 'O contexto/instrução da worktree B vazou para a sessão A.');
+  assert.ok(revoked.mock.ciu.contextEvidenceByTask.REVOKED.globalPlanningInstruction
+    && revoked.mock.ciu.contextEvidenceByTask.REVOKED.projectAInstruction
+    && revoked.mock.ciu.contextEvidenceByTask.REVOKED.correlatedTask, 'A requisição OpenCode mock não recebeu o contexto global/projeto/tarefa do escopo B.');
+  console.log(`OK revogação durante consulta do histórico: nenhuma continuação enviada para SessionId=${sessionA.id}.`);
+
+  const cancelInitial = await sendCiuTask('CANCEL', treeA.id, sessionA.id);
+  await fetch(`${mockUrl}/__control/delay`, {
+    method: 'POST', headers: { 'content-type': 'application/json' }, body: JSON.stringify({ delayMs: 60_000 }),
+  }).then(async (response) => { assert.equal(response.status, 200, `Mock não aceitou atraso de cancelamento: ${await response.text()}`); });
+  await click('.task-progress-panel__continuation button');
+  const pendingContinuation = await waitFor('resposta mock da continuação aguardando cancelamento', async () => {
+    const [mock, coordinator] = await Promise.all([mockStatus(), invoke('opencode_task_operation_snapshot')]);
+    return { mock, coordinator };
+  }, ({ mock, coordinator }) => mock.ciu.requestsByTask.CANCEL === 4
+    && mock.openResponses > 0
+    && coordinator.activeOperations.some((operation) => operation.sessionId === sessionA.id), 30_000);
+  assert.equal(pendingContinuation.mock.ciu.terminalResponsesByTask.CANCEL, 1, 'O mock já concluiu a resposta que deveria estar pendente.');
+  await waitFor('Cancelar habilitado na continuação C', () => evaluate('Boolean(document.querySelector("button[aria-label=\\"Cancelar execução\\"]:not(:disabled)"))'), Boolean, 10_000);
+  await click('button[aria-label="Cancelar execução"]');
+  const cancelled = await waitFor('cancelamento da continuação e preservação do checkpoint', async () => {
+    const [mock, coordinator, panel] = await Promise.all([mockStatus(), invoke('opencode_task_operation_snapshot'), taskPanelState()]);
+    return { mock, coordinator, panel };
+  }, ({ mock, coordinator }) => mock.ciu.cancelledContinuationsByTask.CANCEL === 1
+    && coordinator.operations.some((operation) => operation.sessionId === sessionA.id && operation.status === 'cancelled'), 30_000);
+  assert.equal(cancelled.mock.ciu.terminalResponsesByTask.CANCEL, 1, 'A resposta da continuação cancelada foi considerada concluída.');
+  assert.ok(cancelled.panel.text.includes('Cancelada') || cancelled.panel.text.includes('checkpoint'), 'A UI não preservou estado cancelado/checkpoint.');
+  assert.deepEqual(cancelInitial.mock.ciu.todoStatusesByTask.CANCEL, ['pending']);
+  assert.ok(cancelled.mock.ciu.contextEvidenceByTask.CANCEL?.globalPlanningInstruction
+    && cancelled.mock.ciu.contextEvidenceByTask.CANCEL.projectAInstruction
+    && cancelled.mock.ciu.contextEvidenceByTask.CANCEL.correlatedTask, 'A requisição OpenCode mock não recebeu o contexto global/projeto/tarefa do escopo C.');
+  console.log(`OK cancelamento: continuação encerrada sem resposta final; SessionId=${sessionA.id}, checkpoint preservado.`);
+
+  const finalSnapshot = await invoke('opencode_task_operation_snapshot');
+  assert.equal(finalSnapshot.activeOperations.length, 0, 'A QA reteve uma operação ativa depois dos cenários.');
+  process.stdout.write(`${JSON.stringify({
+    mode: 'ciu-continuation-only',
+    projects: [projectId, projectC.id],
+    worktrees: [treeA.id, treeB.id, treeC.id],
+    sessions: [sessionA.id, sessionB.id, sessionC.id],
+    globalInstructionPath,
+    instructionFilesByContext: [instructionA.files.map((file) => file.path), instructionB.files.map((file) => file.path), instructionC.files.map((file) => file.path)],
+    authorizedContinuation: continued.mock.ciu,
+    revocationRequests: revoked.mock.ciu.requestsByTask.REVOKED,
+    cancelledContinuation: cancelled.mock.ciu.cancelledContinuationsByTask.CANCEL,
+    activeOperationsAtEnd: finalSnapshot.activeOperations.length,
+    profileIdentifier: appIdentifier,
+  }, null, 2)}\n`);
+}
+
+async function runPersistentKnowledgeQa({ projectId, project, treeA, treeB, treeC, projectC, sessionA, sessionB, sessionC, globalProfileAgentsPath, profileRoot }) {
+  const [globalProfileAgents, managedInstruction] = await Promise.all([
+    readFile(globalProfileAgentsPath, 'utf8'),
+    readFile(path.join(profileRoot, 'opencode-v2.2.5', 'project', 'managed-instructions', 'complex-task-planning.md'), 'utf8'),
+  ]);
+  for (const fact of ['CIU_GLOBAL_SHARED_RULE', 'CIU_GLOBAL_SHARED_DECISION', 'CIU_GLOBAL_SHARED_SOLUTION']) {
+    assert.ok(globalProfileAgents.includes(fact), `A regra/decisão/solução global persistida não contém ${fact}.`);
+  }
+  assert.ok(managedInstruction.includes('recupere o contexto em três escopos'), 'A instrução compartilhada gerenciada do perfil não está preservada.');
+
+  const instructionA = await invoke('opencode_auto_instruction_status', { directory: repoA, sessionId: sessionA.id });
+  const instructionB = await invoke('opencode_auto_instruction_status', { directory: repoB, sessionId: sessionB.id });
+  const instructionC = await invoke('opencode_auto_instruction_status', { directory: repoC, sessionId: sessionC.id });
+  function normalizedInstructionPath(filePath) {
+    const normalizedPath = filePath.startsWith('\\\\?\\') ? filePath.slice(4) : filePath;
+    return path.win32.normalize(normalizedPath).toLowerCase();
+  }
+  const hasInstruction = (status, source, filePath) => status.files.some((file) => file.origin === source
+    && file.appliesToSessionDirectory
+    && normalizedInstructionPath(file.path) === normalizedInstructionPath(filePath));
+  assert.ok(hasInstruction(instructionA, 'AGENTS.md global do perfil OpenCode', globalProfileAgentsPath), 'A sessão A não recuperou o AGENTS.md global persistido no perfil.');
+  assert.ok(hasInstruction(instructionB, 'AGENTS.md global do perfil OpenCode', globalProfileAgentsPath), 'A sessão B não recuperou o AGENTS.md global persistido no perfil.');
+  assert.ok(hasInstruction(instructionA, 'AGENTS.md do diretório da sessão', path.join(repoA, 'AGENTS.md')), 'A sessão A não recuperou seu AGENTS.md de projeto.');
+  assert.ok(hasInstruction(instructionB, 'AGENTS.md do diretório da sessão', path.join(repoB, 'AGENTS.md')), 'A sessão B não recuperou seu AGENTS.md de worktree.');
+  assert.ok(hasInstruction(instructionC, 'AGENTS.md do diretório da sessão', path.join(repoC, 'AGENTS.md')), 'A sessão C não recuperou seu AGENTS.md de projeto independente.');
+  assert.ok(!instructionA.files.some((file) => normalizedInstructionPath(file.path) === normalizedInstructionPath(path.join(repoB, 'AGENTS.md'))), 'O AGENTS.md de B vazou para a sessão A.');
+
+  const [newSessionHistory, projectRoadmap, projectHistory] = await Promise.all([
+    invoke('opencode_auto_messages', { directory: repoA, sessionId: sessionA.id }),
+    readFile(path.join(repoA, 'docs', 'ROADMAP.md'), 'utf8'),
+    readFile(path.join(repoA, 'docs', 'HISTORY.md'), 'utf8'),
+  ]);
+  assert.equal(newSessionHistory.length, 0, 'A verificação de projeto não começou em uma sessão nova/vazia.');
+  for (const marker of ['CIU_ROADMAP_ALPHA', 'CIU_HISTORY_DECISION_BETA']) {
+    assert.ok(`${projectRoadmap}\n${projectHistory}`.includes(marker), `A fonte persistida do projeto não contém ${marker}.`);
+  }
+
+  await clickWorktreeTab(path.basename(repoA), project.name);
+  await waitForChatSession(sessionA.id, 'A');
+  const roadmapPath = path.join(repoA, 'docs', 'ROADMAP.md');
+  const historyPath = path.join(repoA, 'docs', 'HISTORY.md');
+  const knowledgePrompt = `NORMANDY_KNOWLEDGE_QA=PROJECT;ROADMAP=${roadmapPath};HISTORY=${historyPath}\nEsta é uma sessão nova. Recupere os fatos persistidos nas instruções globais e do projeto; use a ferramenta read para abrir os dois documentos citados e responda com os identificadores das fontes. Os identificadores de teste não estão neste pedido.`;
+  assert.ok(!knowledgePrompt.includes('CIU_GLOBAL_SHARED_RULE') && !knowledgePrompt.includes('CIU_PROJECT_A_CONTEXT')
+    && !knowledgePrompt.includes('CIU_ROADMAP_ALPHA') && !knowledgePrompt.includes('CIU_HISTORY_DECISION_BETA'), 'O prompt QA contém os marcadores-resposta e não pode comprovar recuperação persistida.');
+  await selectMockModelForCurrentSession();
+  await fill('textarea[aria-label="Mensagem"]', knowledgePrompt);
+  await waitFor('botão Enviar para a sessão nova de conhecimento', () => evaluate('Boolean(document.querySelector("button[aria-label=\\"Enviar mensagem\\"]:not(:disabled)"))'), Boolean, 15_000);
+  await click('button[aria-label="Enviar mensagem"]');
+  const knowledge = await waitFor('resposta mock final da consulta de conhecimento', mockStatus,
+    (mock) => mock.knowledge.requests === 2 && mock.knowledge.finalResponses === 1, 45_000);
+  if (knowledge.knowledge.readCalls.length !== 2 || !Object.values(knowledge.knowledge.evidence).every(Boolean)) {
+    const [messages, activities] = await Promise.all([
+      invoke('opencode_auto_messages', { directory: repoA, sessionId: sessionA.id }),
+      invoke('opencode_auto_activity_history', { directory: repoA, sessionId: sessionA.id }),
+    ]);
+    const toolParts = messages.flatMap((message) => (message.parts ?? []).map((part) => ({
+      type: part.type, tool: part.tool, state: part.state?.status, error: part.state?.error?.message,
+      text: typeof part.text === 'string' ? part.text.slice(0, 500) : undefined,
+    })));
+    throw new Error(`A fixture não recuperou todos os arquivos persistidos. mock=${JSON.stringify({ evidence: knowledge.knowledge.evidence, schema: knowledge.knowledge.readToolSchema })} toolParts=${JSON.stringify(toolParts)} activities=${JSON.stringify(activities.map((event) => ({ eventType: event.eventType, tool: event.tool, activityStatus: event.activityStatus, detail: event.detail?.slice(0, 500) })))}`);
+  }
+  const knowledgeBody = await evaluate('document.body.innerText');
+  assert.ok(knowledgeBody.includes('KNOWLEDGE_PROJECT_DONE roadmap=true history=true'), 'A resposta determinística não refletiu os dois resultados lidos pelo OpenCode.');
+  assert.deepEqual(knowledge.knowledge.readCalls, [roadmapPath, historyPath]);
+  console.log('OK conhecimento recuperado de fontes persistentes em sessão nova: regras/decisões/soluções globais + AGENTS.md + roadmap/histórico via ferramenta read.');
+
+  const progressA = await sendCiuTask('PERSIST_A', treeA.id, sessionA.id);
+  await clickWorktreeTab(path.basename(repoB), project.name);
+  await waitForChatSession(sessionB.id, 'B');
+  const progressB = await sendCiuTask('PERSIST_B', treeB.id, sessionB.id);
+  assert.notEqual(progressA.panel.taskId, progressB.panel.taskId);
+  assert.ok(progressA.panel.text.includes('ciu-PERSIST_A-checkpoint') && !progressA.panel.text.includes('ciu-PERSIST_B-checkpoint'));
+  assert.ok(progressB.panel.text.includes('ciu-PERSIST_B-checkpoint') && !progressB.panel.text.includes('ciu-PERSIST_A-checkpoint'));
+
+  await clickWorktreeTab(path.basename(repoA), project.name);
+  await waitForChatSession(sessionA.id, 'A');
+  await new Promise((resolve) => setTimeout(resolve, 300));
+  await cdpCommand('Page.reload', { ignoreCache: true });
+  await waitFor('composer após reload do WebView QA', () => evaluate('Boolean(document.querySelector(\'textarea[aria-label="Mensagem"]\'))'), Boolean, 30_000);
+  await waitForChatSession(sessionA.id, 'A restaurada');
+  await clickWorktreeTab(path.basename(repoA), project.name);
+  const restoredA = await waitFor('replay de progresso OpenCode de A após reload', taskPanelState,
+    (panel) => panel?.sessionId === sessionA.id && panel.taskId === progressA.panel.taskId
+      && panel.stepStatuses.includes('pending') && panel.text.includes('ciu-PERSIST_A-checkpoint'), 30_000);
+  assert.ok(!restoredA.text.includes('ciu-PERSIST_B-checkpoint'), 'O progresso da worktree B vazou para A após reload.');
+  await clickWorktreeTab(path.basename(repoB), project.name);
+  const restoredB = await waitFor('replay de progresso OpenCode de B após reload', taskPanelState,
+    (panel) => panel?.sessionId === sessionB.id && panel.taskId === progressB.panel.taskId
+      && panel.stepStatuses.includes('pending') && panel.text.includes('ciu-PERSIST_B-checkpoint'), 30_000);
+  assert.ok(!restoredB.text.includes('ciu-PERSIST_A-checkpoint'), 'O progresso da worktree A vazou para B após reload.');
+  console.log('OK restauração após alternância e reload do contexto React: progresso reconstituído do histórico oficial em cada sessão/worktree, sem misturar checkpoints.');
+
+  const finalSnapshot = await invoke('opencode_task_operation_snapshot');
+  assert.equal(finalSnapshot.activeOperations.length, 0, 'A QA de persistência deixou uma operação ativa.');
+  process.stdout.write(`${JSON.stringify({
+    mode: 'persistent-knowledge-only',
+    globalProfileAgentsPath,
+    projectSources: [roadmapPath, historyPath],
+    globalEvidence: knowledge.knowledge.evidence,
+    readCalls: knowledge.knowledge.readCalls,
+    newSessionId: sessionA.id,
+    projectIds: [projectId, projectC.id],
+    worktreeIds: [treeA.id, treeB.id, treeC.id],
+    sessionIds: [sessionA.id, sessionB.id, sessionC.id],
+    taskIds: { A: progressA.panel.taskId, B: progressB.panel.taskId },
+    replayedTaskIds: { A: restoredA.taskId, B: restoredB.taskId },
+    activeOperationsAtEnd: finalSnapshot.activeOperations.length,
+  }, null, 2)}\n`);
+}
+
 async function activeOperationFor(worktreeId) {
   const snapshot = await invoke('opencode_task_operation_snapshot');
   return snapshot.activeOperations.find((operation) => operation.worktreeId === worktreeId) ?? null;
@@ -288,6 +603,10 @@ async function main() {
   assert.ok(!existsSync(config), 'O caminho do arquivo de configuração temporário da QA já existe.');
   assert.ok(qaDataRoots.every((directory) => !existsSync(directory)), 'A identidade isolada aleatória da QA já possui dados; não será reutilizada.');
   qaRootsOwned = true;
+  const profileRoot = qaDataRoots.find((directory) => process.env.LOCALAPPDATA
+    && directory?.toLowerCase() === path.join(process.env.LOCALAPPDATA, appIdentifier).toLowerCase());
+  assert.ok(profileRoot, 'A raiz local da identidade Tauri QA não está disponível.');
+  const globalProfileAgentsPath = path.join(profileRoot, 'opencode-v2.2.5', 'project', 'config', 'opencode', 'AGENTS.md');
 
   runGit(['init', '--bare', bareRepo], fixtureParent);
   const treeAResult = spawnSync('git', ['-c', 'core.hooksPath=NUL', '-C', bareRepo, 'worktree', 'add', '--orphan', '-b', 'phase4b2-tree-a', repoA], {
@@ -299,6 +618,19 @@ async function main() {
   });
   if (worktreeResult.status !== 0) throw new Error(`git worktree add B --orphan falhou: ${(worktreeResult.stderr || worktreeResult.stdout).trim()}`);
   fixtureWorktreeAdded = true;
+  runGit(['init', repoC], fixtureParent);
+  await Promise.all([repoA, repoB, repoC].map((directory) => mkdir(path.join(directory, 'docs'), { recursive: true })));
+  await Promise.all([
+    writeFile(path.join(repoA, 'AGENTS.md'), '# Fixture A\nContext marker: CIU_PROJECT_A_CONTEXT\nPara solicitações NORMANDY_KNOWLEDGE_QA=PROJECT, use read para consultar docs/ROADMAP.md e docs/HISTORY.md antes de resumir o checkpoint.\n'),
+    writeFile(path.join(repoB, 'AGENTS.md'), '# Fixture B\nContext marker: CIU_PROJECT_B_CONTEXT\n'),
+    writeFile(path.join(repoC, 'AGENTS.md'), '# Fixture C\nContext marker: CIU_PROJECT_C_CONTEXT\n'),
+    writeFile(path.join(repoA, 'docs', 'ROADMAP.md'), '# Roadmap persistido A\nCIU_ROADMAP_ALPHA próxima etapa: validar retomada em sessão recém-aberta.\n'),
+    writeFile(path.join(repoA, 'docs', 'HISTORY.md'), '# Histórico persistido A\nCIU_HISTORY_DECISION_BETA decisão: o checkpoint anterior permanece pendente até confirmação.\n'),
+    writeFile(path.join(repoB, 'docs', 'ROADMAP.md'), '# Roadmap persistido B\nCIU_ROADMAP_B_PRIVATE apenas B.\n'),
+    writeFile(path.join(repoB, 'docs', 'HISTORY.md'), '# Histórico persistido B\nCIU_HISTORY_B_PRIVATE apenas B.\n'),
+    writeFile(path.join(repoC, 'docs', 'ROADMAP.md'), '# Roadmap persistido C\nCIU_ROADMAP_C_PRIVATE apenas C.\n'),
+    writeFile(path.join(repoC, 'docs', 'HISTORY.md'), '# Histórico persistido C\nCIU_HISTORY_C_PRIVATE apenas C.\n'),
+  ]);
   const commonA = runGit(['-C', repoA, 'rev-parse', '--git-common-dir'], fixtureParent);
   const commonB = runGit(['-C', repoB, 'rev-parse', '--git-common-dir'], fixtureParent);
   assert.equal(path.resolve(repoA, commonA).toLowerCase(), path.resolve(repoB, commonB).toLowerCase(), 'Fixture não produziu duas worktrees com o mesmo git-common-dir.');
@@ -394,12 +726,25 @@ async function main() {
   assert.ok(treeB && treeB.id !== treeA.id, 'As worktrees A/B não receberam WorktreeIds distintos.');
   assert.equal(project.worktrees.length, 2, 'O mesmo ProjectId não contém exatamente as duas worktrees QA.');
 
-  const [sessionA, sessionB] = await Promise.all([
-    invoke('opencode_auto_create_session', { directory: repoA }),
-    invoke('opencode_auto_create_session', { directory: repoB }),
-  ]);
-  assert.ok(sessionA.id && sessionB.id && sessionA.id !== sessionB.id, 'OpenCode não criou sessões independentes por worktree.');
-  await Promise.all([repoA, repoB].map((directory) => invoke('opencode_auto_set_api_key', {
+  snapshot = await invoke('project_registry_register', { directory: repoC });
+  const projectC = snapshot.projects.find((item) => item.directory.toLowerCase() === repoC.toLowerCase());
+  assert.ok(projectC && projectC.id !== projectId, 'O projeto fixture C não recebeu ProjectId independente.');
+  const treeC = projectC.worktrees.find((item) => path.resolve(item.directory).toLowerCase() === path.resolve(repoC).toLowerCase());
+  assert.ok(treeC, 'O projeto fixture C não recebeu WorktreeId.');
+
+  const sessionA = await invoke('opencode_auto_create_session', { directory: repoA });
+  const sessionB = await invoke('opencode_auto_create_session', { directory: repoB });
+  const sessionC = await invoke('opencode_auto_create_session', { directory: repoC });
+  assert.ok(sessionA.id && sessionB.id && sessionC.id && new Set([sessionA.id, sessionB.id, sessionC.id]).size === 3, 'OpenCode não criou sessões independentes por contexto.');
+  await mkdir(path.dirname(globalProfileAgentsPath), { recursive: true });
+  await writeFile(globalProfileAgentsPath, [
+    '# Global shared QA knowledge',
+    'Regra compartilhada: CIU_GLOBAL_SHARED_RULE preserve o isolamento por projeto e sessão.',
+    'Decisão compartilhada: CIU_GLOBAL_SHARED_DECISION use somente fontes persistidas verificáveis.',
+    'Solução compartilhada: CIU_GLOBAL_SHARED_SOLUTION restaure progresso pelo histórico oficial.',
+    '',
+  ].join('\n'));
+  await Promise.all([repoA, repoB, repoC].map((directory) => invoke('opencode_auto_set_api_key', {
     providerId: 'normandy-mock',
     apiKey: 'normandy-phase4b2-local-fake-key',
     directory,
@@ -407,10 +752,21 @@ async function main() {
   await Promise.all([
     invoke('project_registry_set_session', { projectId, worktreeId: treeA.id, sessionId: sessionA.id }),
     invoke('project_registry_set_session', { projectId, worktreeId: treeB.id, sessionId: sessionB.id }),
+    invoke('project_registry_set_session', { projectId: projectC.id, worktreeId: treeC.id, sessionId: sessionC.id }),
   ]);
   await cdpCommand('Page.navigate', { url: `${devUrl}?native-test-project=${encodeURIComponent(repoA)}` });
   await waitFor('workspace de teste com diretório A e composer', () => evaluate(`location.search.includes('native-test-project=') && Boolean(document.querySelector('textarea[aria-label="Mensagem"]'))`), Boolean, 30_000);
   await new Promise((resolve) => setTimeout(resolve, 1_500));
+
+  if (process.env.NORMANDY_KNOWLEDGE_QA_ONLY === '1') {
+    await runPersistentKnowledgeQa({ projectId, project, treeA, treeB, treeC, projectC, sessionA, sessionB, sessionC, globalProfileAgentsPath, profileRoot });
+    return;
+  }
+
+  if (process.env.NORMANDY_CIU_QA_ONLY === '1') {
+    await runCiuContinuationQa({ projectId, project, treeA, treeB, treeC, projectC, sessionA, sessionB, sessionC, profileRoot });
+    return;
+  }
 
   await clickWorktreeTab(path.basename(repoA), project.name);
   await waitForChatSession(sessionA.id, 'A');

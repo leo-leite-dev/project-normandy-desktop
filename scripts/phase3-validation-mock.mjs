@@ -23,7 +23,53 @@ const state = {
     cancellationsByTree: {},
     pendingByTree: {},
   },
+  ciu: {
+    requestsByTask: {},
+    todoStatusesByTask: {},
+    terminalResponsesByTask: {},
+    cancelledContinuationsByTask: {},
+    contextEvidenceByTask: {},
+  },
+  knowledge: {
+    requests: 0,
+    readCalls: [],
+    finalResponses: 0,
+    readToolSchema: null,
+    evidence: {},
+  },
 };
+
+function messageText(message) {
+  const content = message?.content;
+  if (typeof content === 'string') return content;
+  if (Array.isArray(content)) return content.map((part) => part?.text ?? '').join(' ');
+  return '';
+}
+
+function continuationQaContext(body) {
+  const messages = Array.isArray(body.messages) ? body.messages : [];
+  const users = messages.filter((message) => message?.role === 'user');
+  const lastUserText = messageText(users.at(-1));
+  const taskMessage = [...users].reverse().find((message) => /NORMANDY_CIU_QA_TASK=([A-Z_]+)/.test(messageText(message)));
+  const taskId = taskMessage ? messageText(taskMessage).match(/NORMANDY_CIU_QA_TASK=([A-Z_]+)/)?.[1] ?? null : null;
+  const continuation = Boolean(taskId && lastUserText.startsWith('Continue a tarefa anterior a partir do estado atual desta sessão.'));
+  return taskId ? { taskId, continuation } : null;
+}
+
+function knowledgeQaContext(body) {
+  const users = (Array.isArray(body.messages) ? body.messages : []).filter((message) => message?.role === 'user');
+  const lastUserText = messageText(users.at(-1));
+  const match = lastUserText.match(/NORMANDY_KNOWLEDGE_QA=PROJECT;ROADMAP=(.+?);HISTORY=(\S+)/);
+  return match ? { roadmapPath: match[1], historyPath: match[2] } : null;
+}
+
+function requestContextText(body) {
+  const messages = Array.isArray(body.messages) ? body.messages : [];
+  return messages.map((message) => [
+    messageText(message),
+    ...(Array.isArray(message?.tool_calls) ? message.tool_calls.map((call) => call?.function?.arguments ?? '') : []),
+  ].join(' ')).join('\n');
+}
 
 function phase4b2Tree(body) {
   const messages = Array.isArray(body.messages) ? body.messages : [];
@@ -151,9 +197,43 @@ async function sendStream(response, body) {
   const id = `chatcmpl-phase3-${state.requests}`;
   const created = Math.floor(Date.now() / 1000);
   const tree = phase4b2Tree(body);
+  const ciu = continuationQaContext(body);
+  const knowledge = knowledgeQaContext(body);
   const hasPriorToolResult = isToolRound(body);
   const todoStatus = lastTodoStatus(body);
-  const toolRound = hasTodoTool(body) && (tree ? todoStatus === null : todoStatus !== 'completed');
+  const availableTools = hasTodoTool(body);
+  const toolRound = knowledge
+    ? availableTools && !hasPriorToolResult
+    : availableTools && (ciu
+      ? ciu.continuation ? todoStatus !== 'completed' : todoStatus === null
+      : tree ? todoStatus === null : todoStatus !== 'completed');
+  if (knowledge) {
+    state.knowledge.requests += 1;
+    const readTool = (Array.isArray(body.tools) ? body.tools : []).find((tool) => (tool?.function?.name ?? tool?.name) === 'read');
+    if (readTool) state.knowledge.readToolSchema = readTool.function?.parameters ?? readTool.inputSchema ?? null;
+    const context = requestContextText(body);
+    const previous = state.knowledge.evidence;
+    state.knowledge.evidence = {
+      globalRule: previous.globalRule || context.includes('CIU_GLOBAL_SHARED_RULE'),
+      globalDecision: previous.globalDecision || context.includes('CIU_GLOBAL_SHARED_DECISION'),
+      globalSolution: previous.globalSolution || context.includes('CIU_GLOBAL_SHARED_SOLUTION'),
+      projectInstruction: previous.projectInstruction || context.includes('CIU_PROJECT_A_CONTEXT'),
+      roadmap: previous.roadmap || context.includes('CIU_ROADMAP_ALPHA'),
+      history: previous.history || context.includes('CIU_HISTORY_DECISION_BETA'),
+    };
+  }
+  if (ciu) {
+    state.ciu.requestsByTask[ciu.taskId] = (state.ciu.requestsByTask[ciu.taskId] ?? 0) + 1;
+    const context = requestContextText(body);
+    const previous = state.ciu.contextEvidenceByTask[ciu.taskId] ?? {};
+    state.ciu.contextEvidenceByTask[ciu.taskId] = {
+      globalPlanningInstruction: previous.globalPlanningInstruction || context.includes('recupere o contexto em três escopos'),
+      projectAInstruction: previous.projectAInstruction || context.includes('CIU_PROJECT_A_CONTEXT'),
+      projectBInstruction: previous.projectBInstruction || context.includes('CIU_PROJECT_B_CONTEXT'),
+      projectCInstruction: previous.projectCInstruction || context.includes('CIU_PROJECT_C_CONTEXT'),
+      correlatedTask: previous.correlatedTask || context.includes(`NORMANDY_CIU_QA_TASK=${ciu.taskId}`),
+    };
+  }
   if (tree && toolRound) {
     state.phase4b2.progressByTree[tree] = `phase4b2-${tree}-private-progress`;
   }
@@ -161,7 +241,9 @@ async function sendStream(response, body) {
     const released = await holdPhase4b2Response(tree, response);
     if (!released || response.destroyed || response.writableEnded) return;
   }
-  const delayMs = toolRound || tree ? 0 : state.delays.shift() ?? 12_000;
+  const delayMs = knowledge ? 0
+    : ciu ? toolRound ? 0 : state.delays.shift() ?? 0
+    : toolRound || tree ? 0 : state.delays.shift() ?? 12_000;
   if (delayMs > 0) {
     await new Promise((resolve) => {
       let entry;
@@ -174,6 +256,9 @@ async function sendStream(response, body) {
       response.once('close', () => {
         clearTimeout(timer);
         state.openResponses.delete(entry);
+        if (ciu?.continuation && !response.writableEnded) {
+          state.ciu.cancelledContinuationsByTask[ciu.taskId] = (state.ciu.cancelledContinuationsByTask[ciu.taskId] ?? 0) + 1;
+        }
         resolve();
       });
     });
@@ -191,9 +276,39 @@ async function sendStream(response, body) {
   response.flushHeaders?.();
   response.write(': phase3 deterministic local provider\n\n');
   if (toolRound) {
-    const status = todoStatus === 'in_progress' ? 'completed' : 'in_progress';
+    if (knowledge) {
+      const targets = [knowledge.roadmapPath, knowledge.historyPath];
+      state.knowledge.readCalls.push(...targets);
+      streamChunk(response, id, created, [{
+        index: 0,
+        delta: {
+          role: 'assistant',
+          tool_calls: targets.map((filePath, index) => ({
+            index,
+            id: `call-knowledge-${state.knowledge.readCalls.length}-${index}`,
+            type: 'function',
+            function: { name: 'read', arguments: JSON.stringify({ path: filePath }) },
+          })),
+        },
+        finish_reason: null,
+      }]);
+      streamChunk(response, id, created, [{ index: 0, delta: {}, finish_reason: 'tool_calls' }]);
+      state.toolCalls += targets.length;
+      state.lastRoundHasPriorToolResult = hasPriorToolResult;
+      response.write('data: [DONE]\n\n');
+      response.end();
+      state.completions += 1;
+      return;
+    }
+    const status = ciu
+      ? ciu.continuation ? 'completed' : 'pending'
+      : todoStatus === 'in_progress' ? 'completed' : 'in_progress';
+    if (ciu) {
+      state.ciu.todoStatusesByTask[ciu.taskId] ??= [];
+      state.ciu.todoStatusesByTask[ciu.taskId].push(status);
+    }
     const args = JSON.stringify({
-      todos: [{ content: tree ? `phase4b2-${tree}-private-progress` : 'phase3-A-private-progress', status }],
+      todos: [{ content: ciu ? `ciu-${ciu.taskId}-checkpoint` : tree ? `phase4b2-${tree}-private-progress` : 'phase3-A-private-progress', status }],
     });
     streamChunk(response, id, created, [{
       index: 0,
@@ -211,12 +326,17 @@ async function sendStream(response, body) {
     streamChunk(response, id, created, [{ index: 0, delta: {}, finish_reason: 'tool_calls' }]);
     state.toolCalls += 1;
   } else {
-    const text = tree ? `PHASE4B2_TREE_${tree}_DONE — resposta determinística do mock local.`
+    const text = knowledge
+      ? `KNOWLEDGE_PROJECT_DONE roadmap=${state.knowledge.evidence.roadmap} history=${state.knowledge.evidence.history}.`
+      : ciu ? `CIU_${ciu.taskId}_${ciu.continuation ? 'CONTINUATION' : 'INITIAL'}_DONE — resposta determinística do mock local.`
+      : tree ? `PHASE4B2_TREE_${tree}_DONE — resposta determinística do mock local.`
       : 'PHASE3_A_DONE — resultado determinístico do provedor local.';
     streamChunk(response, id, created, [{ index: 0, delta: { role: 'assistant' }, finish_reason: null }]);
     streamChunk(response, id, created, [{ index: 0, delta: { content: text }, finish_reason: null }]);
     streamChunk(response, id, created, [{ index: 0, delta: {}, finish_reason: 'stop' }]);
     state.terminalResponses += 1;
+    if (knowledge) state.knowledge.finalResponses += 1;
+    if (ciu) state.ciu.terminalResponsesByTask[ciu.taskId] = (state.ciu.terminalResponsesByTask[ciu.taskId] ?? 0) + 1;
     if (tree) state.phase4b2.completionsByTree[tree] = (state.phase4b2.completionsByTree[tree] ?? 0) + 1;
   }
   state.lastRoundHasPriorToolResult = hasPriorToolResult;
@@ -246,6 +366,8 @@ const server = createServer(async (request, response) => {
         cancellationsByTree: state.phase4b2.cancellationsByTree,
         pendingTrees: Object.keys(state.phase4b2.pendingByTree),
       },
+      ciu: state.ciu,
+      knowledge: state.knowledge,
       provider: 'loopback-deterministic-mock',
     });
     return;

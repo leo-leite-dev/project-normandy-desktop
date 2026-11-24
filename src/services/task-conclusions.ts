@@ -1,7 +1,7 @@
 import type { ManualTaskCompletion, OpenCodeRuntimeEvent, SessionActivity, TaskChangeCapture, TaskChangeRecord, TaskConclusion, TaskConclusionOperation, TaskProgressStep } from '../types';
 import { settleTaskProgress, taskProgressFromEvents } from './task-progress';
 
-const outcomes = new Set(['succeeded', 'failed', 'interrupted']);
+const outcomes = new Set(['succeeded', 'failed', 'interrupted', 'cancelled']);
 const visualFilePattern = /\.(?:css|scss|sass|less|styl|html?|vue|svelte|astro|mdx|svg|png|jpe?g|webp|gif|avif|bmp|tiff?|tga|dds|exr|hdr|ktx2?|basis|psd|ase(?:prite)?|woff2?|ttf|otf|qml|xaml|axaml|razor|glb|gltf|obj|fbx|blend|dae|stl|3ds|ply|usd|usdz|abc|mtl|ma|mb|unity|unitypackage|tscn|scn|scene|prefab|rbxlx?|rbxmx?|map|world|level|umap|bvh|anim|anims|vmd|vpd|smd|vta|dmx|anm|xaf|xsm|shader|glsl|vert|frag|hlsl|usf|ush|cginc)$/i;
 const appearanceCodePattern = /\.(?:ts|tsx|js|jsx|mjs|cjs|lua|cs|gd|py|rs|java|kt|swift|c|cc|cpp|h|hh|hpp|go)$/i;
 const appearanceCodeDirectory = /(?:^|\/)(?:app|ui|interface|hud|menus?|components?|pages?|routes?|views?|screens?|widgets?|layouts?|frontend|front-end|presentation|visuals?|appearance|renderers?)(?:\/|$)/i;
@@ -151,14 +151,16 @@ export function taskConclusionStatus(
   manualCompletions: readonly ManualTaskCompletion[] = [],
   hasCompletedOperation = false,
 ): TaskConclusion['status'] {
+  if (outcome === 'cancelled') return 'paused';
   if (progress?.steps.length) {
     const isStepCompleted = (step: TaskProgressStep, index: number) => step.status === 'completed'
       || manualCompletions.some((completion) => completion.stepIndex === index && completion.stepContent === step.content);
     const completedCount = progress.steps.filter(isStepCompleted).length;
+    if (outcome === 'failed' || outcome === 'interrupted') {
+      return completedCount > 0 ? 'partially_completed' : outcome;
+    }
     if (completedCount === progress.steps.length) return 'completed';
-    if (completedCount > 0 && outcome !== 'succeeded') return 'partially_completed';
-    if (outcome === 'failed' || outcome === 'interrupted') return outcome;
-    return 'pending';
+    return outcome === 'succeeded' ? 'incomplete' : 'pending';
   }
   if (outcome === 'succeeded') return 'completed';
   return hasCompletedOperation ? 'partially_completed' : outcome;

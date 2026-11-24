@@ -145,7 +145,7 @@ it('ignora cliques duplicados durante a inicialização e mantém saída do proc
     if (command === 'project_dev_server_status') return failed;
     throw new Error(`unexpected command ${command}`);
   });
-  fireEvent.click(screen.getByRole('button', { name: 'Atualizar Ambiente do Projeto' }));
+  fireEvent.click(screen.getByRole('button', { name: 'Atualizar Servidor / Worktree' }));
   expect(await screen.findByText('[stderr] fixture failure')).toBeTruthy();
   expect(screen.getByText('O script terminou com código 1.')).toBeTruthy();
 });
@@ -209,7 +209,7 @@ it('mantém a URL localhost conectada manualmente diante das atualizações do s
   await waitFor(() => expect(urlField.value).toBe(manual.url));
   expect(projectLocalhostSelectionFor('C:/repo')?.url).toBe(manual.url);
 
-  fireEvent.click(screen.getByRole('button', { name: 'Atualizar Ambiente do Projeto' }));
+  fireEvent.click(screen.getByRole('button', { name: 'Atualizar Servidor / Worktree' }));
   await waitFor(() => expect(invokeMock).toHaveBeenCalledWith('project_dev_server_status', {
     directory: 'C:/repo', excludeUrl: window.location.origin,
   }));

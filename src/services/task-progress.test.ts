@@ -106,7 +106,7 @@ describe('progresso estruturado por sessão', () => {
     }, sessionKey, 20_000);
     expect(continued[sessionKey]?.steps.map((step) => step.status)).toEqual(['completed', 'pending']);
     const continuedAccepted = acceptTaskProgressRequest(continued, sessionKey, 'user_turn_2', 20_100, 'opencode_user_message');
-    expect(continuedAccepted[sessionKey]).toMatchObject({ taskStartedAt: 10_250, requestStartedAt: 20_100, continuation: true });
+    expect(continuedAccepted[sessionKey]).toMatchObject({ taskStartedAt: 10_250, requestStartedAt: 20_100, continuation: true, taskId: 'user_turn_1' });
     expect(continuedAccepted[sessionKey]?.steps.map((step) => step.status)).toEqual(['completed', 'pending']);
 
     const history = [
@@ -136,6 +136,7 @@ describe('progresso estruturado por sessão', () => {
       ] }),
     ];
     const restored = taskProgressContinuationFromHistory(history, events, sessionId, 'user_continue', 'CONTINUE');
+    expect(restored?.taskId).toBe('user_task');
     expect(restored?.steps.map((step) => [step.content, step.status])).toEqual([
       ['Implementar', 'executing'], ['Validar', 'pending'], ['Inspecionar', 'completed'],
     ]);

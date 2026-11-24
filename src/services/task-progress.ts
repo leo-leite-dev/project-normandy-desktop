@@ -54,6 +54,7 @@ export function acceptTaskProgressRequest(
       requestStartedAtSource: source,
       taskStartedAt,
       taskStartedAtSource,
+      taskId: continuingTask ? progress.taskId ?? progress.requestId ?? requestId : progress.taskId ?? requestId,
       activeStepStartedAt: {},
       durationSamplesMs: continuingTask ? progress.durationSamplesMs?.slice(-32) ?? [] : [],
       lastActivityAt: requestStartedAt,
@@ -225,17 +226,17 @@ export function taskProgressOutcomeFromHistory(
   messages: readonly unknown[],
   sessionId: string,
   requestId: string,
-): 'succeeded' | 'failed' | 'interrupted' | undefined {
+): 'succeeded' | 'failed' | 'interrupted' | 'cancelled' | undefined {
   for (const entry of messages) {
     if (!isRecord(entry) || !isRecord(entry.info) || entry.info.role !== 'idle' || entry.info.sessionID !== sessionId) continue;
-    if (entry.info.outcome !== 'succeeded' && entry.info.outcome !== 'failed' && entry.info.outcome !== 'interrupted') continue;
+    if (entry.info.outcome !== 'succeeded' && entry.info.outcome !== 'failed' && entry.info.outcome !== 'interrupted' && entry.info.outcome !== 'cancelled') continue;
     const requestIds = Array.isArray(entry.info.requestIDs)
       ? entry.info.requestIDs.filter((id): id is string => typeof id === 'string')
       : [];
     const parentId = typeof entry.info.parentID === 'string' ? entry.info.parentID : undefined;
     if (!requestIds.includes(requestId) && parentId !== requestId) continue;
     const outcome = entry.info.outcome;
-    if (outcome === 'succeeded' || outcome === 'failed' || outcome === 'interrupted') return outcome;
+    if (outcome === 'succeeded' || outcome === 'failed' || outcome === 'interrupted' || outcome === 'cancelled') return outcome;
   }
   return undefined;
 }
@@ -247,7 +248,7 @@ export function taskProgressTerminalTimestampFromHistory(
 ): number | undefined {
   for (const entry of messages) {
     if (!isRecord(entry) || !isRecord(entry.info) || entry.info.role !== 'idle' || entry.info.sessionID !== sessionId) continue;
-    if (entry.info.outcome !== 'succeeded' && entry.info.outcome !== 'failed' && entry.info.outcome !== 'interrupted') continue;
+    if (entry.info.outcome !== 'succeeded' && entry.info.outcome !== 'failed' && entry.info.outcome !== 'interrupted' && entry.info.outcome !== 'cancelled') continue;
     const requestIds = Array.isArray(entry.info.requestIDs)
       ? entry.info.requestIDs.filter((id): id is string => typeof id === 'string')
       : [];
@@ -277,6 +278,7 @@ export function taskProgressFromEvents(
       requestStartedAt: since,
       requestStartedAtSource: requestId ? 'opencode_user_message' : 'unknown',
       ...(requestId ? { taskStartedAtSource: 'opencode_history' as const, requestId } : {}),
+      ...(requestId ? { taskId: requestId } : {}),
       activeStepStartedAt: {},
       lastActivityAt: null,
       diagnostics: { received: 0, applied: 0, discarded: 0 },
@@ -343,7 +345,11 @@ export function taskProgressContinuationFromHistory(
     if (turn.source && accumulated) turn.steps = preserveConfirmedSteps(accumulated.steps, turn.steps);
     if (turn.source) accumulated = turn;
   }
-  if (accumulated) accumulated.requestId = requestId;
+  if (accumulated) {
+    accumulated.requestId = requestId;
+    const firstUser = users[firstIndex];
+    if (firstUser && isRecord(firstUser.info) && typeof firstUser.info.id === 'string') accumulated.taskId = firstUser.info.id;
+  }
   return accumulated;
 }
 

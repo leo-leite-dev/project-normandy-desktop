@@ -1,9 +1,10 @@
-import { Check, Circle, CircleDashed, CircleX, LoaderCircle, ListTodo } from 'lucide-react';
-import { useContext } from 'react';
+import { Check, ChevronDown, Circle, CircleDashed, CircleX, LoaderCircle, ListTodo } from 'lucide-react';
+import { useContext, useState } from 'react';
 import type { ConnectionState, SessionExecutionStatus, TaskProgressSnapshot, TaskProgressStatus } from '../types';
 import { executionStatusLabel } from '../services/opencode-events';
 import { ActivityTaskLabelContext } from './ActivityPanel';
-import { ExecutionPresentationContext } from './WorkspaceSectionContext';
+import { ExecutionPresentationContext, WorkspaceSectionContext } from './WorkspaceSectionContext';
+import { MAX_AUTOMATIC_CONTINUATION_TURNS, readTaskContinuationAuthorization, TASK_CONTINUATION_AUTHORIZATION_EVENT, taskContinuationBlocked, type TaskContinuationScope } from '../services/task-continuation';
 
 interface Props {
   progress: TaskProgressSnapshot;
@@ -32,16 +33,40 @@ function stepIcon(status: TaskProgressStatus) {
 }
 
 export function TaskProgressPanel({ progress, executionStatus, sessionId, connection, taskLabel }: Props) {
+  const [collapsed, setCollapsed] = useState(false);
   const contextualTaskLabel = useContext(ActivityTaskLabelContext);
   const executionPresentation = useContext(ExecutionPresentationContext);
+  const workspaceSection = useContext(WorkspaceSectionContext);
+  const [, setAuthorizationRevision] = useState(0);
   const displayedStatus = executionPresentation.status ?? executionStatus;
   const completed = progress.steps.filter((step) => step.status === 'completed').length;
   const percentage = progress.steps.length > 0 ? Math.round(completed / progress.steps.length * 100) : null;
   const sourceLabel = progress.source === 'todowrite' || progress.source === 'todowrite_draft'
     ? 'Checklist reportada pelo OpenCode'
-    : progress.source === 'message' ? 'Plano extraído da solicitação'
+      : progress.source === 'message' ? 'Plano extraído da solicitação'
       : progress.source === 'combined' ? 'Plano reconciliado com eventos OpenCode'
         : progress.source === 'generic' ? 'Acompanhamento da execução' : null;
+  const taskId = progress.taskId ?? progress.requestId;
+  const workspace = workspaceSection?.workspaceContext;
+  const continuationScope: TaskContinuationScope | null = taskId && sessionId && workspace
+    ? { instance: workspace.instance, projectId: workspace.projectId, worktreeId: workspace.worktreeId, sessionId, taskId }
+    : null;
+  const continuationAuthorization = continuationScope ? readTaskContinuationAuthorization(continuationScope) : null;
+  const taskIncomplete = progress.steps.some((step) => step.status !== 'completed'
+    || Boolean(step.subtasks?.some((subtask) => subtask.status !== 'completed')));
+  const continuationBlocked = taskContinuationBlocked(progress.steps)
+    || Boolean(progress.terminalOutcome && !['succeeded', 'failed'].includes(progress.terminalOutcome));
+  const displayedStatusLabel = displayedStatus === 'completed' && taskIncomplete
+    ? 'Turno concluído · tarefa incompleta'
+    : executionStatusLabel(displayedStatus);
+
+  function toggleAutomaticContinuation(): void {
+    if (!continuationScope || !taskId || !sessionId) return;
+    window.dispatchEvent(new CustomEvent(TASK_CONTINUATION_AUTHORIZATION_EVENT, {
+      detail: { sessionId, taskId, enabled: continuationAuthorization === null },
+    }));
+    setAuthorizationRevision((revision) => revision + 1);
+  }
 
   return <section className="panel task-progress-panel" aria-label="Tarefas">
     <header className="task-progress-panel__header">
@@ -49,9 +74,11 @@ export function TaskProgressPanel({ progress, executionStatus, sessionId, connec
       <span className={`task-progress-panel__state task-progress-panel__state--${displayedStatus}`} role="status">
         {displayedStatus === 'running' || displayedStatus === 'running_tool' || displayedStatus === 'testing' || displayedStatus === 'processing'
           ? <LoaderCircle size={11} className="spin" /> : <i />}
-        {connection === 'connected' ? executionStatusLabel(displayedStatus) : 'OpenCode desconectado'}
+        {connection === 'connected' ? displayedStatusLabel : 'OpenCode desconectado'}
       </span>
+      <button type="button" className="panel-collapse-button" aria-expanded={!collapsed} aria-label={collapsed ? 'Expandir Tasks' : 'Minimizar Tasks'} onClick={() => setCollapsed((value) => !value)}><ChevronDown size={14} /></button>
     </header>
+    {!collapsed && <>
     {percentage !== null && <div className="task-progress-panel__progress">
       <div><span>{sourceLabel ?? 'Progresso observado'}</span><strong>{completed}/{progress.steps.length} · {percentage}%</strong></div>
       <div className="task-progress-panel__meter" role="progressbar" aria-label="Progresso das tarefas" aria-valuemin={0} aria-valuemax={100} aria-valuenow={percentage}><span style={{ width: `${percentage}%` }} /></div>
@@ -69,5 +96,17 @@ export function TaskProgressPanel({ progress, executionStatus, sessionId, connec
           </li>)}</ol>}
     </div>
     {progress.updatedAt && <footer className="task-progress-panel__footer">Atualizado {new Date(progress.updatedAt).toLocaleTimeString('pt-BR', { hour: '2-digit', minute: '2-digit' })} · estado derivado de eventos/histórico OpenCode</footer>}
+    {progress.steps.length > 0 && taskIncomplete && <div className="task-progress-panel__continuation">
+      <p>{continuationBlocked
+        ? 'Continuação automática bloqueada: a etapa está interrompida, cancelada, não confirmada ou ainda em execução. O checkpoint permanece disponível.'
+        : continuationAuthorization
+          ? `Continuação automática autorizada · ${Math.max(0, continuationAuthorization.maxTurns - continuationAuthorization.terminalRequestIds.length)} de ${MAX_AUTOMATIC_CONTINUATION_TURNS} turnos restantes.`
+          : 'A tarefa está incompleta. Autorize até três continuações automáticas para esta sessão e worktree.'}</p>
+      {continuationScope && (continuationAuthorization || !continuationBlocked)
+        && <button type="button" className="secondary-button" onClick={toggleAutomaticContinuation}>
+          {continuationAuthorization ? 'Desativar continuação automática' : 'Autorizar até 3 continuações'}
+        </button>}
+    </div>}
+    </>}
   </section>;
 }

@@ -82,3 +82,5 @@ Desktop.ini
 screenshots/
 .normandy/screenshots/*
 !.normandy/screenshots/.gitignore
+
+/src-tauri/src-tauri/target/

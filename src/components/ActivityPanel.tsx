@@ -182,10 +182,12 @@ function connectionLabel(connection: ConnectionState): string {
 
 const conclusionStatusLabel: Record<TaskConclusionStatus, string> = {
   completed: 'Concluída',
+  incomplete: 'Incompleta',
   pending: 'Pendente',
   partially_completed: 'Parcialmente concluída',
   failed: 'Falhou',
   interrupted: 'Interrompida',
+  paused: 'Pausada',
 };
 
 function conclusionTime(timestamp: number): string {

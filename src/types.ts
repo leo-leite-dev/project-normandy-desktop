@@ -1024,6 +1024,8 @@ export interface TaskProgressSubtask {
 export interface TaskProgressSnapshot {
   steps: TaskProgressStep[];
   since: number;
+  /** Stable ID for a multi-turn task; differs from the latest RequestId after continuation. */
+  taskId?: string;
   updatedAt: number | null;
   taskProgressUpdatedAt?: number | null;
   terminalUpdatedAt?: number | null;
@@ -1081,7 +1083,7 @@ export interface ActivityDismissal {
   dismissedAt: number;
 }
 
-export type TaskConclusionStatus = 'completed' | 'pending' | 'partially_completed' | 'failed' | 'interrupted';
+export type TaskConclusionStatus = 'completed' | 'incomplete' | 'pending' | 'partially_completed' | 'failed' | 'interrupted' | 'paused';
 
 export interface TaskConclusionOperation {
   id: string;
@@ -1103,7 +1105,7 @@ export interface TaskConclusion {
   requestIds: string[];
   timestamp: number;
   status: TaskConclusionStatus;
-  outcome: 'succeeded' | 'failed' | 'interrupted';
+  outcome: 'succeeded' | 'failed' | 'interrupted' | 'cancelled';
   title: string;
   responseMessageId?: string;
   responseOriginal: string;
