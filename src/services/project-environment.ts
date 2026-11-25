@@ -367,7 +367,7 @@ function parsePreviewImageData(value: unknown, mime: ProjectPreviewImage['mime']
 
 function parseServerInfo(value: unknown): ProjectDevServerInfo {
   const item = record(value);
-  const allowedStates = new Set<ProjectDevServerInfo['state']>(['stopped', 'starting', 'running', 'failed', 'connected']);
+  const allowedStates = new Set<ProjectDevServerInfo['state']>(['stopped', 'starting', 'running', 'failed', 'connected', 'unavailable', 'unassociated', 'ambiguous']);
   const state = item?.['state'];
   const url = item?.['url'];
   const worktreePath = item?.['worktreePath'];

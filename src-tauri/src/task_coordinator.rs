@@ -3,8 +3,8 @@ use std::collections::HashMap;
 use std::sync::{Arc, Mutex};
 use std::time::{SystemTime, UNIX_EPOCH};
 
-const DEFAULT_MAX_CONCURRENT_OPERATIONS: usize = 2;
-const MAX_SUPPORTED_CONCURRENT_OPERATIONS: usize = 2;
+const DEFAULT_MAX_CONCURRENT_OPERATIONS: usize = 6;
+const MAX_SUPPORTED_CONCURRENT_OPERATIONS: usize = 6;
 
 #[derive(Debug, Clone, Copy, Serialize, Deserialize, PartialEq, Eq)]
 #[serde(rename_all = "snake_case")]
@@ -563,6 +563,30 @@ mod tests {
             variant: None,
             agent_id: None,
         }
+    }
+
+    #[test]
+    fn supports_six_isolated_worktrees_and_rejects_a_seventh_active_operation() {
+        let coordinator = TaskCoordinator::with_max_concurrent_operations(6);
+        for index in 0..6 {
+            let mut input = operation(&format!("operation-{index}"));
+            input.project_id = Some(format!("project-{index}"));
+            input.worktree_id = Some(format!("worktree-{index}"));
+            input.session_id = Some(format!("ses-{index}"));
+            input.directory = format!("C:\\projects\\{index}");
+            coordinator.begin(input).unwrap();
+        }
+        assert_eq!(coordinator.snapshot().unwrap().active_operations.len(), 6);
+
+        let mut seventh = operation("operation-6");
+        seventh.project_id = Some("project-6".into());
+        seventh.worktree_id = Some("worktree-6".into());
+        seventh.session_id = Some("ses-6".into());
+        seventh.directory = "C:\\projects\\6".into();
+        assert!(coordinator
+            .begin(seventh)
+            .unwrap_err()
+            .contains("limite de 6"));
     }
 
     #[test]

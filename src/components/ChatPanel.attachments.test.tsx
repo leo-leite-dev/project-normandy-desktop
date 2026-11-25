@@ -1,5 +1,6 @@
 // @vitest-environment jsdom
 import { act, cleanup, fireEvent, render, screen, waitFor, within } from '@testing-library/react';
+import { useState } from 'react';
 import { afterEach, beforeEach, describe, expect, it, vi } from 'vitest';
 const { invokeMock, isTauriMock } = vi.hoisted(() => ({ invokeMock: vi.fn(), isTauriMock: vi.fn(() => true) }));
 vi.mock('@tauri-apps/api/core', () => ({ invoke: invokeMock, isTauri: isTauriMock }));
@@ -8,7 +9,7 @@ import { PROJECT_ASSET_PATH_USE_EVENT, projectAssetScopeKey } from '../services/
 import type { Provider } from '../services/opencode';
 import { CONTINUATION_PROMPT } from '../services/opencode-events';
 import { workspaceStateStore } from '../services/workspace-state';
-import type { ChatAttachment } from '../types';
+import type { ChatAttachment, ChatMessage } from '../types';
 
 const providers: Provider[] = [{ id: 'vision-provider', name: 'Vision', models: {
   'vision-model': { id: 'vision-model', capabilities: { input: { image: true, text: true } } },
@@ -159,12 +160,72 @@ describe('anexos e comparação visual', () => {
     dispatchPointerEvent('pointerup', 160);
   });
 
-  it('mantém a comparação visual disponível ao lado do anexo simples', () => {
+  it('preserva a posição durante streaming fora do final e só rola ao fim quando solicitado ou ao enviar', async () => {
+    const initialMessages: ChatMessage[] = Array.from({ length: 12 }, (_, index) => ({
+      id: `scroll-${index}`, role: 'assistant', text: `Mensagem histórica ${index}`, time: '10:00',
+    }));
+    let appendExternalMessage: ((message: ChatMessage) => void) | null = null;
+    const onSend = vi.fn(async (text: string, _attachments: ChatAttachment[], onSubmitted?: () => void) => {
+      appendExternalMessage?.({ id: 'sent-from-composer', role: 'user', text, time: '10:01' });
+      onSubmitted?.();
+      return true;
+    });
+    function Harness() {
+      const [messages, setMessages] = useState(initialMessages);
+      appendExternalMessage = (message) => setMessages((current) => [...current, message]);
+      return <ChatPanel {...baseProps} messages={messages} onSend={onSend} />;
+    }
+
+    const view = render(<Harness />);
+    const history = view.container.querySelector<HTMLElement>('.chat__messages')!;
+    Object.defineProperties(history, {
+      clientHeight: { configurable: true, value: 300 },
+      scrollHeight: { configurable: true, value: 1_000 },
+      scrollTop: { configurable: true, writable: true, value: 700 },
+      scrollTo: { configurable: true, value: vi.fn((options: ScrollToOptions) => { history.scrollTop = Math.min(options.top ?? 0, 700); }) },
+    });
+    const scrollTo = history.scrollTo as unknown as ReturnType<typeof vi.fn>;
+    scrollTo.mockClear();
+
+    history.scrollTop = 680;
+    fireEvent.scroll(history);
+    act(() => appendExternalMessage?.({ id: 'stream-near-bottom', role: 'assistant', text: 'Continuação do streaming', time: '10:00', streaming: true }));
+    expect(scrollTo).toHaveBeenCalled();
+
+    scrollTo.mockClear();
+    history.scrollTop = 100;
+    fireEvent.scroll(history);
+    act(() => appendExternalMessage?.({ id: 'stream-while-reading', role: 'assistant', text: 'Novo delta enquanto leio o histórico', time: '10:00', streaming: true }));
+    expect(scrollTo).not.toHaveBeenCalled();
+    expect(screen.getByRole('button', { name: 'Voltar ao final da conversa' })).toBeTruthy();
+
+    fireEvent.click(screen.getByRole('button', { name: 'Voltar ao final da conversa' }));
+    expect(scrollTo).toHaveBeenCalled();
+    expect(screen.queryByRole('button', { name: 'Voltar ao final da conversa' })).toBeNull();
+
+    history.scrollTop = 100;
+    fireEvent.scroll(history);
+    scrollTo.mockClear();
+    fireEvent.change(screen.getByRole('textbox', { name: 'Mensagem' }), { target: { value: 'Envio novo' } });
+    fireEvent.click(screen.getByRole('button', { name: 'Enviar mensagem' }));
+    await waitFor(() => expect(scrollTo).toHaveBeenCalled());
+  });
+
+  it('usa clipe dentro do campo para adicionar anexos e mantém Comparar visual no modo próprio', async () => {
     const view = render(<ChatPanel {...baseProps} />);
-    expect(screen.getByRole('button', { name: /Anexo simples/ })).toBeTruthy();
+    const fileInput = screen.getByLabelText('Selecionar anexos') as HTMLInputElement;
+    const openFilePicker = vi.spyOn(fileInput, 'click');
+    const clipButton = screen.getByRole('button', { name: 'Adicionar anexo' });
+    expect(clipButton.classList.contains('composer__attachment-button')).toBe(true);
+    expect(clipButton.closest('.composer__input')).toBeTruthy();
+    expect(screen.queryByRole('button', { name: /Anexo simples/ })).toBeNull();
+    fireEvent.click(clipButton);
+    expect(openFilePicker).toHaveBeenCalledOnce();
+    fireEvent.change(fileInput, { target: { files: [pngFile('clip.png')] } });
+    expect(await screen.findByText('clip.png')).toBeTruthy();
     expect(screen.queryByRole('button', { name: /Comparar visual/ })).toBeNull();
     view.rerender(<ChatPanel {...baseProps} workMode="visual_analysis" />);
-    expect(screen.queryByRole('button', { name: /Anexo simples/ })).toBeNull();
+    expect(screen.queryByRole('button', { name: 'Adicionar anexo' })).toBeNull();
     fireEvent.click(screen.getByRole('button', { name: /Comparar visual/ }));
     expect(screen.getByText('ATUAL')).toBeTruthy();
     expect(screen.getByText('Como está hoje')).toBeTruthy();
@@ -240,10 +301,10 @@ describe('anexos e comparação visual', () => {
 
     expect(screen.queryByRole('button', { name: 'Consultar análises locais salvas' })).toBeNull();
     expect(screen.queryByRole('button', { name: /Comparar visual/ })).toBeNull();
-    expect(screen.getByRole('button', { name: /Anexo simples/ })).toBeTruthy();
+    expect(screen.getByRole('button', { name: 'Adicionar anexo' })).toBeTruthy();
 
     view.rerender(<ChatPanel {...props} workMode="visual_analysis" />);
-    expect(screen.queryByRole('button', { name: /Anexo simples/ })).toBeNull();
+    expect(screen.queryByRole('button', { name: 'Adicionar anexo' })).toBeNull();
     expect(screen.queryByRole('button', { name: 'Consultar análises locais salvas' })).toBeNull();
     expect(screen.getByRole('button', { name: 'Consultar histórico de análises visuais' })).toBeTruthy();
     fireEvent.click(screen.getByRole('button', { name: 'Consultar histórico de análises visuais' }));
@@ -268,7 +329,7 @@ describe('anexos e comparação visual', () => {
     expect(await screen.findByText('geral.png')).toBeTruthy();
 
     view.rerender(<ChatPanel {...props} workMode="visual_analysis" />);
-    expect(screen.queryByRole('button', { name: /Anexo simples/ })).toBeNull();
+    expect(screen.queryByRole('button', { name: 'Adicionar anexo' })).toBeNull();
     expect(screen.queryByText('geral.png')).toBeNull();
     fireEvent.click(screen.getByRole('button', { name: /Comparar visual/ }));
     fireEvent.change(screen.getByLabelText('Selecionar imagem ATUAL'), { target: { files: [pngFile('atual-dois.png')] } });
@@ -312,7 +373,7 @@ describe('anexos e comparação visual', () => {
     });
     const onSend = vi.fn().mockResolvedValue(true);
     render(<ChatPanel {...baseProps} workMode="visual" assetDirectory="C:/work/site" onSend={onSend} />);
-    expect(screen.queryByRole('button', { name: /Anexo simples/ })).toBeNull();
+    expect(screen.queryByRole('button', { name: 'Adicionar anexo' })).toBeNull();
     expect(screen.queryByRole('button', { name: /Comparar visual/ })).toBeNull();
     expect(screen.queryByRole('button', { name: 'Consultar histórico de análises visuais' })).toBeNull();
     expect(screen.getByText('OBJETIVO')).toBeTruthy();
@@ -791,7 +852,7 @@ describe('anexos e comparação visual', () => {
     expect(renderedResult.getByText('DOM · <section>#account-summary.account-summary')).toBeTruthy();
     expect(renderedResult.getByText(/Sobreposição com a caixa Atual.*82.0%/)).toBeTruthy();
     expect(renderedResult.getByText(/Estilo computado: flex · absolute/)).toBeTruthy();
-    expect(invokeMock).toHaveBeenCalledWith('project_dev_server_status', { directory });
+    expect(invokeMock).toHaveBeenCalledWith('project_dev_server_status', { directory, excludeUrl: null });
     expect(invokeMock).toHaveBeenCalledWith('project_visual_code_associations_rendered', {
       projectId, worktreeId, sessionId, analysisId: expect.stringMatching(/^visual-/), directory, route: '/dashboard',
     });
@@ -912,13 +973,24 @@ describe('anexos e comparação visual', () => {
   it('seleciona um anexo simples, exibe nome/tamanho e inclui-o na mensagem enviada', async () => {
     const onSend = vi.fn().mockResolvedValue(true);
     render(<ChatPanel {...baseProps} onSend={onSend} />);
-    fireEvent.change(screen.getByLabelText('Selecionar anexos'), { target: { files: [pngFile('tela-atual.png')] } });
+    fireEvent.change(screen.getByLabelText('Selecionar anexos'), { target: { files: [pngFile('tela-atual.png'), pngFile('detalhe.png', 2)] } });
     await waitFor(() => expect(screen.getByText('tela-atual.png')).toBeTruthy());
+    expect(screen.getByText('detalhe.png')).toBeTruthy();
+    const thumbnails = [...document.querySelectorAll('.composer__attachments .attachment-card__info span')];
+    expect(thumbnails.map((item) => item.textContent)).toEqual(['tela-atual.png', 'detalhe.png']);
+    fireEvent.click(screen.getByRole('button', { name: 'Mover detalhe.png para a esquerda' }));
+    expect([...document.querySelectorAll('.composer__attachments .attachment-card__info span')].map((item) => item.textContent)).toEqual(['detalhe.png', 'tela-atual.png']);
+    fireEvent.click(screen.getByRole('button', { name: 'Ampliar detalhe.png' }));
+    expect(screen.getByRole('dialog', { name: 'Visualização de detalhe.png' })).toBeTruthy();
+    fireEvent.click(screen.getByRole('button', { name: 'Fechar visualização' }));
+    fireEvent.click(screen.getByRole('button', { name: 'Remover detalhe.png' }));
+    expect(screen.queryByText('detalhe.png')).toBeNull();
     fireEvent.change(screen.getByLabelText('Mensagem'), { target: { value: 'Analise esta tela' } });
     fireEvent.click(screen.getByRole('button', { name: 'Enviar mensagem' }));
     await waitFor(() => expect(onSend).toHaveBeenCalledOnce());
     const [text, attachments] = onSend.mock.calls[0] as [string, Array<{ filename: string; dataUrl: string; role: string | null; usage?: string }>];
     expect(text).toBe('Analise esta tela');
+    expect(attachments).toHaveLength(1);
     expect(attachments[0]?.filename).toBe('tela-atual.png');
     expect(attachments[0]?.dataUrl.startsWith('data:image/png;base64,')).toBe(true);
     expect(attachments[0]?.role).toBeNull();

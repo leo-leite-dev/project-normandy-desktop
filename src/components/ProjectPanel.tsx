@@ -1,5 +1,5 @@
 import { useCallback, useContext, useEffect, useMemo, useState } from 'react';
-import { Ellipsis, FileText, Folder, FolderOpen, Plus, ScanEye, Search } from 'lucide-react';
+import { ChevronDown, Ellipsis, FileText, Folder, FolderOpen, Plus, ScanEye, Search } from 'lucide-react';
 import type { OpenCodeSession, OpenCodeSessionDisplayState } from '../types';
 import type { InstructionContextStatus } from '../types';
 import { InstructionStatusIndicator } from './InstructionStatusIndicator';
@@ -56,6 +56,8 @@ export function ProjectPanel({ view: requestedView, project, sessions, activeSes
   const [showHidden, setShowHidden] = useState(false);
   const [query, setQuery] = useState('');
   const [openMenu, setOpenMenu] = useState<string | null>(null);
+  const [contextCollapsed, setContextCollapsed] = useState(false);
+  const [previewsCollapsed, setPreviewsCollapsed] = useState(false);
   const [busySession, setBusySession] = useState<string | null>(null);
   const [actionError, setActionError] = useState<string | null>(null);
   useEffect(() => { setAssetDirectory(''); setAssetDirectoryFor(''); }, [project]);
@@ -116,11 +118,13 @@ export function ProjectPanel({ view: requestedView, project, sessions, activeSes
   }
 
   return (
+    <>
     <section className={`panel project-panel project-panel--${view}`}>
+      {view === 'context' && <header className="project-panel__drawer-heading"><strong>Servidor / Worktree</strong><button type="button" className="panel-collapse-button" aria-expanded={!contextCollapsed} aria-label={contextCollapsed ? 'Expandir gaveta Servidor / Worktree' : 'Minimizar gaveta Servidor / Worktree'} onClick={() => setContextCollapsed((value) => !value)}><ChevronDown size={14} /></button></header>}
+      {(!contextCollapsed || view !== 'context') && <div className={view === 'context' ? 'project-panel__drawer-content' : undefined}>
       {view !== 'context' && view !== 'models3d' && <div className="panel-heading"><div><span className="eyebrow">{personal ? 'ESPAÇO PESSOAL' : view === 'assets' ? 'BIBLIOTECA' : view === 'sessions' ? 'HISTÓRICO' : view === 'mirror' ? 'PERFIL PESSOAL' : view === 'settings' ? 'PREFERÊNCIAS LOCAIS' : 'CONTEXTO'}</span><h2><FolderOpen size={16} /> {personal ? 'Conversa livre' : view === 'assets' ? 'Assets do Projeto' : view === 'sessions' ? 'Sessões' : view === 'mirror' ? 'Espelho Vivo' : view === 'settings' ? 'Configurações' : 'Projeto'}</h2></div>{showProject && <button className="icon-button" onClick={onPick} disabled={!nativeAvailable} title="Selecionar pasta do projeto" aria-label="Selecionar projeto"><Plus size={17} /></button>}{showSessions && <button className="icon-button" onClick={personal ? onNewSession : onPick} disabled={!nativeAvailable} title={personal ? 'Criar nova sessão pessoal' : 'Selecionar pasta do projeto'} aria-label={personal ? 'Criar nova sessão pessoal' : 'Selecionar projeto'}><Plus size={17} /></button>}</div>}
       {view === 'context' && (personal || !project) && <div className="project-panel__context"><span className="eyebrow">{personal ? 'PERFIL PESSOAL' : 'PROJETO ATIVO'}</span><strong title={project}>{personal ? 'Conversa livre' : project || 'Nenhum projeto selecionado'}</strong>{!personal && <button type="button" className="secondary-button" disabled={!nativeAvailable} onClick={onPick}>Abrir ou trocar projeto</button>}</div>}
       {showEnvironment && <ProjectEnvironmentSection activeDirectory={personal ? '' : project} nativeAvailable={nativeAvailable} compact={view === 'context'} finishStageBlocked={finishStageBlocked || sessions.some((session) => isSessionRunning(session.id))} onRepositoryRootChanged={receiveRepositoryRoot} />}
-      {view === 'context' && <ProjectPreviewsGallery directory={personal ? '' : project} nativeAvailable={nativeAvailable} personal={personal} />}
       {view === 'mirror' && workspaceContext && <MirrorWorkspace mirror={workspaceContext.mirror} portraitUrl={workspaceContext.portraitUrl} loading={workspaceContext.mirrorLoading} error={workspaceContext.mirrorError} personalConnection={workspaceContext.personalConnection} onRefresh={workspaceContext.refreshMirror} onOpenControls={workspaceContext.openMirrorControls} />}
       {view === 'settings' && <div className="project-panel__context"><span className="eyebrow">CONFIGURAÇÕES LOCAIS</span><strong>OpenCode e preferências do Normandy</strong><p>Provedores, modelos, contas e planejamento são configurados pelo OpenCode e pelos controles existentes.</p></div>}
       {view === 'models3d' && <Studio3DLibraryPanel activeProjectDirectory={personal ? '' : project} nativeAvailable={nativeAvailable} />}
@@ -145,7 +149,7 @@ export function ProjectPanel({ view: requestedView, project, sessions, activeSes
         const state = getSessionDisplayStatus(session.id);
         const mutationLocked = isSessionRunning(session.id) || busySession === session.id;
         const stateLabel: Record<OpenCodeSessionDisplayState, string> = {
-          preparing: 'Preparando envio', checking_session: 'Verificando sessão',
+          queued: 'Na fila', preparing: 'Preparando envio', checking_session: 'Verificando sessão',
           running: 'Em execução', waiting_model: 'Aguardando modelo', running_tool: 'Executando ferramenta',
            testing: 'Executando teste', awaiting_authorization: 'Aguardando permissão', awaiting_input: 'Aguardando resposta', processing: 'Processando resultados',
           cancelling: 'Solicitando interrupção', reconnecting: 'Reconectando', completed: 'Última tarefa concluída',
@@ -157,6 +161,12 @@ export function ProjectPanel({ view: requestedView, project, sessions, activeSes
       {actionError && <p className="inline-error" role="alert">{actionError}</p>}
       <p className="project-note">{personal ? 'As sessões ficam no perfil OpenCode pessoal, separado dos projetos.' : 'As sessões são consultadas no servidor OpenCode selecionado. Nenhum conteúdo fictício é exibido.'}</p>
       </>}
+      </div>}
     </section>
+    {view === 'context' && <section className={`panel project-previews-drawer${previewsCollapsed ? ' project-previews-drawer--collapsed' : ''}`} aria-label="Previews / Screenshots">
+      <header className="project-panel__drawer-heading"><strong>Previews / Screenshots</strong><button type="button" className="panel-collapse-button" aria-expanded={!previewsCollapsed} aria-label={previewsCollapsed ? 'Expandir gaveta Previews / Screenshots' : 'Minimizar gaveta Previews / Screenshots'} onClick={() => setPreviewsCollapsed((value) => !value)}><ChevronDown size={14} /></button></header>
+      {!previewsCollapsed && <ProjectPreviewsGallery directory={personal ? '' : project} nativeAvailable={nativeAvailable} personal={personal} />}
+    </section>}
+    </>
   );
 }

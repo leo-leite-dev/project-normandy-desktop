@@ -23,7 +23,7 @@ function idleEvent(overrides: Partial<OpenCodeRuntimeEvent> = {}): OpenCodeRunti
 beforeEach(() => workspaceStateStore.reset());
 
 describe('TaskCoordinator', () => {
-  it('honors a configured limit of one without changing the default two-slot limit', () => {
+  it('honors a configured limit of one without changing the default six-slot limit', () => {
     const coordinator = new TaskCoordinator(1);
     coordinator.begin(workspaceA, operation('operation-a', 'session-a'));
     expect(() => coordinator.begin(workspaceB, operation('operation-b', 'session-b'))).toThrow(/limite de 1/);
@@ -39,8 +39,8 @@ describe('TaskCoordinator', () => {
     expect(coordinator.getOperation(workspaceB, 'operation-b')?.sessionId).toBe('session-shared');
   });
 
-  it('allows two isolated operations and requires every active watcher before navigation', () => {
-    const coordinator = new TaskCoordinator();
+  it('enforces an explicit two-operation limit and requires every active watcher before navigation', () => {
+    const coordinator = new TaskCoordinator(2);
     const first = coordinator.begin(workspaceA, operation('operation-a', 'session-a'));
     const second = coordinator.begin(workspaceB, operation('operation-b', 'session-b'));
     expect(first).toMatchObject({ projectId: 'project-a', worktreeId: 'tree-a', instanceId: coordinator.instanceId, monitoringReady: false });
@@ -57,6 +57,31 @@ describe('TaskCoordinator', () => {
     expect(coordinator.protectsWatcher(workspaceA, 'session-a')).toBe(true);
     expect(coordinator.protectsWatcher(workspaceB, 'session-a')).toBe(false);
     expect(coordinator.projectStatuses(['project-a', 'project-b'])).toEqual({ 'project-a': 'running', 'project-b': 'running' });
+  });
+
+  it('queues a seventh operation and grants capacity automatically when one task finishes', async () => {
+    const coordinator = new TaskCoordinator();
+    const contexts: WorkspaceContext[] = Array.from({ length: 7 }, (_, index) => ({
+      instance: 'project', projectId: `project-${index}`, worktreeId: `tree-${index}`, directory: `C:\\Projects\\${index}`,
+    }));
+    const releases: Array<() => void> = [];
+    for (let index = 0; index < 6; index += 1) {
+      releases.push(await coordinator.acquireCapacity(`operation-${index}`));
+      coordinator.begin(contexts[index]!, operation(`operation-${index}`, `session-${index}`));
+    }
+
+    let markedQueued = false;
+    const queuedCapacity = coordinator.acquireCapacity('operation-6', () => { markedQueued = true; });
+    expect(markedQueued).toBe(true);
+    expect(coordinator.queuedCount()).toBe(1);
+
+    coordinator.markStatus(contexts[0]!, 'operation-0', 'completed');
+    const releaseSeventh = await queuedCapacity;
+    expect(coordinator.queuedCount()).toBe(0);
+    expect(coordinator.getActiveOperations()).toHaveLength(5);
+
+    releaseSeventh();
+    releases.slice(1).forEach((release) => release());
   });
 
   it('stores a delayed completion in its origin and ignores a late event with a different RequestId', () => {
@@ -101,7 +126,7 @@ describe('TaskCoordinator', () => {
   });
 
   it('treats uncorrelated terminal events as unconfirmed and retains the operation slot', () => {
-    const coordinator = new TaskCoordinator();
+    const coordinator = new TaskCoordinator(2);
     coordinator.begin(workspaceA, operation('operation-a', 'session-a'));
     coordinator.associateRequest(workspaceA, 'operation-a', 'request-current');
     coordinator.observeRuntimeEvent(workspaceA, idleEvent({ eventId: 'uncorrelated', requestId: undefined }));

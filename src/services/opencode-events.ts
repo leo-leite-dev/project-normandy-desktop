@@ -132,6 +132,7 @@ export function executionStatusFromRuntimeEvent(event: OpenCodeRuntimeEvent): Se
 export function executionStatusLabel(status: SessionExecutionStatus): string {
   switch (status) {
     case 'idle': return 'Normandy pronta';
+    case 'queued': return 'Na fila de execução';
     case 'preparing': return 'Preparando solicitação';
     case 'checking_session': return 'Verificando estado da sessão';
     case 'waiting_model': return 'Aguardando resposta do modelo';

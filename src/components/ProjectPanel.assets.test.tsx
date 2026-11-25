@@ -60,6 +60,27 @@ describe('integração das bibliotecas de Assets no workspace', () => {
     expect(invokeMock).toHaveBeenCalledWith('project_worktree_images', { worktreeDirectory: 'C:/repo' });
   });
 
+  it('minimiza e restaura a gaveta Servidor / Worktree sem remover a galeria', () => {
+    render(<WorkspaceSectionContext.Provider value={{ ...contextValue, section: 'chat' }}>
+      <ProjectPanel view="context" project="C:/repo" sessions={[]} activeSession={null} nativeAvailable={false} onPick={vi.fn()}
+        onSelectSession={vi.fn()} onRenameSession={vi.fn()} onDeleteSession={vi.fn()} isSessionRunning={() => false}
+        getSessionDisplayStatus={(id) => openCodeSessionDisplayState({ id, title: id })} onOpenInstructions={vi.fn()}
+        onRefreshInstructionStatus={vi.fn().mockResolvedValue(undefined)} />
+    </WorkspaceSectionContext.Provider>);
+
+    expect(screen.getByRole('region', { name: 'Servidor / Worktree' })).toBeTruthy();
+    expect(screen.getByRole('region', { name: 'Previews e screenshots do projeto' })).toBeTruthy();
+    fireEvent.click(screen.getByRole('button', { name: 'Minimizar gaveta Servidor / Worktree' }));
+    expect(screen.queryByRole('region', { name: 'Servidor / Worktree' })).toBeNull();
+    expect(screen.getByRole('region', { name: 'Previews e screenshots do projeto' })).toBeTruthy();
+    fireEvent.click(screen.getByRole('button', { name: 'Minimizar gaveta Previews / Screenshots' }));
+    expect(screen.queryByRole('region', { name: 'Previews e screenshots do projeto' })).toBeNull();
+    fireEvent.click(screen.getByRole('button', { name: 'Expandir gaveta Servidor / Worktree' }));
+    expect(screen.getByRole('region', { name: 'Servidor / Worktree' })).toBeTruthy();
+    fireEvent.click(screen.getByRole('button', { name: 'Expandir gaveta Previews / Screenshots' }));
+    expect(screen.getByRole('region', { name: 'Previews e screenshots do projeto' })).toBeTruthy();
+  });
+
   it('mantém a biblioteca e os screenshots na aba Projeto sem repetir o Ambiente transferido', async () => {
     invokeMock.mockImplementation(async (command: string) => {
       if (command === 'project_assets_list') return [savedAsset];
@@ -84,14 +105,14 @@ describe('integração das bibliotecas de Assets no workspace', () => {
 
     await waitFor(() => expect(invokeMock).toHaveBeenCalledWith('project_assets_list', { directory: 'C:/repo' }));
     expect(await screen.findByText('saved.png')).toBeTruthy();
-    expect(screen.queryByRole('region', { name: 'Ambiente do Projeto' })).toBeNull();
+    expect(screen.queryByRole('region', { name: 'Servidor / Worktree' })).toBeNull();
     const assets = screen.getByRole('region', { name: 'Assets do Projeto' });
     const screenshots = screen.getByRole('region', { name: 'Screenshots do projeto' });
     expect(assets.compareDocumentPosition(screenshots) & Node.DOCUMENT_POSITION_FOLLOWING).toBeTruthy();
     expect(invokeMock).toHaveBeenCalledWith('project_assets_list', { directory: 'C:/repo' });
   });
 
-  it('exibe o Ambiente real no espaço da lateral do Chat e remove o explorador de arquivos', async () => {
+  it('exibe Servidor / Worktree no espaço da lateral do Chat e remove o explorador de arquivos', async () => {
     invokeMock.mockImplementation(async (command: string) => {
       if (command === 'project_worktrees') return {
         repositoryRoot: 'C:/repo', selectedDirectory: 'C:/repo', projectRelativePath: '',
@@ -112,7 +133,7 @@ describe('integração das bibliotecas de Assets no workspace', () => {
         onRefreshInstructionStatus={vi.fn().mockResolvedValue(undefined)} />
     </WorkspaceSectionContext.Provider>);
 
-    const environment = await screen.findByRole('region', { name: 'Ambiente do Projeto' });
+    const environment = await screen.findByRole('region', { name: 'Servidor / Worktree' });
     expect(environment.classList.contains('project-environment--compact')).toBe(true);
     expect(within(environment).getByText('Projeto principal')).toBeTruthy();
     expect(within(environment).getByText('Worktree ativa')).toBeTruthy();

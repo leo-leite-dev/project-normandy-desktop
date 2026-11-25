@@ -12,7 +12,9 @@ const state = {
   failuresQueued: 0,
   lastFailure: null,
   terminalResponses: 0,
+  requestHistory: [],
   delays: [],
+  streamDelays: [],
   openResponses: new Set(),
   lastToolNames: [],
   lastRoundHasTodoTool: false,
@@ -153,7 +155,12 @@ async function sendStream(response, body) {
   const tree = phase4b2Tree(body);
   const hasPriorToolResult = isToolRound(body);
   const todoStatus = lastTodoStatus(body);
-  const toolRound = hasTodoTool(body) && (tree ? todoStatus === null : todoStatus !== 'completed');
+  const lastUserMessage = [...(Array.isArray(body.messages) ? body.messages : [])].reverse().find((message) => message?.role === 'user');
+  const lastUserText = typeof lastUserMessage?.content === 'string'
+    ? lastUserMessage.content
+    : Array.isArray(lastUserMessage?.content) ? lastUserMessage.content.map((part) => part?.text ?? '').join(' ') : '';
+  const singleSendMarker = /QA_SINGLE_SEND_[A-Z_]+/.test(lastUserText);
+  const toolRound = !singleSendMarker && hasTodoTool(body) && (tree ? todoStatus === null : todoStatus !== 'completed');
   if (tree && toolRound) {
     state.phase4b2.progressByTree[tree] = `phase4b2-${tree}-private-progress`;
   }
@@ -213,8 +220,18 @@ async function sendStream(response, body) {
   } else {
     const text = tree ? `PHASE4B2_TREE_${tree}_DONE — resposta determinística do mock local.`
       : 'PHASE3_A_DONE — resultado determinístico do provedor local.';
+    const streamDelay = state.streamDelays.shift() ?? 0;
     streamChunk(response, id, created, [{ index: 0, delta: { role: 'assistant' }, finish_reason: null }]);
-    streamChunk(response, id, created, [{ index: 0, delta: { content: text }, finish_reason: null }]);
+    const splitAt = Math.max(1, Math.floor(text.length / 2));
+    streamChunk(response, id, created, [{ index: 0, delta: { content: text.slice(0, splitAt) }, finish_reason: null }]);
+    if (streamDelay > 0) {
+      await new Promise((resolve) => {
+        const timer = setTimeout(resolve, streamDelay);
+        response.once('close', () => { clearTimeout(timer); resolve(); });
+      });
+      if (response.destroyed || response.writableEnded) return;
+    }
+    streamChunk(response, id, created, [{ index: 0, delta: { content: text.slice(splitAt) }, finish_reason: null }]);
     streamChunk(response, id, created, [{ index: 0, delta: {}, finish_reason: 'stop' }]);
     state.terminalResponses += 1;
     if (tree) state.phase4b2.completionsByTree[tree] = (state.phase4b2.completionsByTree[tree] ?? 0) + 1;
@@ -272,6 +289,16 @@ const server = createServer(async (request, response) => {
     sendJson(response, 200, { queued: state.delays.length });
     return;
   }
+  if (request.method === 'POST' && url.pathname === '/__control/stream-delay') {
+    const body = await readJson(request).catch(() => null);
+    if (!body || !Number.isSafeInteger(body.delayMs) || body.delayMs < 0 || body.delayMs > 10_000) {
+      sendJson(response, 400, { error: 'delayMs must be an integer from 0 through 10000' });
+      return;
+    }
+    state.streamDelays.push(body.delayMs);
+    sendJson(response, 200, { queued: state.streamDelays.length });
+    return;
+  }
   if (request.method === 'POST' && url.pathname === '/__control/fail-next') {
     const body = await readJson(request).catch(() => null);
     if (!body || !Number.isSafeInteger(body.count) || body.count < 1 || body.count > 5) {
@@ -305,6 +332,18 @@ const server = createServer(async (request, response) => {
       sendJson(response, 400, { error: { message: 'invalid request body' } });
       return;
     }
+    const lastUserMessage = [...(Array.isArray(body.messages) ? body.messages : [])].reverse().find((message) => message?.role === 'user');
+    const userText = typeof lastUserMessage?.content === 'string'
+      ? lastUserMessage.content
+      : Array.isArray(lastUserMessage?.content) ? lastUserMessage.content.map((part) => part?.text ?? '').join(' ') : '';
+    state.requestHistory.push({
+      requestNumber: state.requests,
+      model: typeof body.model === 'string' ? body.model : null,
+      userText: userText.slice(0, 512),
+      tree: phase4b2Tree(body),
+      at: Date.now(),
+    });
+    if (state.requestHistory.length > 256) state.requestHistory.shift();
     if (state.failuresQueued > 0) {
       state.failuresQueued -= 1;
       state.lastFailure = 'fixture provider failure requested by the isolated Phase 3 test';

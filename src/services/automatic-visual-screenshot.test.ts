@@ -81,28 +81,16 @@ it('bloqueia quando mais de um servidor confirmado impede detectar o ambiente se
   expect(environment.startDevServer).not.toHaveBeenCalled();
 });
 
-it('inicia somente o comando dev configurado quando falta frontend e aguarda confirmação da worktree', async () => {
+it('não inicia ou reinicia processos automaticamente quando nenhum frontend está confirmado', async () => {
   rememberedSelection.mockReturnValue(null);
-  environment.devServerStatus.mockResolvedValueOnce({
-    state: 'stopped', url: null, worktreePath: worktree.path, scriptName: null,
-    verifiedForWorktree: false, httpStatus: null,
-  }).mockResolvedValue({
-    state: 'running', url: 'http://127.0.0.1:8787/', worktreePath: worktree.path,
-    scriptName: 'dev', verifiedForWorktree: true, httpStatus: 200,
-  });
-
-  const result = await captureAutomaticVisualScreenshot('C:/repo', 'Capturar o estado visual', 'request-3');
-
-  expect(environment.devScripts).toHaveBeenCalledWith(worktree.path);
-  expect(environment.startDevServer).toHaveBeenCalledOnce();
-  expect(environment.startDevServer).toHaveBeenCalledWith(worktree.path, 'dev');
-  expect(environment.captureManualScreenshot).toHaveBeenCalledWith(
-    worktree.path, 'http://127.0.0.1:8787', '/', true, false, 1_200,
-  );
-  expect(result.url).toBe('http://127.0.0.1:8787');
+  await expect(captureAutomaticVisualScreenshot('C:/repo', 'Capturar o estado visual', 'request-3'))
+    .rejects.toThrow('Inicie o servidor manualmente');
+  expect(environment.devScripts).not.toHaveBeenCalled();
+  expect(environment.startDevServer).not.toHaveBeenCalled();
+  expect(environment.captureManualScreenshot).not.toHaveBeenCalled();
 });
 
-it('não escolhe arbitrariamente entre comandos configurados sem frontend ativo', async () => {
+it('não tenta selecionar ou iniciar scripts ambíguos sem frontend ativo', async () => {
   rememberedSelection.mockReturnValue(null);
   environment.devScripts.mockResolvedValue({ scripts: [
     { name: 'serve', packageManager: 'npm', packageDirectory: 'C:/repo' },
@@ -110,7 +98,8 @@ it('não escolhe arbitrariamente entre comandos configurados sem frontend ativo'
   ] });
 
   await expect(captureAutomaticVisualScreenshot('C:/repo', 'Capturar', 'request-4'))
-    .rejects.toThrow('há vários comandos possíveis');
+    .rejects.toThrow('Inicie o servidor manualmente');
+  expect(environment.devScripts).not.toHaveBeenCalled();
   expect(environment.startDevServer).not.toHaveBeenCalled();
   expect(environment.captureManualScreenshot).not.toHaveBeenCalled();
 });
@@ -120,6 +109,6 @@ it('não inicia serviço se a descoberta de listeners falhar e não puder exclui
   environment.localhostCandidates.mockRejectedValue(new Error('netstat indisponível'));
 
   await expect(captureAutomaticVisualScreenshot('C:/repo', 'Capturar', 'request-5'))
-    .rejects.toThrow('bloqueada para evitar iniciar um servidor duplicado');
+    .rejects.toThrow('nenhum processo será iniciado ou reiniciado automaticamente');
   expect(environment.startDevServer).not.toHaveBeenCalled();
 });

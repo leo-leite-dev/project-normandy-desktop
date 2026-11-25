@@ -3,13 +3,14 @@ import { cleanup, fireEvent, render, screen, waitFor } from '@testing-library/re
 import userEvent from '@testing-library/user-event';
 import { afterEach, beforeAll, beforeEach, describe, expect, it, vi } from 'vitest';
 
-const { openUrlMock, writeTextMock, isTauriMock } = vi.hoisted(() => ({
+const { openUrlMock, writeTextMock, isTauriMock, invokeMock } = vi.hoisted(() => ({
   openUrlMock: vi.fn<(...args: unknown[]) => Promise<void>>(),
   writeTextMock: vi.fn<(...args: unknown[]) => Promise<void>>(),
   isTauriMock: vi.fn<() => boolean>(),
+  invokeMock: vi.fn<(...args: unknown[]) => Promise<unknown>>(),
 }));
 
-vi.mock('@tauri-apps/api/core', () => ({ isTauri: isTauriMock }));
+vi.mock('@tauri-apps/api/core', () => ({ isTauri: isTauriMock, invoke: invokeMock }));
 vi.mock('@tauri-apps/plugin-opener', () => ({ openUrl: openUrlMock }));
 vi.mock('@tauri-apps/plugin-clipboard-manager', () => ({ writeText: writeTextMock }));
 
@@ -37,6 +38,7 @@ describe('denúncia de resposta de IA', () => {
     openUrlMock.mockReset().mockResolvedValue(undefined);
     writeTextMock.mockReset().mockResolvedValue(undefined);
     isTauriMock.mockReset().mockReturnValue(true);
+    invokeMock.mockReset().mockResolvedValue([]);
   });
 
   afterEach(() => { cleanup(); workspaceStateStore.reset(); });

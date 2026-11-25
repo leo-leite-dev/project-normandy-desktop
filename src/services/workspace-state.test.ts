@@ -47,6 +47,21 @@ describe('WorkspaceStateStore', () => {
     expect(store.get(workspaces[0]!).sessionStates['session-a']?.executionError).toBeNull();
   });
 
+  it('deduplicates repeated message IDs in a session without dropping intentional repeated text', () => {
+    const store = new WorkspaceStateStore();
+    const project = context('project-messages', 'tree-messages', 'C:\\Projects\\Messages');
+    store.patchSession(project, 'session-1', { messages: [
+      { id: 'request-1', sessionId: 'session-1', role: 'user', text: 'Mesmo texto', time: '10:00' },
+      { id: 'request-1', sessionId: 'session-1', role: 'user', text: 'Mesmo texto', time: '10:00', requestId: 'request-1' },
+      { id: 'request-2', sessionId: 'session-1', role: 'user', text: 'Mesmo texto', time: '10:01' },
+    ] });
+
+    const messages = store.get(project).sessionStates['session-1']?.messages ?? [];
+    expect(messages).toHaveLength(2);
+    expect(messages.map((message) => message.id)).toEqual(['request-1', 'request-2']);
+    expect(messages[0]?.requestId).toBe('request-1');
+  });
+
   it('separates worktrees of one ProjectId and applies a delayed event to its originating operation', () => {
     const store = new WorkspaceStateStore();
     const main = context('project-a', 'worktree-main', 'C:\\Projects\\A');

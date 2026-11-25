@@ -1,5 +1,5 @@
 import type { ProjectDevServerInfo, ProjectLocalhostCandidate } from '../types';
-import { projectEnvironment, projectLocalhostSelectionFor, rememberProjectLocalhostSelection } from './project-environment';
+import { projectEnvironment, projectLocalhostSelectionFor } from './project-environment';
 import { visualLoopbackOriginFromPrompt, visualPageTargetIsClear, visualScreenshotRoute } from './visual-preview';
 
 export interface AutomaticVisualScreenshot {
@@ -112,41 +112,9 @@ export async function captureAutomaticVisualScreenshot(
 
   if (!selectedOrigin) {
     if (serverResult.status !== 'fulfilled' || candidateResult.status !== 'fulfilled') {
-      throw new Error('Não foi possível consultar todos os listeners desta worktree; a captura foi bloqueada para evitar iniciar um servidor duplicado.');
+      throw new Error('Não foi possível consultar todos os listeners desta worktree; a captura foi bloqueada e nenhum processo será iniciado ou reiniciado automaticamente.');
     }
-    const scripts = await projectEnvironment.devScripts(worktree.path);
-    if (scripts.scripts.length === 0) {
-      throw new Error('Nenhum frontend ativo foi confirmado e a worktree não declara um comando de inicialização conhecido; nenhum serviço foi iniciado.');
-    }
-    const preferred = scripts.scripts.find((script) => script.name === 'dev' || script.name === 'start:dev');
-    const script = preferred ?? (scripts.scripts.length === 1 ? scripts.scripts[0] : null);
-    if (!script) {
-      throw new Error('Nenhum frontend ativo foi confirmado e há vários comandos possíveis; selecione o servidor ou o comando do projeto antes de iniciar.');
-    }
-
-    const started = await projectEnvironment.startDevServer(worktree.path, script.name);
-    const deadline = Date.now() + 60_000;
-    let ready: ProjectDevServerInfo | null = null;
-    while (Date.now() < deadline) {
-      const status = await projectEnvironment.devServerStatus(worktree.path);
-      if (status.verifiedForWorktree && status.url && ['running', 'connected'].includes(status.state)
-        && status.httpStatus !== null && status.httpStatus >= 200 && status.httpStatus < 400) {
-        ready = status;
-        break;
-      }
-      if (status.state === 'failed' || started.state === 'failed') {
-        throw new Error(status.error ?? started.error ?? `O comando ${script.name} não iniciou um frontend válido.`);
-      }
-      await new Promise((resolve) => window.setTimeout(resolve, 500));
-    }
-    if (!ready?.url) {
-      throw new Error(`O comando ${script.name} não confirmou um frontend localhost para esta worktree em 60 segundos.`);
-    }
-    const readyOrigin = loopbackOrigin(ready.url);
-    if (!readyOrigin) throw new Error('O servidor iniciado não informou uma origem localhost segura.');
-    selectedOrigin = readyOrigin;
-    eligibleServers.set(readyOrigin, readyOrigin);
-    rememberProjectLocalhostSelection(worktree.path, ready);
+    throw new Error('Nenhum frontend localhost verificado foi encontrado nesta worktree. Inicie o servidor manualmente e tente novamente; a captura não iniciará nem reiniciará processos.');
   }
   if (!selectedOrigin || !eligibleServers.has(selectedOrigin)) {
     throw new Error('A origem localhost da solicitação não corresponde a um servidor confirmado para esta worktree.');

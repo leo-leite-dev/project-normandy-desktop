@@ -27,6 +27,5 @@ export function MainNavigation({ activeSection, onNavigate }: Props) {
       onClick={() => onNavigate(id)}
     ><Icon size={18} /><span>{label}</span></button>)}
     <div className="main-navigation__spacer" />
-    <div className="main-navigation__local"><i /><span>LOCAL</span><small>API OpenCode</small></div>
   </nav>;
 }

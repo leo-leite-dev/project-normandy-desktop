@@ -145,6 +145,7 @@ const statusLabel: Record<SessionActivity['status'], string> = {
 
 const executionLabel: Record<SessionExecutionStatus, string> = {
   idle: 'Sem operação em andamento',
+  queued: 'Aguardando vaga para iniciar',
   preparing: 'Preparando solicitação',
   checking_session: 'Verificando estado da sessão',
   waiting_model: 'Aguardando resposta do modelo',

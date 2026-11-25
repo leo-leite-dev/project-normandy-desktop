@@ -1,5 +1,5 @@
-import { Check, Circle, CircleDashed, CircleX, LoaderCircle, ListTodo } from 'lucide-react';
-import { useContext } from 'react';
+import { Check, ChevronDown, Circle, CircleDashed, CircleX, LoaderCircle, ListTodo } from 'lucide-react';
+import { useContext, useState } from 'react';
 import type { ConnectionState, SessionExecutionStatus, TaskProgressSnapshot, TaskProgressStatus } from '../types';
 import { executionStatusLabel } from '../services/opencode-events';
 import { ActivityTaskLabelContext } from './ActivityPanel';
@@ -32,6 +32,7 @@ function stepIcon(status: TaskProgressStatus) {
 }
 
 export function TaskProgressPanel({ progress, executionStatus, sessionId, connection, taskLabel }: Props) {
+  const [collapsed, setCollapsed] = useState(false);
   const contextualTaskLabel = useContext(ActivityTaskLabelContext);
   const executionPresentation = useContext(ExecutionPresentationContext);
   const displayedStatus = executionPresentation.status ?? executionStatus;
@@ -51,7 +52,9 @@ export function TaskProgressPanel({ progress, executionStatus, sessionId, connec
           ? <LoaderCircle size={11} className="spin" /> : <i />}
         {connection === 'connected' ? executionStatusLabel(displayedStatus) : 'OpenCode desconectado'}
       </span>
+      <button type="button" className="panel-collapse-button" aria-expanded={!collapsed} aria-label={collapsed ? 'Expandir Tasks' : 'Minimizar Tasks'} onClick={() => setCollapsed((value) => !value)}><ChevronDown size={14} /></button>
     </header>
+    {!collapsed && <>
     {percentage !== null && <div className="task-progress-panel__progress">
       <div><span>{sourceLabel ?? 'Progresso observado'}</span><strong>{completed}/{progress.steps.length} · {percentage}%</strong></div>
       <div className="task-progress-panel__meter" role="progressbar" aria-label="Progresso das tarefas" aria-valuemin={0} aria-valuemax={100} aria-valuenow={percentage}><span style={{ width: `${percentage}%` }} /></div>
@@ -69,5 +72,6 @@ export function TaskProgressPanel({ progress, executionStatus, sessionId, connec
           </li>)}</ol>}
     </div>
     {progress.updatedAt && <footer className="task-progress-panel__footer">Atualizado {new Date(progress.updatedAt).toLocaleTimeString('pt-BR', { hour: '2-digit', minute: '2-digit' })} · estado derivado de eventos/histórico OpenCode</footer>}
+    </>}
   </section>;
 }

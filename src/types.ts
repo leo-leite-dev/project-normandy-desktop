@@ -29,7 +29,7 @@ export interface OpenCodeSession {
   contextKey?: string;
 }
 
-export type OpenCodeSessionDisplayState = 'preparing' | 'checking_session' | 'running' | 'waiting_model' | 'running_tool' | 'testing' | 'awaiting_authorization' | 'awaiting_input' | 'processing' | 'cancelling' | 'reconnecting' | 'completed' | 'failed' | 'interrupted' | 'cancelled' | 'idle' | 'unknown';
+export type OpenCodeSessionDisplayState = 'queued' | 'preparing' | 'checking_session' | 'running' | 'waiting_model' | 'running_tool' | 'testing' | 'awaiting_authorization' | 'awaiting_input' | 'processing' | 'cancelling' | 'reconnecting' | 'completed' | 'failed' | 'interrupted' | 'cancelled' | 'idle' | 'unknown';
 
 export type InstructionContextState = 'confirmed' | 'unconfirmed' | 'error' | 'none';
 
@@ -516,7 +516,7 @@ export interface ProjectLocalhostCandidate {
 }
 
 export interface ProjectDevServerInfo {
-  state: 'stopped' | 'starting' | 'running' | 'failed' | 'connected';
+  state: 'stopped' | 'starting' | 'running' | 'failed' | 'connected' | 'unavailable' | 'unassociated' | 'ambiguous';
   url: string | null;
   worktreePath: string | null;
   scriptName: string | null;
@@ -1257,4 +1257,4 @@ export interface OpenCodeRuntimeEvent {
   taskProgressTimingSource?: 'opencode_user_message' | 'desktop_request_start';
 }
 
-export type SessionExecutionStatus = 'idle' | 'preparing' | 'checking_session' | 'waiting_model' | 'running' | 'running_tool' | 'testing' | 'awaiting_authorization' | 'awaiting_input' | 'processing' | 'cancelling' | 'completed' | 'failed' | 'cancelled' | 'interrupted' | 'reconnecting';
+export type SessionExecutionStatus = 'idle' | 'queued' | 'preparing' | 'checking_session' | 'waiting_model' | 'running' | 'running_tool' | 'testing' | 'awaiting_authorization' | 'awaiting_input' | 'processing' | 'cancelling' | 'completed' | 'failed' | 'cancelled' | 'interrupted' | 'reconnecting';

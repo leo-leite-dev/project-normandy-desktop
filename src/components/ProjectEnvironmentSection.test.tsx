@@ -22,6 +22,25 @@ const stoppedServer = { state: 'stopped', url: null, worktreePath: null, scriptN
 
 afterEach(() => { cleanup(); clearProjectLocalhostSelection('C:/repo'); clearProjectLocalhostDraft('C:/repo'); invokeMock.mockReset(); vi.restoreAllMocks(); });
 
+it('limita o resumo Servidor/Worktree a Projeto e Worktree sem remover conexões da variante completa', async () => {
+  invokeMock.mockImplementation(async (command: string) => {
+    if (command === 'project_worktrees') return { repositoryRoot: 'C:/repo', selectedDirectory: 'C:/repo', projectRelativePath: '', worktrees: [mainWorktree] };
+    if (command === 'project_dev_scripts') return { packageDirectory: 'C:/repo', packageManager: 'npm', scripts: [{ name: 'dev', packageManager: 'npm', packageDirectory: 'C:/repo' }] };
+    if (command === 'project_localhost_candidates') return [];
+    if (command === 'project_dev_server_status') return stoppedServer;
+    throw new Error(`unexpected command ${command}`);
+  });
+  render(<ProjectEnvironmentSection activeDirectory="C:/repo" nativeAvailable summaryOnly strictWorktreeServer allowWorktreeSelection={false} onRepositoryRootChanged={vi.fn()} />);
+
+  expect(await screen.findByText('Projeto principal')).toBeTruthy();
+  expect(screen.getByText('Worktree ativa', { exact: true })).toBeTruthy();
+  expect(screen.queryByRole('textbox', { name: 'URL localhost' })).toBeNull();
+  expect(screen.queryByText('Servidor do projeto · frontend localhost')).toBeNull();
+  expect(screen.queryByRole('combobox', { name: 'Script de desenvolvimento' })).toBeNull();
+  expect(screen.queryByRole('button', { name: 'Conectar' })).toBeNull();
+  expect(screen.queryByRole('button', { name: 'Iniciar servidor' })).toBeNull();
+});
+
 it('mostra a worktree real e sinaliza alterações locais antes da troca', async () => {
   invokeMock.mockImplementation(async (command: string) => {
     if (command === 'project_worktrees') return { repositoryRoot: 'C:/repo', selectedDirectory: 'C:/repo', projectRelativePath: '', worktrees: [mainWorktree, featureWorktree] };
@@ -118,6 +137,29 @@ it('exibe candidates localhost sem marcar associação e só abre URL loopback a
   await waitFor(() => expect(invokeMock).toHaveBeenCalledWith('project_localhost_open', { url: candidate.url }));
 });
 
+it('recusa conexões não verificadas quando o painel está isolado para uma worktree', async () => {
+  const unrelatedCandidate = { url: 'http://127.0.0.1:49822/', port: 49822, httpStatus: 200, verifiedForWorktree: false };
+  invokeMock.mockImplementation(async (command: string) => {
+    if (command === 'project_worktrees') return { repositoryRoot: 'C:/repo', selectedDirectory: 'C:/repo', projectRelativePath: '', worktrees: [mainWorktree] };
+    if (command === 'project_dev_scripts') return { packageDirectory: 'C:/repo', packageManager: 'npm', scripts: [{ name: 'dev', packageManager: 'npm', packageDirectory: 'C:/repo' }] };
+    if (command === 'project_localhost_candidates') return [unrelatedCandidate];
+    if (command === 'project_dev_server_status') return stoppedServer;
+    if (command === 'project_localhost_connect') return { state: 'connected', url: unrelatedCandidate.url, worktreePath: null, scriptName: null, verifiedForWorktree: false, httpStatus: 200, error: null };
+    throw new Error(`unexpected command ${command}`);
+  });
+  const confirm = vi.spyOn(window, 'confirm').mockReturnValue(true);
+  render(<ProjectEnvironmentSection activeDirectory="C:/repo" nativeAvailable strictWorktreeServer onRepositoryRootChanged={vi.fn()} />);
+
+  expect(await screen.findByRole('button', { name: 'Conectar' })).toBeTruthy();
+  expect(screen.queryByText(/Outros frontends locais/)).toBeNull();
+  fireEvent.change(screen.getByRole('textbox', { name: 'URL localhost' }), { target: { value: unrelatedCandidate.url } });
+  fireEvent.click(screen.getByRole('button', { name: 'Conectar' }));
+
+  expect((await screen.findByRole('alert')).textContent).toContain('Conexão recusada');
+  expect(confirm).not.toHaveBeenCalled();
+  expect(projectLocalhostSelectionFor('C:/repo')).toBeNull();
+});
+
 it('ignora cliques duplicados durante a inicialização e mantém saída do processo para diagnóstico', async () => {
   let resolveStart: ((value: unknown) => void) | undefined;
   const startingServer = { state: 'starting', url: null, worktreePath: 'C:/repo', scriptName: 'dev', verifiedForWorktree: true, httpStatus: null, error: null, logs: null };
@@ -145,7 +187,7 @@ it('ignora cliques duplicados durante a inicialização e mantém saída do proc
     if (command === 'project_dev_server_status') return failed;
     throw new Error(`unexpected command ${command}`);
   });
-  fireEvent.click(screen.getByRole('button', { name: 'Atualizar Ambiente do Projeto' }));
+  fireEvent.click(screen.getByRole('button', { name: 'Atualizar Servidor / Worktree' }));
   expect(await screen.findByText('[stderr] fixture failure')).toBeTruthy();
   expect(screen.getByText('O script terminou com código 1.')).toBeTruthy();
 });
@@ -209,7 +251,7 @@ it('mantém a URL localhost conectada manualmente diante das atualizações do s
   await waitFor(() => expect(urlField.value).toBe(manual.url));
   expect(projectLocalhostSelectionFor('C:/repo')?.url).toBe(manual.url);
 
-  fireEvent.click(screen.getByRole('button', { name: 'Atualizar Ambiente do Projeto' }));
+  fireEvent.click(screen.getByRole('button', { name: 'Atualizar Servidor / Worktree' }));
   await waitFor(() => expect(invokeMock).toHaveBeenCalledWith('project_dev_server_status', {
     directory: 'C:/repo', excludeUrl: window.location.origin,
   }));
@@ -282,7 +324,7 @@ it('restaura e revalida a conexão manual localhost depois de recriar o renderer
   expect(projectLocalhostSelectionFor('C:/repo')?.url).toBe(storedUrl);
 });
 
-it('descarta uma seleção salva inválida e restaura o único frontend confirmado da worktree', async () => {
+it('preserva a seleção salva sem marcá-la como conectada e mostra o frontend verificado separadamente', async () => {
   const staleUrl = 'http://127.0.0.1:4096/';
   const frontendUrl = 'http://127.0.0.1:5173/';
   const activeFrontend = {
@@ -303,12 +345,14 @@ it('descarta uma seleção salva inválida e restaura o único frontend confirma
 
   render(<ProjectEnvironmentSection activeDirectory="C:/repo" nativeAvailable onRepositoryRootChanged={vi.fn()} />);
 
-  expect(await screen.findByDisplayValue(frontendUrl)).toBeTruthy();
-  expect(await screen.findByText(/conexão localhost antiga foi descartada; retomado o frontend confirmado/)).toBeTruthy();
-  expect(screen.getByText(/Frontend detectado na worktree · Conectado · worktree verificada · :5173/)).toBeTruthy();
-  expect(projectLocalhostSelectionFor('C:/repo')).toBeNull();
+  expect(await screen.findByDisplayValue(staleUrl)).toBeTruthy();
+  expect(await screen.findByText(/A seleção salva foi preservada, mas não será tratada como conectada.*A porta respondeu como API\/backend/)).toBeTruthy();
+  expect(screen.getByText('Selecionado manualmente · Iniciando · origem não verificada · :4096')).toBeTruthy();
+  expect(screen.getByText(/Diagnóstico técnico · servidor gerenciado · :5173 · Conectado · worktree verificada/)).toBeTruthy();
+  expect(projectLocalhostSelectionFor('C:/repo')?.url).toBe(staleUrl);
+  expect(projectLocalhostSelectionFor('C:/repo')?.verifiedForWorktree).toBe(false);
   expect(projectLocalhostDraftFor('C:/repo')).toBeNull();
-  expect(localStorage.getItem('normandy:localhost-selection:c:\\repo')).toBeNull();
+  expect(localStorage.getItem('normandy:localhost-selection:c:\\repo')).toBe(staleUrl);
   expect(invokeMock).toHaveBeenCalledWith('project_localhost_connect', { directory: 'C:/repo', url: staleUrl });
 });
 
