@@ -1,5 +1,6 @@
-import { ArrowUp, Bot, BrainCircuit, Check, ChevronDown, Clipboard, Clock3, Eye, FileText, Flag, ImagePlus, LoaderCircle, Palette, Paperclip, Plus, RotateCcw, Square, UserRound, X, ZoomIn } from 'lucide-react';
-import { useContext, useEffect, useRef, useState, type ClipboardEvent, type DragEvent, type FormEvent } from 'react';
+import { ArrowDown, ArrowUp, Bot, BrainCircuit, Check, ChevronDown, ChevronLeft, ChevronRight, Clipboard, Clock3, Eye, FileText, Flag, ImagePlus, LoaderCircle, Palette, Paperclip, Plus, RotateCcw, Square, Terminal, UserRound, X, ZoomIn } from 'lucide-react';
+import { useContext, useEffect, useLayoutEffect, useRef, useState, type ClipboardEvent, type DragEvent, type FormEvent, type ReactNode } from 'react';
+import { createPortal } from 'react-dom';
 import ReactMarkdown from 'react-markdown';
 import remarkGfm from 'remark-gfm';
 import { writeText } from '@tauri-apps/plugin-clipboard-manager';
@@ -79,6 +80,14 @@ function attachmentFailureMessage(reason: unknown): string {
   return safeMessage || 'A validação do anexo falhou sem fornecer um diagnóstico. Confira o formato e o tamanho do arquivo.';
 }
 
+function reorderItem<T>(items: readonly T[], index: number, direction: -1 | 1): T[] {
+  const target = index + direction;
+  if (index < 0 || target < 0 || index >= items.length || target >= items.length) return [...items];
+  const reordered = [...items];
+  [reordered[index], reordered[target]] = [reordered[target]!, reordered[index]!];
+  return reordered;
+}
+
 interface Props {
   messages: ChatMessage[];
   connection: ConnectionState;
@@ -103,6 +112,7 @@ interface Props {
   draftPrefill?: string | null;
   onDraftPrefillConsumed?: () => void;
   draftScopeKey?: string;
+  draftStoreSessionKey?: string;
   draftValue?: string;
   onDraftChange?: (draft: string) => void;
   currentActivity?: SessionActivity | null;
@@ -119,6 +129,10 @@ interface Props {
   externalVisualAnalysis?: { analysis: ProjectVisualAnalysis; attachments: ChatAttachment[] } | null;
   onClearExternalVisualAnalysis?: () => void;
   onDedicatedSessionCreated?: (session: OpenCodeSession, personal: boolean) => void;
+  workspaceContextOverride?: WorkspaceContext;
+  compact?: boolean;
+  onOpenLogs?: () => void;
+  logsRefreshedAt?: number | null;
 }
 
 const connectionLabel: Record<ConnectionState, string> = {
@@ -129,9 +143,34 @@ const connectionLabel: Record<ConnectionState, string> = {
   web_preview: 'PRÉVIA WEB',
 };
 
-export function ChatPanel({ messages, connection, sending: appSending, canCancel: appCanCancel, error: appError, onSend, onCancel, demoLabel, openReportOnMount, providers, connectedProviders = [], selectedModel, onSelectModel, executionLabel, executionStatus: appExecutionStatus, freeMode, personalPortraitUrl, canPrepareContinuation, onPrepareContinuation, draftPrefill, onDraftPrefillConsumed, draftScopeKey = 'legacy', draftValue, onDraftChange, assetDirectory = '', currentActivity = null, pendingQuestionForms = [], questionFormsEnabled = false, questionFormsConnected = false, onReplyToQuestionForm, onCancelQuestionForm, workMode = 'general', onWorkModeChange, activeSessionId = null, onAnalyzeVisual, onLoadVisualAnalyses, externalVisualAnalysis = null, onClearExternalVisualAnalysis, onDedicatedSessionCreated }: Props) {
+interface VisualModePortalProps {
+  open: boolean;
+  title: string;
+  hint: string;
+  onClose: () => void;
+  children: ReactNode;
+}
+
+function VisualModePortal({ open, title, hint, onClose, children }: VisualModePortalProps) {
+  if (!open) return <>{children}</>;
+  return createPortal(<div className="chat-visual-backdrop" role="presentation" onMouseDown={(event) => {
+    if (event.target === event.currentTarget) onClose();
+  }} onKeyDown={(event) => {
+    if (event.key === 'Escape') { event.preventDefault(); onClose(); }
+  }}>
+    <section className="chat-visual-modal" role="dialog" aria-modal="true" aria-label={title}>
+      <header className="chat-visual-modal__header">
+        <div><strong>{title}</strong><small>{hint}</small></div>
+        <button type="button" className="icon-button" autoFocus aria-label={`Fechar ${title}`} onClick={onClose}><X size={17} /></button>
+      </header>
+      <div className="chat-visual-modal__body">{children}</div>
+    </section>
+  </div>, document.body);
+}
+
+export function ChatPanel({ messages, connection, sending: appSending, canCancel: appCanCancel, error: appError, onSend, onCancel, demoLabel, openReportOnMount, providers, connectedProviders = [], selectedModel, onSelectModel, executionLabel, executionStatus: appExecutionStatus, freeMode, personalPortraitUrl, canPrepareContinuation, onPrepareContinuation, draftPrefill, onDraftPrefillConsumed, draftScopeKey = 'legacy', draftStoreSessionKey, draftValue, onDraftChange, assetDirectory = '', currentActivity = null, pendingQuestionForms = [], questionFormsEnabled = false, questionFormsConnected = false, onReplyToQuestionForm, onCancelQuestionForm, workMode = 'general', onWorkModeChange, activeSessionId = null, onAnalyzeVisual, onLoadVisualAnalyses, externalVisualAnalysis = null, onClearExternalVisualAnalysis, onDedicatedSessionCreated, workspaceContextOverride, compact = false, onOpenLogs, logsRefreshedAt = null }: Props) {
   const workspaceSection = useContext(WorkspaceSectionContext);
-  const implicitWorkspace = workspaceSection?.workspaceContext ?? workspaceStateStore.resolveContext(freeMode
+  const implicitWorkspace = workspaceContextOverride ?? workspaceSection?.workspaceContext ?? workspaceStateStore.resolveContext(freeMode
     ? { instance: 'personal', projectId: null, worktreeId: null, directory: '' }
     : { instance: 'project', projectId: null, worktreeId: null, directory: assetDirectory });
   const visualCodeProjectId = implicitWorkspace.projectId;
@@ -139,6 +178,7 @@ export function ChatPanel({ messages, connection, sending: appSending, canCancel
   const implicitDraftScope = draftScopeKey === 'legacy'
     ? JSON.stringify([workspaceContextKey(implicitWorkspace), activeSessionId ?? '__draft__'])
     : draftScopeKey;
+  const draftStoreSessionId = draftStoreSessionKey ?? activeSessionId ?? '__draft__';
   const visibleSessionState = workspaceStateStore.get(implicitWorkspace).sessionStates[activeSessionId ?? '__draft__'];
   const executionPresentation = useContext(ExecutionPresentationContext);
   const activeOperation = taskCoordinator.getActiveFor(implicitWorkspace);
@@ -163,13 +203,14 @@ export function ChatPanel({ messages, connection, sending: appSending, canCancel
     ?? (preferSessionState ? visibleSessionState?.executionStatus ?? 'idle' : appExecutionStatus);
   const error = executionPresentation.error
     ?? (preferSessionState ? visibleSessionState?.error ?? null : appError);
-  const [draft, setDraft] = useState(() => workspaceStateStore.get(implicitWorkspace).sessionStates[activeSessionId ?? '__draft__']?.draft ?? '');
+  const [draft, setDraft] = useState(() => workspaceStateStore.get(implicitWorkspace).sessionStates[draftStoreSessionId]?.draft ?? '');
   const [drawerCollapsed, setDrawerCollapsed] = useState(false);
   const draftScopeRef = useRef(implicitDraftScope);
   const draftScopeInitializedRef = useRef(false);
   const [questionAnswerNotice, setQuestionAnswerNotice] = useState<string | null>(null);
   const [questionCanceling, setQuestionCanceling] = useState(false);
-  const [draftHeight, setDraftHeight] = useState(96);
+  const draftHeightMin = compact ? 40 : MIN_DRAFT_HEIGHT;
+  const [draftHeight, setDraftHeight] = useState(compact ? 40 : 96);
   const [attachmentMode, setAttachmentMode] = useState<'simple' | 'compare'>('simple');
   const [attachments, setAttachments] = useState<ChatAttachment[]>([]);
   const [visualAnalysisAttachments, setVisualAnalysisAttachments] = useState<ChatAttachment[]>([]);
@@ -189,6 +230,7 @@ export function ChatPanel({ messages, connection, sending: appSending, canCancel
   const [reportOpen, setReportOpen] = useState(openReportOnMount);
   const [copiedMessageId, setCopiedMessageId] = useState<string | null>(null);
   const [copyError, setCopyError] = useState<string | null>(null);
+  const [showScrollToBottom, setShowScrollToBottom] = useState(false);
   const [continuationBusy, setContinuationBusy] = useState(false);
   const [localVisualAnalysis, setLocalVisualAnalysis] = useState<ProjectVisualAnalysis | null>(null);
   const [localVisualAnalysisMode, setLocalVisualAnalysisMode] = useState<ChatWorkMode>(workMode);
@@ -232,7 +274,7 @@ export function ChatPanel({ messages, connection, sending: appSending, canCancel
     if (!draftScopeInitializedRef.current || draftScopeRef.current !== implicitDraftScope) {
       draftScopeInitializedRef.current = true;
       draftScopeRef.current = implicitDraftScope;
-      const storedSession = workspaceStateStore.get(implicitWorkspace).sessionStates[activeSessionId ?? '__draft__'];
+      const storedSession = workspaceStateStore.get(implicitWorkspace).sessionStates[draftStoreSessionId];
       const storedDraft = storedSession?.draft ?? '';
       setDraft(draftValue ?? storedDraft);
       if (storedSession) {
@@ -245,9 +287,10 @@ export function ChatPanel({ messages, connection, sending: appSending, canCancel
         setObjectiveReferences(storedSession.composer.objectiveReferences);
         setVisualTargetRoute(storedSession.composer.visualTargetRoute);
       }
-      return;
     }
-    workspaceStateStore.patchSession(implicitWorkspace, activeSessionId ?? '__draft__', {
+  }, [implicitDraftScope, implicitWorkspace, activeSessionId, draftValue, draftStoreSessionId]);
+  useEffect(() => {
+    workspaceStateStore.patchSession(implicitWorkspace, draftStoreSessionId, {
       draft,
       composer: {
         attachmentMode,
@@ -260,8 +303,7 @@ export function ChatPanel({ messages, connection, sending: appSending, canCancel
       },
     });
     onDraftChange?.(draft);
-  }, [draft, implicitDraftScope, implicitWorkspace, activeSessionId, draftValue, onDraftChange,
-    attachmentMode, attachments, visualAnalysisAttachments, currentImage, targetImage, objectiveReferences, visualTargetRoute]);
+  }, [draft, attachmentMode, attachments, visualAnalysisAttachments, currentImage, targetImage, objectiveReferences, visualTargetRoute]);
   useEffect(() => {
     let active = true;
     if (!isTauri() || freeMode || !assetDirectory) {
@@ -291,6 +333,8 @@ export function ChatPanel({ messages, connection, sending: appSending, canCancel
     return () => { active = false; unsubscribe(); };
   }, [assetDirectory, freeMode]);
   const scrollRef = useRef<HTMLDivElement>(null);
+  const stickToBottomRef = useRef(true);
+  const forceScrollToBottomRef = useRef(false);
   const simpleFileInputRef = useRef<HTMLInputElement>(null);
   const objectiveFileInputRef = useRef<HTMLInputElement>(null);
   const currentFileInputRef = useRef<HTMLInputElement>(null);
@@ -326,7 +370,7 @@ export function ChatPanel({ messages, connection, sending: appSending, canCancel
    useEffect(() => { if (operationInProgress) setDrawerCollapsed(false); }, [operationInProgress]);
   const activeQuestion = !questionFormsEnabled && currentActivity?.tool === 'question' && !currentActivity.formId && ['running', 'waiting'].includes(currentActivity.status) ? currentActivity : null;
   const displayedQuestions = parseOpenCodeQuestions(activeQuestion?.detail);
-  const draftHeightMax = maxDraftHeight();
+  const draftHeightMax = compact ? 120 : maxDraftHeight();
 
   function updateActiveSimpleAttachments(update: (current: ChatAttachment[]) => ChatAttachment[]) {
     if (workMode === 'visual_analysis') setVisualAnalysisAttachments(update);
@@ -406,7 +450,35 @@ export function ChatPanel({ messages, connection, sending: appSending, canCancel
       .catch(() => { if (active) setRejectedReferenceMaps([]); });
     return () => { active = false; };
   }, [activeSessionId, assetDirectory, freeMode]);
-  useEffect(() => { scrollRef.current?.scrollTo({ top: scrollRef.current.scrollHeight, behavior: 'smooth' }); }, [messages, sending]);
+  useLayoutEffect(() => {
+    const element = scrollRef.current;
+    if (!element) return;
+    const shouldScroll = forceScrollToBottomRef.current || stickToBottomRef.current;
+    if (!shouldScroll) return;
+    const behavior: ScrollBehavior = forceScrollToBottomRef.current ? 'smooth' : 'auto';
+    forceScrollToBottomRef.current = false;
+    element.scrollTo({ top: element.scrollHeight, behavior });
+    stickToBottomRef.current = true;
+    setShowScrollToBottom(false);
+  }, [messages]);
+
+  function updateHistoryScrollPosition() {
+    const element = scrollRef.current;
+    if (!element) return;
+    const distanceFromBottom = element.scrollHeight - element.clientHeight - element.scrollTop;
+    const nearBottom = distanceFromBottom <= 72;
+    stickToBottomRef.current = nearBottom;
+    setShowScrollToBottom(!nearBottom && messages.length > 0);
+  }
+
+  function scrollConversationToBottom() {
+    const element = scrollRef.current;
+    if (!element) return;
+    stickToBottomRef.current = true;
+    forceScrollToBottomRef.current = false;
+    element.scrollTo({ top: element.scrollHeight, behavior: 'smooth' });
+    setShowScrollToBottom(false);
+  }
   useEffect(() => {
     function constrainDraftHeight() {
       setDraftHeight((height) => Math.min(height, maxDraftHeight()));
@@ -540,6 +612,7 @@ export function ChatPanel({ messages, connection, sending: appSending, canCancel
       return;
     }
     setAttachmentError(null);
+    forceScrollToBottomRef.current = true;
     let submitted = false;
     const markSubmitted = () => {
       submitted = true;
@@ -582,6 +655,9 @@ export function ChatPanel({ messages, connection, sending: appSending, canCancel
     if (submitted) return;
     if (success) {
       markSubmitted();
+      forceScrollToBottomRef.current = false;
+    } else {
+      forceScrollToBottomRef.current = false;
     }
   }
 
@@ -997,7 +1073,7 @@ export function ChatPanel({ messages, connection, sending: appSending, canCancel
     </div>;
   }
 
-  function renderAttachmentCard(attachment: ChatAttachment) {
+  function renderAttachmentCard(attachment: ChatAttachment, organizer?: { index: number; count: number; onMove: (direction: -1 | 1) => void }) {
     const roleLabel = attachmentRoleLabel(attachment.role)
       ?? (workMode !== 'general' && attachment.mime.startsWith('image/') ? 'REFERÊNCIA VISUAL' : null);
     const outcome = attachmentAnalysisOutcome?.ids.includes(attachment.id) ? attachmentAnalysisOutcome : null;
@@ -1005,9 +1081,13 @@ export function ChatPanel({ messages, connection, sending: appSending, canCancel
     const setVisualIntent = (intent: ChatVisualAssetIntent) => {
       updateObjectiveReferenceList((items) => items.map((item) => item.id === attachment.id ? { ...item, visualAssetIntent: intent } : item));
     };
-    return <article className="attachment-card" key={attachment.id}>
+    return <article className={`attachment-card${organizer ? ' attachment-card--composer' : ''}`} key={attachment.id}>
       {attachment.mime.startsWith('image/') && <button type="button" className="attachment-card__preview" onClick={() => setPreviewAttachment(attachment)} aria-label={`Ampliar ${attachment.filename}`}><img src={attachment.dataUrl} alt={attachment.filename} /><ZoomIn size={14} /></button>}
       <div className="attachment-card__info">{(roleLabel || attachment.usage === 'exact_asset' || attachment.assetId) && <strong>{roleLabel ?? 'ARQUIVO EXATO'}</strong>}<span title={attachment.filename}>{attachment.filename}</span><small>{attachmentDisplaySize(attachment.size)}</small>{outcome && <small className={`attachment-card__state attachment-card__state--${outcome.status}`}>{outcome.status === 'analyzed' ? 'Analisada' : 'Falha na análise'}</small>}</div>
+      {organizer && organizer.count > 1 && <div className="attachment-card__order" role="group" aria-label={`Organizar ${attachment.filename}`}>
+        <button type="button" disabled={sending || organizer.index === 0} aria-label={`Mover ${attachment.filename} para a esquerda`} title="Mover para a esquerda" onClick={() => organizer.onMove(-1)}><ChevronLeft size={13} /></button>
+        <button type="button" disabled={sending || organizer.index === organizer.count - 1} aria-label={`Mover ${attachment.filename} para a direita`} title="Mover para a direita" onClick={() => organizer.onMove(1)}><ChevronRight size={13} /></button>
+      </div>}
       {workMode === 'visual' && attachment.role === 'reference' && attachment.mime.startsWith('image/') && <div className="visual-asset-intent" role="group" aria-label={`Uso no Mudar visual para ${attachment.filename}`}>
         <button type="button" aria-pressed={visualIntent === 'visual_reference'} onClick={() => setVisualIntent('visual_reference')}>Referência visual</button>
         <button type="button" aria-pressed={visualIntent === 'use_in_project'} onClick={() => setVisualIntent('use_in_project')}>Usar no projeto</button>
@@ -1069,14 +1149,17 @@ export function ChatPanel({ messages, connection, sending: appSending, canCancel
     !visualCodeAssociations || associationRevisionKey(record) !== associationRevisionKey(visualCodeAssociations));
   if (workspaceSection?.section === 'models3d') return <Model3DWorkspace projectDirectory={freeMode ? '' : assetDirectory} nativeAvailable={isTauri()} personalMode={freeMode} connection={connection} connectedProviders={connectedProviders} selectedModel={selectedModel} selectedModelConfigured={Boolean(selectedCatalogModel)} selectedModelSupportsTextInput={selectedModelSupportsTextInput} selectedModelSupportsTextOutput={selectedModelSupportsTextOutput} selectedVariantConfigured={selectedVariantConfigured} onConfigureProfile={() => workspaceSection.navigate('settings')} onDedicatedSessionCreated={onDedicatedSessionCreated} />;
   if (workspaceSection && workspaceSection.section !== 'chat') return null;
+  const visualSupportOpen = compact && workMode !== 'general' && Boolean(onWorkModeChange);
+  const visualSupportTitle = workMode === 'visual' ? 'Mudar visual' : 'Analisar visual';
+  const closeVisualSupport = () => onWorkModeChange?.('general');
 
   return (
-    <section className={`panel chat${pendingQuestionForms.length > 0 ? ' chat--awaiting-question' : ''}${drawerCollapsed ? ' chat--drawer-collapsed' : ''}`} aria-label="Conversa com Normandy" onDragOver={(event) => { if (event.dataTransfer.types.includes('Files')) { event.preventDefault(); setDragTarget(workMode === 'visual_analysis' && attachmentMode === 'compare' ? (!currentImage ? 'current' : 'target') : null); } }} onDragLeave={(event) => { if (event.currentTarget === event.target) setDragTarget(null); }} onDrop={(event) => onDrop(event)}>
-      <div className="panel-heading chat__heading"><div><span className="eyebrow">ESPAÇO DE TRABALHO</span><h2>Conversa</h2></div><span className={`chat__connection chat__connection--${connection}${operationInProgress ? ' chat__connection--busy' : ''}`}>{operationInProgress ? <LoaderCircle size={12} className="spin" aria-hidden="true" /> : <i />} {operationInProgress ? executionLabel : connectionLabel[connection]}</span>{workMode === 'visual_analysis' && !freeMode && onLoadVisualAnalyses && <button type="button" className="icon-button" aria-label="Consultar histórico de análises visuais" title="Consultar histórico de análises visuais" disabled={visualAnalysisHistoryBusy || !activeSessionId} onClick={() => void loadSavedVisualAnalyses()}><Clock3 size={14} /></button>}<button type="button" className="panel-collapse-button" aria-expanded={!drawerCollapsed} aria-label={drawerCollapsed ? 'Expandir conversa' : 'Minimizar conversa'} onClick={() => setDrawerCollapsed((value) => !value)}><ChevronDown size={14} /></button></div>
+    <section className={`panel chat${compact ? ' chat--compact' : ''}${pendingQuestionForms.length > 0 ? ' chat--awaiting-question' : ''}${drawerCollapsed ? ' chat--drawer-collapsed' : ''}`} aria-label="Conversa com Normandy" onDragOver={(event) => { if (event.dataTransfer.types.includes('Files')) { event.preventDefault(); setDragTarget(workMode === 'visual_analysis' && attachmentMode === 'compare' ? (!currentImage ? 'current' : 'target') : null); } }} onDragLeave={(event) => { if (event.currentTarget === event.target) setDragTarget(null); }} onDrop={(event) => onDrop(event)}>
+      <div className="panel-heading chat__heading"><div><span className="eyebrow">ESPAÇO DE TRABALHO</span><h2>Conversa</h2></div><span className={`chat__connection chat__connection--${connection}${operationInProgress ? ' chat__connection--busy' : ''}`}>{operationInProgress ? <LoaderCircle size={12} className="spin" aria-hidden="true" /> : <i />} {operationInProgress ? executionLabel : connectionLabel[connection]}</span>{workMode === 'visual_analysis' && !freeMode && onLoadVisualAnalyses && <button type="button" className="icon-button" aria-label="Consultar histórico de análises visuais" title="Consultar histórico de análises visuais" disabled={visualAnalysisHistoryBusy || !activeSessionId} onClick={() => void loadSavedVisualAnalyses()}><Clock3 size={14} /></button>}{!compact && <button type="button" className="panel-collapse-button" aria-expanded={!drawerCollapsed} aria-label={drawerCollapsed ? 'Expandir conversa' : 'Minimizar conversa'} onClick={() => setDrawerCollapsed((value) => !value)}><ChevronDown size={14} /></button>}</div>
       {!drawerCollapsed && <>
       {freeMode && <div className="free-mode-notice"><strong>Modo Conversa livre isolada</strong><span>Instância, sessões, instruções e autenticação próprias. Ferramentas de programação bloqueadas.</span></div>}
       {demoLabel && <div className="visual-demo-banner" role="note">{demoLabel}</div>}
-      <div className="chat__messages" ref={scrollRef}>
+       <div className="chat__messages" ref={scrollRef} onScroll={updateHistoryScrollPosition}>
         {messages.length === 0 && <div className="chat-empty"><div className="chat-empty__icon"><Bot size={22} /></div><h3>Olá, sou a Normandy.</h3><p>{freeMode ? 'Converse sem selecionar um projeto. Conecte um provedor pessoal para começar.' : 'Conecte ao OpenCode e escolha um projeto para começar uma conversa real com seu agente.'}</p><span className="muted-label">Nenhuma mensagem nesta sessão</span></div>}
         {messages.map((message) => <article className={`message message--${message.role}`} key={message.id}>
           <div className="message__avatar">{message.role === 'assistant' ? <img src={freeMode && personalPortraitUrl ? personalPortraitUrl : avatarUrl} alt="" /> : <UserRound size={17} />}</div>
@@ -1108,15 +1191,18 @@ export function ChatPanel({ messages, connection, sending: appSending, canCancel
           <span>{currentActivity?.title ?? executionLabel}</span>
           {currentActivity?.filePath && <small>{currentActivity.filePath}</small>}
         </div>}
-       </div>
+        </div>
+        {showScrollToBottom && <button type="button" className="chat__scroll-to-bottom" aria-label="Voltar ao final da conversa" onClick={scrollConversationToBottom}><ArrowDown size={13} /> Voltar ao final</button>}
+        <VisualModePortal open={visualSupportOpen} title={visualSupportTitle} hint="Conteúdo do modo aberto em modal para não ocupar o card. Selecione Geral para fechar." onClose={closeVisualSupport}>
+       <div className="chat__composer-support">
        {pendingQuestionForms.length > 0 && <div className="chat-question-list">{pendingQuestionForms.map((form) => <ChatQuestionForm key={form.id} form={form} connected={connected || questionFormsConnected} canAbortExecution={canCancel} onReply={(answer) => onReplyToQuestionForm?.(form, answer) ?? Promise.reject(new Error('A integração Forms ainda não está disponível.'))} onCancel={() => onCancelQuestionForm?.(form) ?? Promise.reject(new Error('A integração Forms ainda não está disponível.'))} onAbortExecution={onCancel} />)}</div>}
        {(error || copyError) && <div className="inline-error" role="alert">{error ?? copyError}</div>}
-      <div className="attachment-composer" aria-label="Anexos da mensagem">
-        {workMode !== 'visual' && <div className="attachment-composer__modes" role="group" aria-label="Modo de anexos">
-          {workMode !== 'visual_analysis' && <button type="button" className="attachment-mode attachment-mode--active" aria-pressed="true" disabled={sending || attachmentBusy} onClick={() => { clearActiveVisualAnalysis(); setAttachmentError(null); simpleFileInputRef.current?.click(); }}><Paperclip size={13} /> Anexo simples</button>}
-          {workMode === 'visual_analysis' && <button type="button" className={attachmentMode === 'compare' ? 'attachment-mode attachment-mode--active' : 'attachment-mode'} aria-pressed={attachmentMode === 'compare'} onClick={() => { clearActiveVisualAnalysis(); setAttachmentMode('compare'); setAttachmentError(null); }}><ImagePlus size={13} /> Comparar visual</button>}
-          {freeMode && <button type="button" className="attachment-mode" aria-label="Abrir Assets pessoais" aria-haspopup="dialog" onClick={() => setPersonalAssetsOpen(true)}>Assets pessoais</button>}
-        </div>}
+       <div className="attachment-composer" aria-label="Anexos da mensagem">
+         {workMode === 'visual_analysis' && <div className="attachment-composer__modes" role="group" aria-label="Modo de anexos">
+           <button type="button" className={attachmentMode === 'compare' ? 'attachment-mode attachment-mode--active' : 'attachment-mode'} aria-pressed={attachmentMode === 'compare'} onClick={() => { clearActiveVisualAnalysis(); setAttachmentMode('compare'); setAttachmentError(null); }}><ImagePlus size={13} /> Comparar visual</button>
+           {freeMode && <button type="button" className="attachment-mode" aria-label="Abrir Assets pessoais" aria-haspopup="dialog" onClick={() => setPersonalAssetsOpen(true)}>Assets pessoais</button>}
+         </div>}
+         {freeMode && workMode === 'general' && <div className="attachment-composer__modes" role="group" aria-label="Assets pessoais"><button type="button" className="attachment-mode" aria-label="Abrir Assets pessoais" aria-haspopup="dialog" onClick={() => setPersonalAssetsOpen(true)}>Assets pessoais</button></div>}
          {workMode !== 'visual' && <input ref={simpleFileInputRef} className="attachment-file-input" type="file" accept={attachmentAccept()} multiple aria-label="Selecionar anexos" onChange={(event) => { void addFiles(Array.from(event.target.files ?? [])); event.currentTarget.value = ''; }} />}
          {workMode === 'visual' && <label className="visual-route-field">
            <span>Rota da página <strong>Obrigatória</strong></span>
@@ -1136,7 +1222,11 @@ export function ChatPanel({ messages, connection, sending: appSending, canCancel
                     <small>PNG, JPEG ou WebP · até {attachmentDisplaySize(MAX_IMAGE_BYTES)} por imagem · {MAX_ATTACHMENT_COUNT} imagens · total até {attachmentDisplaySize(MAX_ATTACHMENT_TOTAL_BYTES)}</small>
                     <small>Selecione várias, arraste e solte ou cole com Ctrl+V. Originais novos são salvos em Assets do Projeto.</small>
                   </div>
-                  : <div className="objective-reference__grid" aria-label="Imagens OBJETIVO anexadas">{objectiveReferences.map((attachment) => <div className="objective-reference__item" key={attachment.id}>{renderAttachmentCard(attachment)}</div>)}</div>}
+                  : <div className="objective-reference__grid" aria-label="Imagens OBJETIVO anexadas">{objectiveReferences.map((attachment, index) => <div className="objective-reference__item" key={attachment.id}>{renderAttachmentCard(attachment, {
+                    index,
+                    count: objectiveReferences.length,
+                    onMove: (direction) => updateObjectiveReferenceList((current) => reorderItem(current, index, direction)),
+                  })}</div>)}</div>}
               </div>
            </div>
           </div> : workMode === 'visual_analysis' && attachmentMode === 'compare' ? <div className="comparison-cards">
@@ -1146,8 +1236,7 @@ export function ChatPanel({ messages, connection, sending: appSending, canCancel
              {card.value ? <div className="comparison-card__selected">{renderAttachmentCard(card.value)}<button type="button" className="secondary-button" onClick={() => card.input.current?.click()} disabled={sending}>Substituir</button></div> : <button type="button" className="comparison-card__dropzone" onClick={() => card.input.current?.click()} disabled={sending || attachmentBusy}><ImagePlus size={20} /><strong>{dragTarget === card.role ? 'Solte a imagem aqui' : attachmentBusy ? 'Validando imagem…' : 'Selecionar ou soltar imagem'}</strong><small>PNG, JPEG ou WebP · até 5 MiB</small><small>Também é possível colar uma captura quando este cartão estiver focado</small></button>}
            </div>)}
          </div> : <>
-            {activeSimpleAttachments.length > 0 && <div className="attachment-list">{activeSimpleAttachments.map(renderAttachmentCard)}</div>}
-          </>}
+           </>}
          {draftBeforeContinuation && <button type="button" className="secondary-button" onClick={() => { setDraft(draftBeforeContinuation.draft); setAttachments(draftBeforeContinuation.attachments); setVisualAnalysisAttachments(draftBeforeContinuation.visualAnalysisAttachments); setCurrentImage(draftBeforeContinuation.currentImage); setTargetImage(draftBeforeContinuation.targetImage); updateObjectiveReferenceList(() => draftBeforeContinuation.objectiveReferences); setAttachmentMode(draftBeforeContinuation.mode); setDraftBeforeContinuation(null); }}>Restaurar rascunho anterior</button>}
         {attachmentError && <p className="inline-error" role="alert">{attachmentError}</p>}
         {pendingAttachments.length > 0 && !modelAttachmentCompatible && <p className="provider-settings__notice" role="status">Selecione explicitamente um modelo cujo catálogo confirme suporte a {needsImage ? 'imagens' : 'texto'} para enviar estes anexos. A Normandy não trocará de modelo automaticamente.</p>}
@@ -1170,23 +1259,27 @@ export function ChatPanel({ messages, connection, sending: appSending, canCancel
          </div>
          {visualCodeAssociationHistory !== null && <div className="visual-code-associations__history" role="region" aria-label="Registros anteriores de associações ao código">{visualCodeAssociationHistory.length === 0 ? <small>Nenhum registro salvo nesta sessão e worktree.</small> : priorVisualCodeAssociations?.length === 0 ? <small>O resultado atual já representa a revisão mais recente; não há outra revisão anterior.</small> : priorVisualCodeAssociations?.map((record) => <details key={`${record.analysisId}-${associationRevisionKey(record)}`}><summary>{record.analysisId} · {new Date(record.createdAt).toLocaleString('pt-BR')} · {record.regions.length} região(ões){record.renderedPage ? ` · DOM ${record.renderedPage.route}` : ' · fonte estática'}</summary>{renderVisualCodeAssociationRecord(record)}</details>)}</div>}
        </section>}
-       <div className="model-picker"><span className="model-picker__label">MODELO DA CONVERSA</span><ModelPicker providers={providers} selectedModel={selectedModel} freeMode={freeMode} onSelectModel={onSelectModel} />{selectedModel && (() => { const variants = Object.keys(selectedCatalogModel?.variants ?? {}); return variants.length ? <select aria-label="Variante do modelo" value={selectedModel.variant ?? ''} onChange={(event) => onSelectModel({ ...selectedModel, variant: event.target.value || undefined })}><option value="">Variante padrão</option>{variants.map((variant) => <option key={variant} value={variant}>{variant}</option>)}</select> : null; })()}</div>
-      {freeMode && selectableModels.length === 0 && <p className="provider-settings__notice" role="status">O perfil pessoal não retornou modelos configurados. Verifique autenticação e configuração do provedor pessoal nas Configurações; o catálogo dos projetos não é usado aqui.</p>}
+       {freeMode && selectableModels.length === 0 && <p className="provider-settings__notice" role="status">O perfil pessoal não retornou modelos configurados. Verifique autenticação e configuração do provedor pessoal nas Configurações; o catálogo dos projetos não é usado aqui.</p>}
       {selectedModel && !selectedCatalogModel && <p className="provider-settings__notice" role="status">O modelo {selectedModel.providerID}/{selectedModel.modelID} não está configurado no perfil {freeMode ? 'pessoal' : 'ativo'}. Escolha um modelo listado neste catálogo; ele não será substituído automaticamente.</p>}
-      {operationElsewhere && <p className="chat-question__notice" role="status">Uma operação está sendo acompanhada no projeto de origem. O envio permanece bloqueado até a confirmação do término ou cancelamento.</p>}
-      <form className="composer" onSubmit={submit}>
-        <div className="work-mode-selector" role="group" aria-label="Modo de trabalho">
-          <button type="button" className={workMode === 'general' ? 'work-mode-selector__option work-mode-selector__option--active' : 'work-mode-selector__option'} aria-pressed={workMode === 'general'} disabled={sending} onClick={() => onWorkModeChange?.('general')}>Geral</button>
-          <button type="button" className={workMode === 'visual_analysis' ? 'work-mode-selector__option work-mode-selector__option--active' : 'work-mode-selector__option'} aria-pressed={workMode === 'visual_analysis'} disabled={sending || freeMode} title={freeMode ? 'Analisar visual está disponível no modo Projeto.' : undefined} onClick={() => onWorkModeChange?.('visual_analysis')}><Eye size={12} /> Analisar visual</button>
-          <button type="button" className={workMode === 'visual' ? 'work-mode-selector__option work-mode-selector__option--active' : 'work-mode-selector__option'} aria-pressed={workMode === 'visual'} disabled={sending || freeMode} title={freeMode ? 'Mudar visual está disponível no modo Projeto.' : undefined} onClick={() => onWorkModeChange?.('visual')}><Palette size={12} /> Mudar visual</button>
-        </div>
+       {operationElsewhere && <p className="chat-question__notice" role="status">Uma operação está sendo acompanhada no projeto de origem. O envio permanece bloqueado até a confirmação do término ou cancelamento.</p>}
+       </div>
+       </VisualModePortal>
+        <form className="composer" onSubmit={submit}>
+         <div className="composer__controls">
+          <div className="work-mode-selector" role="group" aria-label="Modo de trabalho">
+            <button type="button" className={workMode === 'general' ? 'work-mode-selector__option work-mode-selector__option--active' : 'work-mode-selector__option'} aria-pressed={workMode === 'general'} disabled={sending} onClick={() => onWorkModeChange?.('general')}>Geral</button>
+            <button type="button" className={workMode === 'visual_analysis' ? 'work-mode-selector__option work-mode-selector__option--active' : 'work-mode-selector__option'} aria-pressed={workMode === 'visual_analysis'} disabled={sending || freeMode} title={freeMode ? 'Analisar visual está disponível no modo Projeto.' : undefined} onClick={() => onWorkModeChange?.('visual_analysis')}><Eye size={12} /> Analisar visual</button>
+            <button type="button" className={workMode === 'visual' ? 'work-mode-selector__option work-mode-selector__option--active' : 'work-mode-selector__option'} aria-pressed={workMode === 'visual'} disabled={sending || freeMode} title={freeMode ? 'Mudar visual está disponível no modo Projeto.' : undefined} onClick={() => onWorkModeChange?.('visual')}><Palette size={12} /> Mudar visual</button>
+          </div>
+          <div className="model-picker"><span className="model-picker__label">MODELO DA CONVERSA</span><ModelPicker providers={providers} selectedModel={selectedModel} freeMode={freeMode} onSelectModel={onSelectModel} />{selectedModel && (() => { const variants = Object.keys(selectedCatalogModel?.variants ?? {}); return variants.length ? <select aria-label="Variante do modelo" value={selectedModel.variant ?? ''} onChange={(event) => onSelectModel({ ...selectedModel, variant: event.target.value || undefined })}><option value="">Variante padrão</option>{variants.map((variant) => <option key={variant} value={variant}>{variant}</option>)}</select> : null; })()}</div>
+         </div>
         <div
           className="composer__resize-handle"
           role="separator"
           aria-label="Ajustar altura da área de escrita"
           aria-orientation="horizontal"
           aria-controls="chat-message-draft"
-          aria-valuemin={MIN_DRAFT_HEIGHT}
+          aria-valuemin={draftHeightMin}
           aria-valuemax={draftHeightMax}
           aria-valuenow={Math.min(draftHeight, draftHeightMax)}
           aria-valuetext={`${Math.min(draftHeight, draftHeightMax)} pixels de altura`}
@@ -1200,7 +1293,7 @@ export function ChatPanel({ messages, connection, sending: appSending, canCancel
             const start = draftResizeStart.current;
             if (!start || start.pointerId !== event.pointerId) return;
             const nextHeight = start.height + start.clientY - event.clientY;
-            setDraftHeight(Math.max(MIN_DRAFT_HEIGHT, Math.min(draftHeightMax, nextHeight)));
+            setDraftHeight(Math.max(draftHeightMin, Math.min(draftHeightMax, nextHeight)));
           }}
           onPointerUp={() => { draftResizeStart.current = null; }}
           onPointerCancel={() => { draftResizeStart.current = null; }}
@@ -1209,18 +1302,28 @@ export function ChatPanel({ messages, connection, sending: appSending, canCancel
             if (event.key === 'ArrowUp' || event.key === 'ArrowDown' || event.key === 'Home' || event.key === 'End') {
               event.preventDefault();
               setDraftHeight((height) => {
-                if (event.key === 'Home') return MIN_DRAFT_HEIGHT;
+                if (event.key === 'Home') return draftHeightMin;
                 if (event.key === 'End') return draftHeightMax;
                 const change = event.key === 'ArrowUp' ? 20 : -20;
-                return Math.max(MIN_DRAFT_HEIGHT, Math.min(draftHeightMax, height + change));
+                return Math.max(draftHeightMin, Math.min(draftHeightMax, height + change));
               });
             }
           }}
-        >
-          <span aria-hidden="true" />
-        </div>
-        <textarea id="chat-message-draft" value={draft} onChange={(event) => setDraft(event.target.value)} onPaste={onPaste} placeholder={connected ? 'Escreva para Normandy…' : freeMode ? 'Conecte um provedor pessoal para enviar mensagens' : 'Conecte ao OpenCode para enviar mensagens'} disabled={!connected || sending} rows={4} style={{ height: `${Math.min(draftHeight, draftHeightMax)}px` }} onKeyDown={(event) => { if (event.key === 'Enter' && (event.ctrlKey || event.metaKey)) { event.preventDefault(); event.currentTarget.form?.requestSubmit(); } }} aria-label="Mensagem" />
-          <div className="composer__footer"><span>{operationElsewhere ? 'Outra sessão deste worktree está em execução' : sending ? 'Acompanhe o estado em Atividades' : freeMode && !selectedModel ? 'Selecione um modelo pessoal' : freeMode && !selectedCatalogModel ? 'Modelo não configurado no perfil pessoal' : connected ? 'Ctrl + Enter para enviar' : freeMode ? 'Aguardando conexão pessoal' : 'Aguardando conexão local'}</span>{canPrepareContinuation && workMode !== 'visual' && <button className="secondary-button" type="button" disabled={continuationBusy || sending || operationElsewhere} onClick={() => void prepareContinuation()}><RotateCcw size={13} />{continuationBusy ? 'Verificando…' : 'Preparar continuação'}</button>}{canCancel ? <button className="cancel-button" type="button" onClick={() => void onCancel()} aria-label="Cancelar execução" title="Cancelar execução"><Square size={14} /></button> : <button className="send-button" type="submit" disabled={!connected || operationElsewhere || (freeMode && (!selectedModel || !selectedCatalogModel)) || (!draft.trim() && outgoingSourceAttachments.length === 0 && !activeVisualAnalysis) || sending || attachmentBusy || (workMode === 'visual_analysis' && attachmentMode === 'compare' && (!currentImage || !targetImage)) || (outgoingSourceAttachments.length > 0 && !modelAttachmentCompatible)} aria-label="Enviar mensagem"><ArrowUp size={19} /></button>}</div>
+          >
+           <span aria-hidden="true" />
+         </div>
+         {workMode !== 'visual' && (workMode !== 'visual_analysis' || attachmentMode === 'simple') && activeSimpleAttachments.length > 0 && <div className="composer__attachments" aria-label="Miniaturas dos anexos selecionados">
+           {activeSimpleAttachments.map((attachment, index) => <div className="composer__attachment-item" key={attachment.id}>{renderAttachmentCard(attachment, {
+             index,
+             count: activeSimpleAttachments.length,
+             onMove: (direction) => updateActiveSimpleAttachments((current) => reorderItem(current, index, direction)),
+           })}</div>)}
+         </div>}
+         <div className="composer__input">
+           <textarea id="chat-message-draft" value={draft} onChange={(event) => setDraft(event.currentTarget.value)} onPaste={onPaste} placeholder={connected ? 'Escreva para Normandy…' : freeMode ? 'Conecte um provedor pessoal para enviar mensagens' : 'Conecte ao OpenCode para enviar mensagens'} disabled={!connected || sending} rows={4} style={{ height: `${Math.min(draftHeight, draftHeightMax)}px` }} onKeyDown={(event) => { if (event.key === 'Enter' && (event.ctrlKey || event.metaKey)) { event.preventDefault(); event.currentTarget.form?.requestSubmit(); } }} aria-label="Mensagem" />
+           {workMode === 'general' && <button type="button" className="composer__attachment-button" aria-label="Adicionar anexo" title="Adicionar anexo" disabled={sending || attachmentBusy} onClick={() => { clearActiveVisualAnalysis(); setAttachmentError(null); simpleFileInputRef.current?.click(); }}><Paperclip size={16} /></button>}
+         </div>
+          <div className="composer__footer"><span>{operationElsewhere ? 'Outra sessão deste worktree está em execução' : sending ? 'Acompanhe o estado em Atividades' : freeMode && !selectedModel ? 'Selecione um modelo pessoal' : freeMode && !selectedCatalogModel ? 'Modelo não configurado no perfil pessoal' : connected ? 'Ctrl + Enter para enviar' : freeMode ? 'Aguardando conexão pessoal' : 'Aguardando conexão local'}</span><div className="composer__footer-actions">{canPrepareContinuation && workMode !== 'visual' && <button className="secondary-button" type="button" disabled={continuationBusy || sending || operationElsewhere} onClick={() => void prepareContinuation()}><RotateCcw size={13} />{continuationBusy ? 'Verificando…' : 'Preparar continuação'}</button>}{onOpenLogs && <button className="composer__logs-button" type="button" aria-label="Abrir Logs / Terminal" title={logsRefreshedAt ? `Logs / Terminal · Atualizado ${new Date(logsRefreshedAt).toLocaleTimeString('pt-BR')}` : 'Logs / Terminal · aguardando atualização'} data-last-refresh={logsRefreshedAt === null ? '' : String(logsRefreshedAt)} onClick={onOpenLogs}><Terminal size={15} /></button>}{canCancel ? <button className="cancel-button" type="button" onClick={() => void onCancel()} aria-label="Cancelar execução" title="Cancelar execução"><Square size={14} /></button> : <button className="send-button" type="submit" disabled={!connected || operationElsewhere || (freeMode && (!selectedModel || !selectedCatalogModel)) || (!draft.trim() && outgoingSourceAttachments.length === 0 && !activeVisualAnalysis) || sending || attachmentBusy || (workMode === 'visual_analysis' && attachmentMode === 'compare' && (!currentImage || !targetImage)) || (outgoingSourceAttachments.length > 0 && !modelAttachmentCompatible)} aria-label="Enviar mensagem"><ArrowUp size={19} /></button>}</div></div>
        </form>
        </>}
        {freeMode && personalAssetsOpen && <div className="asset-preview-backdrop" role="presentation" onMouseDown={(event) => { if (event.target === event.currentTarget) setPersonalAssetsOpen(false); }}>

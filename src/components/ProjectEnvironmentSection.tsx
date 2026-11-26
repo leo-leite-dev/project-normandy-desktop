@@ -10,6 +10,9 @@ interface Props {
   nativeAvailable: boolean;
   finishStageBlocked?: boolean;
   compact?: boolean;
+  allowWorktreeSelection?: boolean;
+  strictWorktreeServer?: boolean;
+  summaryOnly?: boolean;
   onRepositoryRootChanged: (activeDirectory: string, repositoryRoot: string) => void;
 }
 
@@ -34,6 +37,9 @@ function serverStateLabel(server: ProjectDevServerInfo | null): string {
   if (server.state === 'starting') return server.verifiedForWorktree ? 'Iniciando · aguardando localhost' : 'Iniciando · origem não verificada';
   if (server.state === 'running') return server.verifiedForWorktree ? 'Em execução · worktree verificada' : 'Em execução · origem não verificada';
   if (server.state === 'failed') return 'Falha ao iniciar';
+  if (server.state === 'unavailable') return 'Estado indisponível · falha de comunicação';
+  if (server.state === 'unassociated') return 'Frontend ativo · associação perdida';
+  if (server.state === 'ambiguous') return 'Frontend ativo · entrada ambígua';
   return server.verifiedForWorktree ? 'Conectado · worktree verificada' : 'Conectado · origem não verificada';
 }
 
@@ -42,12 +48,17 @@ function serverStateTitle(server: ProjectDevServerInfo | null): string {
   if (server.state === 'starting') return server.verifiedForWorktree ? 'Servidor iniciado nesta worktree; aguardando resposta do localhost.' : 'Servidor iniciado, mas a origem na worktree não pôde ser verificada.';
   if (server.state === 'running') return server.verifiedForWorktree ? 'Servidor em execução iniciado nesta worktree.' : 'Servidor em execução com origem não verificada.';
   if (server.state === 'failed') return 'O script de desenvolvimento falhou ao iniciar.';
+  if (server.state === 'unavailable') return server.error ?? 'A Normandy não conseguiu consultar o estado atual do localhost.';
+  if (server.state === 'unassociated') return server.error ?? 'Um frontend responde, mas a associação com esta worktree não pôde ser confirmada.';
+  if (server.state === 'ambiguous') return server.error ?? 'Mais de um frontend está associado; a entrada principal não foi escolhida automaticamente.';
   return server.verifiedForWorktree ? 'Conectado e verificado nesta worktree.' : 'Conectado, mas a origem na worktree não pôde ser verificada.';
 }
 
 function serverOriginLabel(server: ProjectDevServerInfo | null): string {
   if (!server) return 'Servidor local';
   if (server.scriptName) return 'Servidor gerenciado';
+  if (server.state === 'unassociated') return 'Frontend sem vínculo';
+  if (server.state === 'ambiguous') return 'Frontends ambíguos';
   return server.verifiedForWorktree ? 'Frontend detectado na worktree' : 'Conexão manual';
 }
 
@@ -80,7 +91,7 @@ function urlPort(value: string): string {
   } catch { return 'desconhecida'; }
 }
 
-export function ProjectEnvironmentSection({ activeDirectory, nativeAvailable, finishStageBlocked = false, compact = false, onRepositoryRootChanged }: Props) {
+export function ProjectEnvironmentSection({ activeDirectory, nativeAvailable, finishStageBlocked = false, compact = false, allowWorktreeSelection = true, strictWorktreeServer = false, summaryOnly = false, onRepositoryRootChanged }: Props) {
   const [expanded, setExpanded] = useState(true);
   const [snapshot, setSnapshot] = useState<ProjectWorktreeSnapshot | null>(null);
   const [scripts, setScripts] = useState<ProjectDevScript[]>([]);
@@ -128,7 +139,8 @@ export function ProjectEnvironmentSection({ activeDirectory, nativeAvailable, fi
         if (!isCurrentRequest()) return;
         setSnapshot(nextSnapshot);
         serverSelectionDirectory = nextSnapshot.worktrees.find((worktree) => worktree.current)?.path ?? activeDirectory;
-        savedManualSelection = projectLocalhostSelectionFor(serverSelectionDirectory);
+        const savedSelection = projectLocalhostSelectionFor(serverSelectionDirectory);
+        savedManualSelection = savedSelection;
         savedLocalhostDraft = projectLocalhostDraftFor(serverSelectionDirectory);
         onRepositoryRootChanged(activeDirectory, nextSnapshot.repositoryRoot);
       } catch (reason) {
@@ -155,29 +167,22 @@ export function ProjectEnvironmentSection({ activeDirectory, nativeAvailable, fi
        else errors.push(nextServer.reason instanceof Error ? nextServer.reason.message : 'Não foi possível consultar o servidor gerenciado.');
         const restoredManual = nextManualServer.status === 'fulfilled' ? nextManualServer.value : null;
         if (savedManualSelection?.url && restoredManual?.url
+          && (!strictWorktreeServer || restoredManual.verifiedForWorktree)
           && ['connected', 'running'].includes(restoredManual.state)
           && restoredManual.httpStatus !== null && restoredManual.httpStatus >= 200 && restoredManual.httpStatus < 300) {
           rememberProjectLocalhostSelection(serverSelectionDirectory, restoredManual);
           setManualServer({ directory: serverSelectionDirectory, info: restoredManual });
           setUrlDraft(restoredManual.url);
-        } else if (savedManualSelection?.url) {
-          clearProjectLocalhostSelection(serverSelectionDirectory);
-          clearProjectLocalhostDraft(serverSelectionDirectory);
-          setManualServer(null);
-          const recoveredFrontend = nextServer.status === 'fulfilled'
-            && nextServer.value.verifiedForWorktree
-            && nextServer.value.url
-            && ['connected', 'running'].includes(nextServer.value.state)
-            && nextServer.value.httpStatus !== null
-            && nextServer.value.httpStatus >= 200 && nextServer.value.httpStatus < 300
-            ? nextServer.value : null;
-          setUrlDraft(recoveredFrontend?.url ?? '');
-          const failure = nextManualServer.status === 'rejected'
-            ? errorMessage(nextManualServer.reason, 'A conexão salva não respondeu como frontend.')
-            : restoredManual?.error ?? 'A conexão salva não respondeu com um frontend HTTP válido.';
-          errors.push(recoveredFrontend
-            ? `A conexão localhost antiga foi descartada; retomado o frontend confirmado da worktree em ${recoveredFrontend.url}. ${failure}`
-            : `A conexão localhost antiga foi descartada por estar inválida ou indisponível. ${failure}`);
+         } else if (savedManualSelection?.url) {
+           const detail = nextManualServer.status === 'rejected'
+             ? errorMessage(nextManualServer.reason, 'A conexão salva não respondeu como frontend.')
+             : restoredManual?.error ?? 'A Normandy não confirmou a associação atual deste frontend à worktree.';
+           const preservedSelection = restoredManual
+             ? { ...restoredManual, state: restoredManual.verifiedForWorktree ? restoredManual.state : 'unassociated' as const, verifiedForWorktree: restoredManual.verifiedForWorktree }
+             : { ...savedManualSelection, state: 'unavailable' as const, verifiedForWorktree: false, httpStatus: null, error: detail };
+           setManualServer({ directory: serverSelectionDirectory, info: preservedSelection });
+           setUrlDraft(savedManualSelection.url);
+           errors.push(`A seleção salva foi preservada, mas não será tratada como conectada até a worktree ser confirmada novamente. ${detail}`);
         } else if (savedLocalhostDraft) {
          setUrlDraft(savedLocalhostDraft);
        } else if (nextServer.status === 'fulfilled' && nextServer.value.url && ['running', 'connected'].includes(nextServer.value.state) && nextServer.value.verifiedForWorktree && nextServer.value.httpStatus !== null && nextServer.value.httpStatus >= 200 && nextServer.value.httpStatus < 300) {
@@ -194,7 +199,7 @@ export function ProjectEnvironmentSection({ activeDirectory, nativeAvailable, fi
     } finally {
       if (isCurrentRequest()) setBusy(false);
     }
-  }, [activeDirectory, nativeAvailable, onRepositoryRootChanged]);
+  }, [activeDirectory, nativeAvailable, onRepositoryRootChanged, strictWorktreeServer]);
 
   const refreshServer = useCallback(async () => {
     if (!nativeAvailable || !activeDirectory) return;
@@ -208,9 +213,14 @@ export function ProjectEnvironmentSection({ activeDirectory, nativeAvailable, fi
       setManagedServer(nextServer);
       const selectionDirectory = activeWorktree?.path ?? activeDirectory;
       const selectedManual = projectLocalhostSelectionFor(selectionDirectory);
-      if (selectedManual) {
+      if (selectedManual && (!strictWorktreeServer || selectedManual.verifiedForWorktree)) {
         setManualServer({ directory: selectionDirectory, info: selectedManual });
         setUrlDraft(selectedManual.url ?? '');
+      } else if (selectedManual && strictWorktreeServer) {
+        clearProjectLocalhostSelection(selectionDirectory);
+        clearProjectLocalhostDraft(selectionDirectory);
+        setManualServer(null);
+        setUrlDraft('');
       } else if (projectLocalhostDraftFor(selectionDirectory)) {
         setUrlDraft(projectLocalhostDraftFor(selectionDirectory) ?? '');
       } else if (nextServer.url && ['running', 'connected'].includes(nextServer.state) && nextServer.verifiedForWorktree && nextServer.httpStatus !== null && nextServer.httpStatus >= 200 && nextServer.httpStatus < 300) {
@@ -229,7 +239,7 @@ export function ProjectEnvironmentSection({ activeDirectory, nativeAvailable, fi
     } finally {
       serverStatusInFlight.current.delete(requestKey);
     }
-  }, [activeDirectory, activeWorktree?.path, nativeAvailable]);
+  }, [activeDirectory, activeWorktree?.path, nativeAvailable, strictWorktreeServer]);
 
   useEffect(() => {
     setSnapshot(null); setScripts([]); setCandidates([]); setManagedServer(null);
@@ -260,19 +270,19 @@ export function ProjectEnvironmentSection({ activeDirectory, nativeAvailable, fi
     ?? (manualServer?.directory === serverSelectionDirectory ? manualServer.info : null);
   const localhostDraft = projectLocalhostDraftFor(serverSelectionDirectory);
   const server = connectedServer ?? managedServer;
-  const switchBlocked = operationInProgress || finishRunning || ['starting', 'running'].includes(managedServer?.state ?? '');
+  const switchBlocked = operationInProgress || finishRunning || Boolean(managedServer?.scriptName && managedServer.state !== 'stopped');
   const rootIsWorktree = Boolean(snapshot && activeWorktree && normalizedDirectory(snapshot.repositoryRoot) === normalizedDirectory(activeWorktree.path));
-  const canStopServer = Boolean(managedServer?.scriptName && managedServer.worktreePath === activeWorktree?.path && ['starting', 'running'].includes(managedServer.state));
+  const canStopServer = Boolean(managedServer?.scriptName && managedServer.worktreePath === activeWorktree?.path && managedServer.state !== 'stopped');
   const verifiedFrontendAvailable = Boolean(managedServer?.verifiedForWorktree && !managedServer.scriptName && ['connected', 'running'].includes(managedServer.state));
-  const canOpenLocal = Boolean(server?.url && server.state !== 'stopped');
+  const canOpenLocal = Boolean(server?.url && server.state !== 'stopped' && (!strictWorktreeServer || server.verifiedForWorktree));
   const finalizationBlocked = finishStageBlocked || operationInProgress || finishRunning;
   const lastFinishResult = finishProgress[finishProgress.length - 1] ?? null;
   const worktreeBlockedReason = finishRunning
     ? 'Troca bloqueada enquanto Finalizar etapa está em andamento.'
     : operationInProgress
       ? 'Troca bloqueada enquanto uma tarefa ou prévia está ativa.'
-      : ['starting', 'running'].includes(managedServer?.state ?? '')
-        ? 'Troca bloqueada enquanto o servidor local está em execução.'
+      : managedServer?.scriptName && managedServer.state !== 'stopped'
+        ? 'Troca bloqueada enquanto um servidor gerenciado pode continuar ativo. Pare-o explicitamente antes de trocar.'
         : switchBusy ? 'Aguarde a confirmação da troca de worktree.' : busy ? 'Aguarde a operação do ambiente terminar.' : null;
   const finishBlockedReason = !nativeAvailable
     ? 'Finalizar etapa está disponível somente na janela desktop.'
@@ -310,6 +320,11 @@ export function ProjectEnvironmentSection({ activeDirectory, nativeAvailable, fi
     try {
       const connected = await projectEnvironment.connectLocalhost(activeDirectory, url);
       const selectionDirectory = activeWorktree?.path ?? activeDirectory;
+      if (strictWorktreeServer && (!connected.verifiedForWorktree || !connected.url
+        || !['connected', 'running'].includes(connected.state)
+        || connected.httpStatus === null || connected.httpStatus < 200 || connected.httpStatus >= 300)) {
+        throw new Error('Conexão recusada: a Normandy não confirmou que esse frontend pertence à worktree selecionada.');
+      }
       if (!connected.verifiedForWorktree) {
         const accepted = window.confirm(`O servidor respondeu HTTP ${connected.httpStatus}, mas a Normandy não consegue comprovar que foi iniciado nesta worktree. Conectar mesmo assim?`);
         if (!accepted) { clearProjectLocalhostDraft(selectionDirectory); return; }
@@ -438,7 +453,7 @@ export function ProjectEnvironmentSection({ activeDirectory, nativeAvailable, fi
           <span className={`project-environment__chip ${activeWorktree.prunable || activeWorktree.locked || activeWorktree.dirty || !activeWorktree.projectDirectoryAvailable ? 'project-environment__chip--dirty' : 'project-environment__chip--clean'}`} title={worktreeStatus(activeWorktree)}>{worktreeStatusShort(activeWorktree)}</span>
         </div>
         {!rootIsWorktree && <code className="project-environment__path" title={activeWorktree.path}>{activeWorktree.path}</code>}
-        <label className="project-environment__field">Worktree
+        {allowWorktreeSelection && <label className="project-environment__field">Worktree
           <span className="project-environment__disabled-tooltip project-environment__disabled-tooltip--block" tabIndex={worktreeBlockedReason ? 0 : undefined} role={worktreeBlockedReason ? 'note' : undefined} aria-label={worktreeBlockedReason ?? undefined} title={worktreeBlockedReason ?? undefined} data-tooltip={worktreeBlockedReason ?? undefined}>
           <select aria-label="Selecionar worktree" value={activeWorktree.projectDirectory} disabled={switchBlocked || switchBusy || busy} title={worktreeBlockedReason ?? undefined} onChange={(event) => void selectWorktree(event.currentTarget.value)}>
           {snapshot.worktrees.map((worktree) => {
@@ -449,8 +464,8 @@ export function ProjectEnvironmentSection({ activeDirectory, nativeAvailable, fi
           })}
           </select>
           </span>
-        </label>
-        <div className="project-environment__actions">
+        </label>}
+        {!summaryOnly && <div className="project-environment__actions">
           <span className="project-environment__disabled-tooltip project-environment__disabled-tooltip--inline" tabIndex={finishBlockedReason ? 0 : undefined} role={finishBlockedReason ? 'note' : undefined} aria-label={finishBlockedReason ?? undefined} title={finishBlockedReason ?? undefined} data-tooltip={finishBlockedReason ?? undefined}>
           <button type="button" className="secondary-button project-environment__finish" disabled={!nativeAvailable || busy || finishPlanBusy || finishRunning || finalizationBlocked || !activeWorktree} title={finishBlockedReason ?? 'Revisar arquivos, commit e Pull Request antes de confirmar.'} onClick={() => void prepareFinishStage()}>
             {finishPlanBusy || finishRunning ? <LoaderCircle size={12} className="spin" /> : <GitPullRequest size={12} />}
@@ -459,19 +474,19 @@ export function ProjectEnvironmentSection({ activeDirectory, nativeAvailable, fi
           </span>
           {finishError && !finishPlan && <small className="project-environment__error" role="alert">{finishError}</small>}
           {!finishPlan && lastFinishResult && <small className={lastFinishResult.state === 'failed' ? 'finish-stage-result finish-stage-result--failed' : 'finish-stage-result'} role="status">{lastFinishResult.detail}</small>}
-        </div>
+        </div>}
       </div>}
-      <div className="project-environment__block">
+      {!summaryOnly && <div className="project-environment__block">
         <div className="project-environment__section-title">
-          <Wifi size={12} /><strong>Servidor local</strong>
+          <Wifi size={12} /><strong>Servidor do projeto · frontend localhost</strong>
           <span className={`project-environment__chip project-environment__chip--${server?.state ?? 'stopped'}`} role="status" title={serverStateTitle(server)}>
             {connectedServer ? 'Selecionado manualmente · ' : `${serverOriginLabel(server)} · `}{serverStateLabel(server)}{server?.url ? ` · :${urlPort(server.url)}` : ''}
           </span>
           {(server?.httpStatus ?? null) !== null && <small className="project-environment__muted">HTTP {server?.httpStatus}</small>}
         </div>
         {server?.error && <small className="project-environment__error">{server.error}</small>}
-        {server?.logs && <details className="project-environment__logs"><summary>Saída do processo</summary><pre>{server.logs}</pre></details>}
-        {connectedServer && managedServer?.url && managedServer.url !== connectedServer.url && <details className="project-environment__managed-diagnostics">
+        {!summaryOnly && server?.logs && <details className="project-environment__logs"><summary>Saída do processo</summary><pre>{server.logs}</pre></details>}
+        {!summaryOnly && connectedServer && managedServer?.url && managedServer.url !== connectedServer.url && <details className="project-environment__managed-diagnostics">
           <summary>Diagnóstico técnico · servidor gerenciado · :{urlPort(managedServer.url)} · {serverStateLabel(managedServer)}</summary>
           <small className={managedServer.state === 'failed' ? 'project-environment__error' : 'project-environment__muted'} role="status">
             Servidor gerenciado · {serverStateLabel(managedServer)} · :{urlPort(managedServer.url)}{managedServer.httpStatus !== null ? ` · HTTP ${managedServer.httpStatus}` : ''}{managedServer.error ? ` · ${managedServer.error}` : ''}
@@ -481,16 +496,18 @@ export function ProjectEnvironmentSection({ activeDirectory, nativeAvailable, fi
           <input aria-label="URL localhost" value={urlDraft} onChange={(event) => { setUrlDraft(event.target.value); rememberProjectLocalhostDraft(serverSelectionDirectory, event.target.value); }} placeholder="http://localhost:porta" disabled={busy || !nativeAvailable || !activeDirectory} />
           <button type="button" className="secondary-button" disabled={busy || !nativeAvailable || !activeDirectory || !urlDraft.trim()} onClick={() => void connect(urlDraft)}><Wifi size={12} /> Conectar</button>
         </div>
-        {localhostDraft && <small className="project-environment__muted" role="status">URL informada; Mudar visual validará e usará esta origem no próximo envio.</small>}
+        {!summaryOnly && localhostDraft && <small className="project-environment__muted" role="status">URL informada; Mudar visual validará e usará esta origem no próximo envio.</small>}
         {worktreeCandidates.length > 0 && <div className="project-environment__candidates">
           <small>Frontends vinculados a esta worktree:</small>
           {worktreeCandidates.map((candidate) => <button type="button" key={candidate.url} disabled={busy} title={`HTTP ${candidate.httpStatus} · processo associado à worktree`} onClick={() => { setUrlDraft(candidate.url); void connect(candidate.url); }}>{candidate.url} · HTTP {candidate.httpStatus}</button>)}
         </div>}
-        {otherCandidates.length > 0 && <details className="project-environment__candidates project-environment__other-candidates">
+        {!strictWorktreeServer && otherCandidates.length > 0 && <details className="project-environment__candidates project-environment__other-candidates">
           <summary>Outros frontends locais — origem fora desta worktree ou não identificada ({otherCandidates.length})</summary>
           <small>Estes servidores não são atribuídos ao projeto atual. Confirme a origem antes de conectar.</small>
           {otherCandidates.map((candidate) => <button type="button" key={candidate.url} disabled={busy} title={`HTTP ${candidate.httpStatus} · origem não associada à worktree atual`} onClick={() => { setUrlDraft(candidate.url); void connect(candidate.url); }}>{candidate.url} · HTTP {candidate.httpStatus}</button>)}
         </details>}
+        {!summaryOnly && strictWorktreeServer && <small className="project-environment__muted" role="note">OpenCode atende agente, sessões e modelos (indicador na barra superior). Esta seção trata apenas do servidor frontend local da worktree.</small>}
+        {strictWorktreeServer && otherCandidates.length > 0 && <small className="project-environment__muted" role="status">{otherCandidates.length} frontend(s) locais não foram associados a esta worktree e não podem ser conectados por este card.</small>}
         {scripts.length > 0 && <div className="project-environment__start">
           <label className="project-environment__field">Script
             <select aria-label="Script de desenvolvimento" value={selectedScript} onChange={(event) => setSelectedScript(event.target.value)} disabled={busy || !nativeAvailable || !activeDirectory || ['starting', 'running'].includes(managedServer?.state ?? '')}>
@@ -500,14 +517,14 @@ export function ProjectEnvironmentSection({ activeDirectory, nativeAvailable, fi
           <small className="project-environment__muted" title="O script é executado na worktree ativa; nenhuma dependência é instalada e nenhuma configuração é alterada.">Executa na worktree ativa · sem instalar dependências.</small>
         </div>}
         {(scripts.length > 0 || canStopServer || canOpenLocal) && <div className="project-environment__actions">
-           {scripts.length > 0 && <button type="button" className="secondary-button" disabled={busy || !selectedScript || verifiedFrontendAvailable || candidates.some((candidate) => candidate.verifiedForWorktree) || ['starting', 'running'].includes(managedServer?.state ?? '')} title="Executa o script dev/start/serve declarado pelo projeto e respeita sua configuração normal de porta; não instala dependências." onClick={() => void startServer()}><Play size={12} /> Iniciar servidor</button>}
+            {scripts.length > 0 && <button type="button" className="secondary-button" disabled={busy || !selectedScript || verifiedFrontendAvailable || candidates.some((candidate) => candidate.verifiedForWorktree) || ['starting', 'running', 'unavailable', 'unassociated', 'ambiguous'].includes(managedServer?.state ?? '')} title="Executa o script dev/start/serve declarado pelo projeto e respeita sua configuração normal de porta; não instala dependências." onClick={() => void startServer()}><Play size={12} /> Iniciar servidor</button>}
           {canStopServer && <button type="button" className="secondary-button" disabled={busy} onClick={() => void stopServer()}><Square size={12} /> Parar servidor</button>}
           {canOpenLocal && <button type="button" className="secondary-button" disabled={busy || server?.state === 'starting' || (server?.httpStatus ?? null) === null || (server?.httpStatus ?? 0) < 200 || (server?.httpStatus ?? 0) >= 300} onClick={() => void openLocal()}><ExternalLink size={12} /> Abrir local</button>}
         </div>}
-      </div>
-      <RegisteredProjectServersInspector nativeAvailable={nativeAvailable} />
-      {nativeAvailable && snapshot && snapshot.worktrees.length === 1 && <small className="project-environment__muted">Nenhuma outra worktree registrada.</small>}
-      {nativeAvailable && scripts.length === 0 && activeDirectory && <small className="project-environment__muted" title="Nenhum script dev/start/serve/preview conhecido foi detectado no package.json. Nenhuma dependência será instalada.">Nenhum script dev/start/serve/preview conhecido.</small>}
+      </div>}
+      {!summaryOnly && <RegisteredProjectServersInspector nativeAvailable={nativeAvailable} />}
+      {allowWorktreeSelection && nativeAvailable && snapshot && snapshot.worktrees.length === 1 && <small className="project-environment__muted">Nenhuma outra worktree registrada.</small>}
+      {!summaryOnly && nativeAvailable && scripts.length === 0 && activeDirectory && <small className="project-environment__muted" title="Nenhum script dev/start/serve/preview conhecido foi detectado no package.json. Nenhuma dependência será instalada.">Nenhum script dev/start/serve/preview conhecido.</small>}
     </div>}
     {finishPlan && <div className="finish-stage-backdrop" role="presentation" onMouseDown={(event) => { if (event.target === event.currentTarget) closeFinishStage(); }}>
       <section className="finish-stage-dialog" role="dialog" aria-modal="true" aria-labelledby="finish-stage-title" onKeyDown={(event) => { if (event.key === 'Escape') { event.preventDefault(); closeFinishStage(); } }}>

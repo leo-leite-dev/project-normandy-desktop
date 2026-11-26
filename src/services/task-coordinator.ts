@@ -9,7 +9,7 @@ interface NativeTaskOperationSnapshot {
   operations: OperationReference[];
 }
 
-const DEFAULT_MAX_CONCURRENT_OPERATIONS = 2;
+const DEFAULT_MAX_CONCURRENT_OPERATIONS = 6;
 
 const operationStatuses = new Set<OperationReference['status']>([
   'preparing', 'running', 'unconfirmed', 'cancelling', 'completed', 'failed', 'interrupted', 'cancelled',
@@ -96,6 +96,8 @@ function normalizedDirectory(directory: string): string {
 export class TaskCoordinator {
   readonly instanceId = `normandy-${crypto.randomUUID()}`;
   private readonly nativeOperationQueues = new Map<string, Promise<void>>();
+  private readonly capacityLeases = new Set<string>();
+  private readonly capacityWaiters: Array<{ operationId: string; resolve: (release: () => void) => void }> = [];
   private maxConcurrentOperations: number;
 
   constructor(maxConcurrentOperations = DEFAULT_MAX_CONCURRENT_OPERATIONS) {
@@ -138,6 +140,39 @@ export class TaskCoordinator {
       sessionId: input.sessionId,
     });
     return operation;
+  }
+
+  acquireCapacity(operationId: string, onQueued: () => void = () => undefined): Promise<() => void> {
+    if (!operationId || this.capacityLeases.has(operationId)
+      || this.capacityWaiters.some((waiter) => waiter.operationId === operationId)) {
+      return Promise.reject(new Error('O identificador de execução já aguarda ou reserva capacidade.'));
+    }
+    return new Promise((resolve) => {
+      const waiter = { operationId, resolve };
+      this.capacityWaiters.push(waiter);
+      this.drainCapacityQueue();
+      if (this.capacityWaiters.includes(waiter)) onQueued();
+    });
+  }
+
+  releaseCapacity(operationId: string): void {
+    this.capacityLeases.delete(operationId);
+    this.drainCapacityQueue();
+  }
+
+  queuedCount(): number {
+    return this.capacityWaiters.length;
+  }
+
+  private drainCapacityQueue(): void {
+    while (this.capacityWaiters.length > 0) {
+      const unleasedActive = this.getActiveOperations().filter((operation) => !this.capacityLeases.has(operation.operationId)).length;
+      if (unleasedActive + this.capacityLeases.size >= this.maxConcurrentOperations) return;
+      const waiter = this.capacityWaiters.shift();
+      if (!waiter) return;
+      this.capacityLeases.add(waiter.operationId);
+      waiter.resolve(() => this.releaseCapacity(waiter.operationId));
+    }
   }
 
   async beginNative(context: WorkspaceContext, input: BeginTaskOperation): Promise<OperationReference> {
@@ -183,6 +218,7 @@ export class TaskCoordinator {
       return true;
     }
     workspaceStateStore.upsertOperation(context, operation);
+    if (['completed', 'failed', 'interrupted', 'cancelled'].includes(operation.status)) this.releaseCapacity(operation.operationId);
     return true;
   }
 
@@ -266,6 +302,7 @@ export class TaskCoordinator {
       });
     }
     const updated = workspaceStateStore.get(context).operations.find((operation) => operation.operationId === operationId);
+    if (updated && ['completed', 'failed', 'interrupted', 'cancelled'].includes(status)) this.releaseCapacity(operationId);
     if (updated && status !== 'cancelling') this.persistNativeStatus(updated, ['completed', 'failed', 'interrupted', 'cancelled'].includes(status));
   }
 

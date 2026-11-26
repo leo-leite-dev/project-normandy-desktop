@@ -1,6 +1,6 @@
 import type { ChatAttachment, ChatMessage, ChatWorkMode, OpenCodeRuntimeEvent, OpenCodeSession, SessionActivity, SessionExecutionStatus, TaskProgressSnapshot, VisualPreviewRecord } from '../types';
 import type { ModelSelection } from './opencode';
-import { appendAssistantDelta } from './conversation';
+import { appendAssistantDelta, dedupeChatMessages } from './conversation';
 import { executionStatusFromRuntimeEvent, mergeSessionActivity } from './opencode-events';
 import { mergeTaskProgressBySession } from './task-progress';
 
@@ -33,6 +33,15 @@ export interface OperationReference {
   finishedAt: number | null;
   error: string | null;
   result: { assistantMessageId: string | null; outcome: OperationReference['status'] } | null;
+}
+
+export interface SendCellTarget {
+  slotIndex: number;
+  context: WorkspaceContext;
+  sessionId: string | null;
+  directory: string;
+  personal: boolean;
+  model: ModelSelection | null;
 }
 
 export interface WorkspaceSessionState {
@@ -171,7 +180,12 @@ export class WorkspaceStateStore {
     const key = workspaceContextKey(context);
     const workspace = this.workspaces.get(key) ?? emptyWorkspace(context);
     const previous = workspace.sessionStates[sessionId] ?? emptyWorkspaceSessionState();
-    const next = { ...previous, ...patch, updatedAt: Date.now() };
+    const next = {
+      ...previous,
+      ...patch,
+      ...(patch.messages ? { messages: dedupeChatMessages(patch.messages) } : {}),
+      updatedAt: Date.now(),
+    };
     this.workspaces.set(key, {
       ...workspace,
       context: { ...context },

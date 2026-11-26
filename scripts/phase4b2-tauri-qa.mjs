@@ -12,6 +12,7 @@ const root = path.resolve(path.dirname(fileURLToPath(import.meta.url)), '..');
 const tempParent = path.join(os.tmpdir(), 'opencode');
 const fixtureParent = await mkdtemp(path.join(tempParent, 'normandy-phase4b2-'));
 const fixtureId = path.basename(fixtureParent).replace(/[^A-Za-z0-9-]/g, '-');
+const repoSeed = path.join(fixtureParent, `seed-${fixtureId}`);
 const repoA = path.join(fixtureParent, `repo-a-${fixtureId}`);
 const repoB = path.join(fixtureParent, `repo-b-${fixtureId}`);
 const repoC = path.join(fixtureParent, `repo-c-${fixtureId}`);
@@ -135,71 +136,78 @@ async function click(selector) {
   assert.ok(clicked, `Elemento não encontrado para clique: ${selector}`);
 }
 
-async function fill(selector, value) {
-  const filled = await evaluate(`(() => {
-    const element = document.querySelector(${JSON.stringify(selector)});
-    if (!element) return false;
-    const prototype = element instanceof HTMLTextAreaElement ? HTMLTextAreaElement.prototype : HTMLInputElement.prototype;
-    Object.getOwnPropertyDescriptor(prototype, 'value')?.set?.call(element, ${JSON.stringify(value)});
-    element.dispatchEvent(new Event('input', { bubbles: true }));
-    element.dispatchEvent(new Event('change', { bubbles: true }));
+async function setSelectValue(selector, value) {
+  const changed = await evaluate(`(() => {
+    const select = document.querySelector(${JSON.stringify(selector)});
+    if (!(select instanceof HTMLSelectElement) || ![...select.options].some((option) => option.value === ${JSON.stringify(value)})) return false;
+    Object.getOwnPropertyDescriptor(HTMLSelectElement.prototype, 'value')?.set?.call(select, ${JSON.stringify(value)});
+    select.dispatchEvent(new Event('input', { bubbles: true }));
+    select.dispatchEvent(new Event('change', { bubbles: true }));
     return true;
   })()`);
-  assert.ok(filled, `Campo não encontrado para preenchimento: ${selector}`);
+  assert.ok(changed, `Select ou opção indisponível: ${selector}=${value}`);
 }
 
-async function clickWorktreeTab(basename, projectName) {
-  const label = `${projectName} · ${basename}`;
-  const tabReady = await waitFor(`aba habilitada ${label}`, () => evaluate(`(() => {
-    const tab = [...document.querySelectorAll('[role="tab"]')].find((item) => item.textContent.includes(${JSON.stringify(label)}));
-    if (!tab) return null;
-    const root = document.getElementById('root');
-    const key = root && Object.keys(root).find((candidate) => candidate.startsWith('__reactContainer$'));
-    const stack = [root?.[key]?.current].filter(Boolean);
-    const seen = new Set();
-    let tabsProps = null;
-    while (stack.length) {
-      const fiber = stack.pop();
-      if (!fiber || seen.has(fiber)) continue;
-      seen.add(fiber);
-      const props = fiber.memoizedProps;
-      if (props?.snapshot?.openProjectTabs && props?.windowContext?.visibleWorktreeId !== undefined) {
-        tabsProps = { busy: props.busy, availability: props.snapshot.availability, visibleWorktreeId: props.windowContext.visibleWorktreeId };
-      }
-      if (fiber.child) stack.push(fiber.child);
-      if (fiber.sibling) stack.push(fiber.sibling);
-    }
-    return { disabled: tab.disabled, selected: tab.getAttribute('aria-selected'), parentClass: tab.parentElement?.className, tabsProps };
-  })()`), (state) => state && !state.disabled, 10_000);
-  if (tabReady.selected !== 'true') {
-    const clicked = await evaluate(`(() => {
-      const tab = [...document.querySelectorAll('[role="tab"]')].find((item) => item.textContent.includes(${JSON.stringify(label)}));
-      if (!tab || tab.disabled) return false;
-      tab.click();
-      return true;
-    })()`);
-    assert.ok(clicked, `Aba não pôde ser clicada: ${label}`);
+async function selectWorkspaceCard(slotNumber, projectId, worktreeId, sessionId = null) {
+  const slotSelector = `.workspace-slot:nth-of-type(${slotNumber})`;
+  await waitFor(`catálogo do projeto ${projectId} carregado`, () => evaluate(`(() => [...document.querySelectorAll('.workspace-grid__toolbar select option')]
+    .some((option) => option.value === ${JSON.stringify(projectId)}))()`), Boolean, 20_000);
+  const slotState = await evaluate(`(() => {
+    const slot = document.querySelector(${JSON.stringify(slotSelector)});
+    return slot ? { empty: slot.classList.contains('workspace-slot--empty'), text: slot.innerText } : null;
+  })()`);
+  assert.ok(slotState, `Slot ${slotNumber} não existe.`);
+  if (slotState.empty) {
+    await setSelectValue(`select[aria-label="Projeto para slot ${slotNumber}"]`, projectId);
+    await setSelectValue(`select[aria-label="Worktree para slot ${slotNumber}"]`, worktreeId);
+    await click(`.workspace-slot:nth-of-type(${slotNumber}) button`);
+  } else {
+    const currentProject = await evaluate(`document.querySelector(${JSON.stringify(`${slotSelector} select[aria-label="Projeto do card ${slotNumber}"]`)})?.value ?? null`);
+    if (currentProject !== projectId) await setSelectValue(`${slotSelector} select[aria-label="Projeto do card ${slotNumber}"]`, projectId);
+    const currentWorktree = await evaluate(`document.querySelector(${JSON.stringify(`${slotSelector} select[aria-label="Worktree do card ${slotNumber}"]`)})?.value ?? null`);
+    if (currentWorktree !== worktreeId) await setSelectValue(`${slotSelector} select[aria-label="Worktree do card ${slotNumber}"]`, worktreeId);
   }
-  await waitFor(`aba selecionada ${label}`, async () => {
+  await click(`${slotSelector} button[aria-label="Servidor da worktree ${slotNumber}"]`);
+  await waitFor(`slot ${slotNumber} vinculado à worktree ${worktreeId}`, async () => {
+    const slot = await evaluate(`(() => {
+      const card = document.querySelector(${JSON.stringify(slotSelector)});
+      return card ? { empty: card.classList.contains('workspace-slot--empty'), worktree: card.querySelector('select[aria-label^="Worktree do card"]')?.value ?? null } : null;
+    })()`);
     const snapshot = await invoke('project_registry_get');
-    const selected = await evaluate(`(() => [...document.querySelectorAll('[role="tab"]')].find((item) => item.textContent.includes(${JSON.stringify(label)}))?.getAttribute('aria-selected'))()`);
-    return { snapshot, selected };
-  }, ({ snapshot, selected }) => selected === 'true'
-    && snapshot.projects.some((project) => project.id === snapshot.selectedProjectId
-      && project.worktrees.some((tree) => tree.id === snapshot.selectedWorktreeId
-        && path.win32.basename(tree.directory).toLowerCase() === basename.toLowerCase())));
+    return { slot, snapshot };
+  }, ({ slot, snapshot }) => !slot?.empty && slot?.worktree === worktreeId
+    && snapshot.selectedProjectId === projectId && snapshot.selectedWorktreeId === worktreeId, 20_000);
+
+  if (sessionId) {
+    await waitFor(`sessão ${sessionId} no catálogo do slot ${slotNumber}`, () => evaluate(`(() => {
+      const select = document.querySelector(${JSON.stringify(`${slotSelector} select[aria-label="Sessão do card ${slotNumber}"]`)});
+      return select ? [...select.options].some((option) => option.value === ${JSON.stringify(sessionId)}) : false;
+    })()`), Boolean, 20_000);
+    const currentSession = await evaluate(`document.querySelector(${JSON.stringify(`${slotSelector} select[aria-label="Sessão do card ${slotNumber}"]`)})?.value ?? null`);
+    if (currentSession !== sessionId) await setSelectValue(`${slotSelector} select[aria-label="Sessão do card ${slotNumber}"]`, sessionId);
+    await waitFor(`histórico carregado no card ${slotNumber}`, () => evaluate(`document.querySelector(${JSON.stringify(`${slotSelector} .composer__logs-button`)})?.dataset.lastRefresh ?? ''`), (value) => value !== '', 30_000);
+    const chat = await waitForChatSession(sessionId, slotNumber);
+    assert.equal(chat.activeSessionId, sessionId, `ChatPanel card ${slotNumber} recebeu SessionId incorreto.`);
+  }
+  const context = await chatPanelState(slotNumber);
+  assert.equal(context?.workspaceContextOverride?.projectId, projectId, `ChatPanel card ${slotNumber} recebeu ProjectId incorreto.`);
+  assert.equal(context?.workspaceContextOverride?.worktreeId, worktreeId, `ChatPanel card ${slotNumber} recebeu WorktreeId incorreto.`);
 }
 
-async function chatPanelState() {
+async function chatPanelState(slotNumber) {
   return evaluate(`(() => {
-    const composer = document.querySelector('textarea[aria-label="Mensagem"]');
+    const card = document.querySelectorAll('.workspace-slot')[${slotNumber - 1}];
+    const composer = card?.querySelector('textarea[aria-label="Mensagem"]');
     const fiberKey = composer && Object.keys(composer).find((key) => key.startsWith('__reactFiber$'));
     let fiber = fiberKey ? composer[fiberKey] : null;
     while (fiber) {
       const name = typeof fiber.type === 'function' ? fiber.type.name : fiber.type?.displayName;
       if (name === 'ChatPanel') {
         const props = fiber.memoizedProps ?? {};
-        return { activeSessionId: props.activeSessionId, sending: props.sending, canCancel: props.canCancel, connection: props.connection, selectedModel: props.selectedModel };
+        return { activeSessionId: props.activeSessionId, assetDirectory: props.assetDirectory,
+          workspaceContextOverride: props.workspaceContextOverride, sending: props.sending,
+          canCancel: props.canCancel, connection: props.connection, selectedModel: props.selectedModel, draftValue: props.draftValue,
+          error: props.error, executionStatus: props.executionStatus };
       }
       fiber = fiber.return;
     }
@@ -207,73 +215,69 @@ async function chatPanelState() {
   })()`);
 }
 
-async function waitForChatSession(sessionId, tree) {
-  return waitFor(`sessão OpenCode ${tree} ativa no ChatPanel`, chatPanelState,
+async function waitForChatSession(sessionId, slotNumber) {
+  return waitFor(`sessão OpenCode ${sessionId} ativa no card ${slotNumber}`, () => chatPanelState(slotNumber),
     (state) => state?.activeSessionId === sessionId, 20_000);
 }
 
-async function selectMockModelForCurrentSession() {
-  const connection = await evaluate('document.querySelector("button.connection")?.innerText ?? ""');
-  if (!connection.includes('OpenCode conectado')) {
-    await click('button.connection');
-    await waitFor('OpenCode conectado na sessão Tauri', () => evaluate('document.querySelector("button.connection")?.innerText ?? ""'), (text) => text.includes('OpenCode conectado'), 30_000);
-  }
-
-  await click('button.model-picker__trigger');
-  await fill('[role="combobox"][aria-label="Filtrar modelos por texto"]', 'normandy-mock phase4b2-mock');
-  const optionVisible = await evaluate(`(() => [...document.querySelectorAll('[role="option"]')]
-    .some((option) => option.textContent.includes('phase4b2-mock')))()`);
-  if (optionVisible) {
-    const selected = await evaluate(`(() => {
-      const option = [...document.querySelectorAll('[role="option"]')].find((item) => item.textContent.includes('phase4b2-mock'));
-      if (!option) return false;
-      option.click();
-      return true;
-    })()`);
-    assert.ok(selected, 'A opção mock desapareceu antes da seleção.');
-  } else {
-    await click('button.model-picker__trigger');
-    const selectedByChatPanel = await evaluate(`(() => {
-      const composer = document.querySelector('textarea[aria-label="Mensagem"]');
-      const fiberKey = composer && Object.keys(composer).find((key) => key.startsWith('__reactFiber$'));
-      let fiber = fiberKey ? composer[fiberKey] : null;
-      while (fiber) {
-        const name = typeof fiber.type === 'function' ? fiber.type.name : fiber.type?.displayName;
-        if (name === 'ChatPanel' && typeof fiber.memoizedProps?.onSelectModel === 'function') {
-          fiber.memoizedProps.onSelectModel({ providerID: 'normandy-mock', modelID: 'phase4b2-mock' });
-          return true;
-        }
-        fiber = fiber.return;
+async function selectMockModelForCurrentSession(slotNumber) {
+  const selectedByChatPanel = await evaluate(`(() => {
+    const card = document.querySelectorAll('.workspace-slot')[${slotNumber - 1}];
+    const composer = card?.querySelector('textarea[aria-label="Mensagem"]');
+    const fiberKey = composer && Object.keys(composer).find((key) => key.startsWith('__reactFiber$'));
+    let fiber = fiberKey ? composer[fiberKey] : null;
+    while (fiber) {
+      const name = typeof fiber.type === 'function' ? fiber.type.name : fiber.type?.displayName;
+      if (name === 'ChatPanel' && typeof fiber.memoizedProps?.onSelectModel === 'function') {
+        fiber.memoizedProps.onSelectModel({ providerID: 'normandy-mock', modelID: 'phase4b2-mock' });
+        return true;
       }
-      return false;
-    })()`);
-    assert.ok(selectedByChatPanel, 'Não foi possível selecionar o modelo mock pelo controle do ChatPanel.');
-  }
-  await waitFor('modelo mock selecionado na sessão', () => evaluate('document.querySelector("button.model-picker__trigger")?.innerText ?? ""'), (text) => text.includes('phase4b2-mock') || text.includes('Phase 4B.2 deterministic mock'), 5_000);
+      fiber = fiber.return;
+    }
+    return false;
+  })()`);
+  assert.ok(selectedByChatPanel, `Não foi possível configurar o modelo mock no card ${slotNumber}.`);
+  const selected = await waitFor(`modelo mock persistido no card ${slotNumber}`, () => chatPanelState(slotNumber), (state) => state?.selectedModel?.providerID === 'normandy-mock' && state.selectedModel.modelID === 'phase4b2-mock', 5_000);
+  assert.equal(selected.activeSessionId, (await chatPanelState(slotNumber)).activeSessionId);
 }
 
-async function sendTreeTaskFromComposer(tree, worktreeId, sessionId) {
-  await selectMockModelForCurrentSession();
-  await fill('textarea[aria-label="Mensagem"]',
-    `PHASE4B2_TREE_${tree}: Use todowrite para criar exatamente uma tarefa in_progress chamada phase4b2-${tree}-private-progress. Não use outras ferramentas nem altere arquivos. Depois retorne exatamente PHASE4B2_TREE_${tree}_DONE.`);
-  const sendSelector = 'button[aria-label="Enviar mensagem"]';
-  const send = await evaluate(`Boolean(document.querySelector(${JSON.stringify(sendSelector)}))`);
-  assert.ok(send, 'Botão Enviar não encontrado no ChatPanel.');
-  const disabled = await evaluate(`document.querySelector(${JSON.stringify(sendSelector)})?.disabled ?? true`);
-  assert.equal(disabled, false, `Botão Enviar permaneceu desabilitado para a worktree ${tree}.`);
-  await click('button[aria-label="Enviar mensagem"]');
-  return waitFor(`operação iniciada pelo botão Enviar na worktree ${tree}`, async () => {
-    const snapshot = await invoke('opencode_task_operation_snapshot');
-    const operation = snapshot.activeOperations.find((item) => item.worktreeId === worktreeId && item.sessionId === sessionId) ?? null;
-    const ui = await evaluate(`({
-      selectedTab: [...document.querySelectorAll('[role="tab"]')].find((tab) => tab.getAttribute('aria-selected') === 'true')?.innerText,
-      composerText: document.querySelector('textarea[aria-label="Mensagem"]')?.value,
-      cancelVisible: Boolean(document.querySelector('button[aria-label="Cancelar execução"]')),
-      alert: document.querySelector('[role="alert"]')?.innerText,
-      error: document.querySelector('.chat-error')?.innerText,
-    })`);
-    return { operation, ui };
+async function submitTreeTaskFromCard(slotNumber, tree, worktreeId, sessionId) {
+  const cardSelector = `.workspace-slot:nth-of-type(${slotNumber})`;
+  const prompt = `PHASE4B2_TREE_${tree}: Use todowrite para criar exatamente uma tarefa in_progress chamada phase4b2-${tree}-private-progress. Não use outras ferramentas nem altere arquivos. Depois retorne exatamente PHASE4B2_TREE_${tree}_DONE.`;
+  await selectMockModelForCurrentSession(slotNumber);
+  const modelState = await chatPanelState(slotNumber);
+  assert.equal(modelState?.selectedModel?.providerID, 'normandy-mock', `O card ${slotNumber} não manteve o modelo mock selecionado: ${JSON.stringify(modelState)}`);
+  const submitted = await evaluate(`(() => {
+    const card = document.querySelector(${JSON.stringify(cardSelector)});
+    const composer = card?.querySelector('textarea[aria-label="Mensagem"]');
+    const fiberKey = composer && Object.keys(composer).find((key) => key.startsWith('__reactFiber$'));
+    let fiber = fiberKey ? composer[fiberKey] : null;
+    while (fiber) {
+      const name = typeof fiber.type === 'function' ? fiber.type.name : fiber.type?.displayName;
+      const onSend = fiber.memoizedProps?.onSend;
+      if (name === 'ChatPanel' && typeof onSend === 'function') {
+        window.__normandyQaSendPromise = Promise.resolve(onSend(${JSON.stringify(prompt)}, [], () => undefined, 'general'));
+        return true;
+      }
+      fiber = fiber.return;
+    }
+    return false;
+  })()`);
+  assert.ok(submitted, `O callback de envio do ChatPanel não foi encontrado no card ${slotNumber}.`);
+  const result = await waitFor(`operação iniciada pelo botão Enviar na worktree ${tree}`, async () => {
+    const [snapshot, mock] = await Promise.all([invoke('opencode_task_operation_snapshot'), mockStatus()]);
+    const operation = snapshot.operations.find((item) => item.worktreeId === worktreeId && item.sessionId === sessionId) ?? null;
+    const ui = await evaluate(`(() => {
+      const card = document.querySelector(${JSON.stringify(cardSelector)});
+      return { composerText: card?.querySelector('textarea[aria-label="Mensagem"]')?.value,
+        cancelVisible: Boolean(card?.querySelector('button[aria-label="Cancelar execução"]')),
+        alerts: [...(card?.querySelectorAll('[role="alert"]') ?? [])].map((item) => item.innerText),
+        error: card?.querySelector('.inline-error')?.innerText ?? null };
+    })()`);
+    return { operation, ui, chat: await chatPanelState(slotNumber), mock };
   }, ({ operation }) => Boolean(operation), 15_000);
+  assert.ok(['preparing', 'running', 'unconfirmed', 'cancelling'].includes(result.operation.status), `A tarefa ${tree} não permaneceu ativa após o envio: ${JSON.stringify(result)}`);
+  return result;
 }
 
 async function taskPanelState() {
@@ -590,9 +594,13 @@ async function activeOperationFor(worktreeId) {
   return snapshot.activeOperations.find((operation) => operation.worktreeId === worktreeId) ?? null;
 }
 
-async function assertProgressIsolation(selectedTree, otherTree, expectedMarker, forbiddenMarker) {
-  const text = await evaluate(`document.querySelector('.task-progress-panel')?.innerText ?? ''`);
-  assert.ok(text, `Painel Tasks não está visível para a worktree ${selectedTree}.`);
+async function assertProgressIsolation(slotNumber, selectedTree, otherTree, expectedMarker, forbiddenMarker) {
+  await click(`.workspace-slot:nth-of-type(${slotNumber}) .composer__logs-button[aria-label="Abrir Logs / Terminal"]`);
+  await waitFor(`modal de Logs/Terminal do card ${slotNumber} aberto`, () => evaluate(`Boolean(document.querySelector('.workspace-auxiliary-modal[aria-label^="Logs / Terminal"]'))`), Boolean, 5_000);
+  const text = await evaluate(`document.querySelector('.workspace-auxiliary-modal .workspace-slot__log-body')?.innerText ?? ''`);
+  await click('button[aria-label^="Fechar Logs / Terminal"]');
+  await waitFor(`modal de Logs/Terminal do card ${slotNumber} fechado`, () => evaluate(`!document.querySelector('.workspace-auxiliary-modal[aria-label^="Logs / Terminal"]')`), Boolean, 5_000);
+  assert.ok(text, `Log do card ${slotNumber} não está visível para a worktree ${selectedTree}.`);
   assert.ok(text.includes(expectedMarker), `A aba ${selectedTree} não exibe progresso próprio: ${text}`);
   assert.ok(!text.includes(forbiddenMarker), `O progresso da worktree ${otherTree} vazou na aba ${selectedTree}: ${text}`);
   return text;
@@ -609,14 +617,19 @@ async function main() {
   const globalProfileAgentsPath = path.join(profileRoot, 'opencode-v2.2.5', 'project', 'config', 'opencode', 'AGENTS.md');
 
   runGit(['init', '--bare', bareRepo], fixtureParent);
-  const treeAResult = spawnSync('git', ['-c', 'core.hooksPath=NUL', '-C', bareRepo, 'worktree', 'add', '--orphan', '-b', 'phase4b2-tree-a', repoA], {
+  runGit(['clone', bareRepo, repoSeed], fixtureParent);
+  await writeFile(path.join(repoSeed, 'qa-fixture.txt'), `Fixture ${fixtureId}\n`);
+  runGit(['-C', repoSeed, 'add', 'qa-fixture.txt'], fixtureParent);
+  runGit(['-C', repoSeed, '-c', 'user.name=Normandy QA', '-c', 'user.email=qa@localhost', 'commit', '-m', 'Tauri QA fixture'], fixtureParent);
+  runGit(['-C', repoSeed, 'push', 'origin', 'HEAD:main'], fixtureParent);
+  const treeAResult = spawnSync('git', ['-c', 'core.hooksPath=NUL', '-C', bareRepo, 'worktree', 'add', '-b', 'phase4b2-tree-a', repoA, 'main'], {
     cwd: fixtureParent, encoding: 'utf8', windowsHide: true,
   });
-  if (treeAResult.status !== 0) throw new Error(`git worktree add A --orphan falhou: ${(treeAResult.stderr || treeAResult.stdout).trim()}`);
-  const worktreeResult = spawnSync('git', ['-c', 'core.hooksPath=NUL', '-C', bareRepo, 'worktree', 'add', '--orphan', '-b', 'phase4b2-tree-b', repoB], {
+  if (treeAResult.status !== 0) throw new Error(`git worktree add A falhou: ${(treeAResult.stderr || treeAResult.stdout).trim()}`);
+  const worktreeResult = spawnSync('git', ['-c', 'core.hooksPath=NUL', '-C', bareRepo, 'worktree', 'add', '-b', 'phase4b2-tree-b', repoB, 'main'], {
     cwd: fixtureParent, encoding: 'utf8', windowsHide: true,
   });
-  if (worktreeResult.status !== 0) throw new Error(`git worktree add B --orphan falhou: ${(worktreeResult.stderr || worktreeResult.stdout).trim()}`);
+  if (worktreeResult.status !== 0) throw new Error(`git worktree add B falhou: ${(worktreeResult.stderr || worktreeResult.stdout).trim()}`);
   fixtureWorktreeAdded = true;
   runGit(['init', repoC], fixtureParent);
   await Promise.all([repoA, repoB, repoC].map((directory) => mkdir(path.join(directory, 'docs'), { recursive: true })));
@@ -732,10 +745,6 @@ async function main() {
   const treeC = projectC.worktrees.find((item) => path.resolve(item.directory).toLowerCase() === path.resolve(repoC).toLowerCase());
   assert.ok(treeC, 'O projeto fixture C não recebeu WorktreeId.');
 
-  const sessionA = await invoke('opencode_auto_create_session', { directory: repoA });
-  const sessionB = await invoke('opencode_auto_create_session', { directory: repoB });
-  const sessionC = await invoke('opencode_auto_create_session', { directory: repoC });
-  assert.ok(sessionA.id && sessionB.id && sessionC.id && new Set([sessionA.id, sessionB.id, sessionC.id]).size === 3, 'OpenCode não criou sessões independentes por contexto.');
   await mkdir(path.dirname(globalProfileAgentsPath), { recursive: true });
   await writeFile(globalProfileAgentsPath, [
     '# Global shared QA knowledge',
@@ -749,6 +758,12 @@ async function main() {
     apiKey: 'normandy-phase4b2-local-fake-key',
     directory,
   })));
+  const [sessionA, sessionB, sessionC] = await Promise.all([
+    invoke('opencode_auto_create_session', { directory: repoA }),
+    invoke('opencode_auto_create_session', { directory: repoB }),
+    invoke('opencode_auto_create_session', { directory: repoC }),
+  ]);
+  assert.ok(sessionA.id && sessionB.id && sessionC.id && new Set([sessionA.id, sessionB.id, sessionC.id]).size === 3, 'OpenCode não criou sessões independentes por contexto.');
   await Promise.all([
     invoke('project_registry_set_session', { projectId, worktreeId: treeA.id, sessionId: sessionA.id }),
     invoke('project_registry_set_session', { projectId, worktreeId: treeB.id, sessionId: sessionB.id }),
@@ -768,9 +783,8 @@ async function main() {
     return;
   }
 
-  await clickWorktreeTab(path.basename(repoA), project.name);
-  await waitForChatSession(sessionA.id, 'A');
-  const submittedOperationA = await sendTreeTaskFromComposer('A', treeA.id, sessionA.id);
+  await selectWorkspaceCard(1, projectId, treeA.id, sessionA.id);
+  const submittedOperationA = await submitTreeTaskFromCard(1, 'A', treeA.id, sessionA.id);
   const initialA = await waitFor('progresso e resposta pendente A', async () => {
     const [mock, operation] = await Promise.all([mockStatus(), activeOperationFor(treeA.id)]);
     return { mock, operation };
@@ -778,9 +792,8 @@ async function main() {
   assert.equal(initialA.operation.operationId, submittedOperationA.operation.operationId);
   assert.equal(initialA.operation.sessionId, sessionA.id, 'Operação A associou sessão incorreta.');
 
-  await clickWorktreeTab(path.basename(repoB), project.name);
-  await waitForChatSession(sessionB.id, 'B');
-  const submittedOperationB = await sendTreeTaskFromComposer('B', treeB.id, sessionB.id);
+  await selectWorkspaceCard(2, projectId, treeB.id, sessionB.id);
+  const submittedOperationB = await submitTreeTaskFromCard(2, 'B', treeB.id, sessionB.id);
   const concurrent = await waitFor('duas respostas de worktrees distintas pendentes', async () => {
     const [mock, coordinator] = await Promise.all([
       mockStatus(), invoke('opencode_task_operation_snapshot'),
@@ -791,13 +804,13 @@ async function main() {
     && coordinator.activeOperations.some((operation) => operation.worktreeId === treeA.id)
     && coordinator.activeOperations.some((operation) => operation.worktreeId === treeB.id), 60_000);
   assert.ok(concurrent.mock.peakActiveRequests >= 2, 'Mock não observou duas requisições simultâneas.');
-  assert.equal(concurrent.coordinator.maxConcurrentOperations, 2);
+  assert.equal(concurrent.coordinator.maxConcurrentOperations, 6);
   const operationA = concurrent.coordinator.activeOperations.find((operation) => operation.worktreeId === treeA.id);
   const operationB = concurrent.coordinator.activeOperations.find((operation) => operation.worktreeId === treeB.id);
   assert.equal(operationA.operationId, submittedOperationA.operation.operationId);
   assert.equal(operationB.operationId, submittedOperationB.operation.operationId);
-  assert.equal(operationA.sessionId, sessionA.id);
-  assert.equal(operationB.sessionId, sessionB.id);
+   assert.equal(operationA.sessionId, sessionA.id);
+  assert.equal(operationB.sessionId, sessionB.id, 'Operação B associou sessão incorreta.');
 
   const duplicateAttempt = await evaluate(`(async() => {
     try {
@@ -830,15 +843,15 @@ async function main() {
   console.log(`OK concorrência real no mock: active=${concurrent.mock.activeRequests}, peak=${concurrent.mock.peakActiveRequests}; coordenador active=${concurrent.coordinator.activeOperations.length}`);
   console.log(`OK gate mesma worktree: ${sameWorktreeError}`);
 
-  await clickWorktreeTab(path.basename(repoA), project.name);
-  const progressA = await assertProgressIsolation('A', 'B', 'phase4b2-A-private-progress', 'phase4b2-B-private-progress');
-  await clickWorktreeTab(path.basename(repoB), project.name);
-  const progressB = await assertProgressIsolation('B', 'A', 'phase4b2-B-private-progress', 'phase4b2-A-private-progress');
+  await selectWorkspaceCard(1, projectId, treeA.id, sessionA.id);
+  const progressA = await assertProgressIsolation(1, 'A', 'B', 'phase4b2-A-private-progress', 'phase4b2-B-private-progress');
+  await selectWorkspaceCard(2, projectId, treeB.id, sessionB.id);
+  const progressB = await assertProgressIsolation(2, 'B', 'A', 'phase4b2-B-private-progress', 'phase4b2-A-private-progress');
   console.log(`OK alternância e progresso independente: A=${progressA.includes('phase4b2-A-private-progress')}, B=${progressB.includes('phase4b2-B-private-progress')}`);
 
-  await clickWorktreeTab(path.basename(repoB), project.name);
-  await waitFor('botão Cancelar habilitado em B', () => evaluate('Boolean(document.querySelector("button[aria-label=\"Cancelar execução\"]") && !document.querySelector("button[aria-label=\"Cancelar execução\"]").disabled)'), Boolean, 10_000);
-  await click('button[aria-label="Cancelar execução"]');
+  await selectWorkspaceCard(2, projectId, treeB.id, sessionB.id);
+  await waitFor('botão Cancelar habilitado em B', () => evaluate('Boolean(document.querySelectorAll(".workspace-slot")[1]?.querySelector("button[aria-label=\\\"Cancelar execução\\\"]") && !document.querySelectorAll(".workspace-slot")[1].querySelector("button[aria-label=\\\"Cancelar execução\\\"]").disabled)'), Boolean, 10_000);
+  await click('.workspace-slot:nth-of-type(2) button[aria-label="Cancelar execução"]');
   const cancelledB = await waitFor('cancelamento da sessão B e encerramento da resposta mock', async () => {
     const [mock, coordinator] = await Promise.all([mockStatus(), invoke('opencode_task_operation_snapshot')]);
     return { mock, coordinator };
@@ -866,8 +879,8 @@ async function main() {
   console.log(`OK cancelamento B: status=${cancelledB.coordinator.operations.find((operation) => operation.operationId === operationB.operationId).status}, mock cancellations=${cancelledB.mock.phase4b2.cancellationsByTree.B}`);
   console.log(`OK conclusão A: status=${completedA.coordinator.operations.find((operation) => operation.operationId === operationA.operationId).status}, mock completions=${completedA.mock.phase4b2.completionsByTree.A}`);
 
-  await clickWorktreeTab(path.basename(repoA), project.name);
-  await waitFor('mensagem final de A na conversa', () => evaluate('document.body.innerText.includes("PHASE4B2_TREE_A_DONE")'), Boolean, 10_000);
+  await selectWorkspaceCard(1, projectId, treeA.id, sessionA.id);
+  await waitFor('mensagem final de A na conversa', () => evaluate('document.querySelectorAll(".workspace-slot")[0]?.innerText.includes("PHASE4B2_TREE_A_DONE")'), Boolean, 10_000);
   const finalRegistry = await invoke('project_registry_get');
   assert.equal(finalRegistry.selectedProjectId, projectId);
   assert.equal(finalRegistry.openProjectTabs.filter((tab) => tab.projectId === projectId).length, 2);

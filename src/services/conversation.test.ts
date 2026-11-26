@@ -1,5 +1,5 @@
 import { describe, expect, it } from 'vitest';
-import { appendAssistantDelta, associateLatestUserMessageWithRequest, assistantResponseFromHistory, createSingleFlightGate, dedupeRuntimeEvents, finalizeAssistantMessage, preservePartialAssistantMessages, reconcileConversationHistory } from './conversation';
+import { appendAssistantDelta, associateLatestUserMessageWithRequest, assistantResponseFromHistory, createSingleFlightGate, dedupeChatMessages, dedupeRuntimeEvents, finalizeAssistantMessage, preservePartialAssistantMessages, reconcileConversationHistory } from './conversation';
 import type { ChatMessage, OpenCodeRuntimeEvent } from '../types';
 
 const delta = (eventId: string, textDelta: string): OpenCodeRuntimeEvent => ({
@@ -75,14 +75,41 @@ describe('transcrição progressiva de conversa', () => {
     expect(remember('evt_next')).toBe(true);
   });
 
+  it('deduplica apenas mensagens com o mesmo ID estável e conserva mensagens legítimas de texto igual', () => {
+    const messages: ChatMessage[] = [
+      { id: 'request-1', sessionId: 'ses_fixture', role: 'user', text: 'Repetir esta instrução', time: '12:00', timestamp: 1 },
+      { id: 'request-1', sessionId: 'ses_fixture', role: 'user', text: 'Repetir esta instrução', time: '12:00', timestamp: 1, requestId: 'request-1' },
+      { id: 'request-2', sessionId: 'ses_fixture', role: 'user', text: 'Repetir esta instrução', time: '12:01', timestamp: 2 },
+    ];
+
+    const deduplicated = dedupeChatMessages(messages);
+
+    expect(deduplicated).toHaveLength(2);
+    expect(deduplicated.map((message) => message.id)).toEqual(['request-1', 'request-2']);
+    expect(deduplicated[0]).toMatchObject({ requestId: 'request-1', timestamp: 1 });
+  });
+
   it('correlaciona a mensagem otimista ao ID aceito e não a duplica ao reconciliar o histórico', () => {
     const optimistic = [{ id: 'local-message', sessionId: 'ses_visual', role: 'user' as const, text: 'Ajuste o card', time: '10:00' }];
     const accepted = associateLatestUserMessageWithRequest(optimistic, 'msg_user_accepted', 1_735_000_000_000);
-    const recovered = [{ id: 'msg_user_accepted', sessionId: 'ses_visual', role: 'user' as const, text: 'Ajuste o card', time: '10:00', requestId: 'msg_user_accepted', timestamp: 1_735_000_000_000 }];
+    const recovered = [{ id: 'msg_user_accepted', sessionId: 'ses_visual', role: 'user' as const, text: 'Ajuste o card\n[Normandy Desktop] contexto interno', time: '10:00', requestId: 'msg_user_accepted', timestamp: 1_735_000_000_000 }];
 
     expect(accepted).toHaveLength(1);
     expect(accepted[0]).toMatchObject({ id: 'msg_user_accepted', requestId: 'msg_user_accepted' });
     expect(reconcileConversationHistory(accepted, recovered)).toHaveLength(1);
+    expect(reconcileConversationHistory(accepted, recovered)[0]?.text).toBe('Ajuste o card');
+  });
+
+  it('reconcilia a mensagem otimista já presente com a mensagem oficial que chegou primeiro', () => {
+    const current: ChatMessage[] = [
+      { id: 'local-message', sessionId: 'ses_fixture', role: 'user', text: 'Enviar uma vez', time: '12:00' },
+      { id: 'msg_accepted', sessionId: 'ses_fixture', role: 'user', text: 'Enviar uma vez\n[Normandy Desktop] instrução interna', time: '12:00' },
+    ];
+
+    const accepted = associateLatestUserMessageWithRequest(current, 'msg_accepted', 1_735_000_000_000);
+
+    expect(accepted).toHaveLength(1);
+    expect(accepted[0]).toMatchObject({ id: 'msg_accepted', requestId: 'msg_accepted', text: 'Enviar uma vez' });
   });
 
   it('preserva uma mensagem aceita quando o histórico consultado ainda não a contém', () => {

@@ -143,7 +143,8 @@ export function appendAssistantDelta(
 export function associateLatestUserMessageWithRequest(messages: ChatMessage[], requestId: string, timestamp?: number): ChatMessage[] {
   let index = -1;
   for (let candidate = messages.length - 1; candidate >= 0; candidate -= 1) {
-    if (messages[candidate]?.role === 'user' && messages[candidate]?.requestId === undefined) {
+    if (messages[candidate]?.role === 'user' && messages[candidate]?.requestId === undefined
+      && messages[candidate]?.id !== requestId) {
       index = candidate;
       break;
     }
@@ -151,19 +152,56 @@ export function associateLatestUserMessageWithRequest(messages: ChatMessage[], r
   if (index < 0) return messages;
   const updated = [...messages];
   const userMessage = updated[index]!;
-  updated[index] = {
+  const acceptedMessage: ChatMessage = {
     ...userMessage,
     id: requestId,
     requestId,
     ...(timestamp !== undefined ? { timestamp } : {}),
   };
+  const existingIndex = updated.findIndex((message, candidate) => candidate !== index
+    && message.role === 'user' && (message.id === requestId || message.requestId === requestId));
+  if (existingIndex >= 0) {
+    const officialMessage = updated[existingIndex]!;
+    const mergedMessage: ChatMessage = {
+      ...officialMessage,
+      ...acceptedMessage,
+      attachments: acceptedMessage.attachments?.length ? acceptedMessage.attachments : officialMessage.attachments,
+    };
+    const insertionIndex = Math.min(index, existingIndex);
+    const withoutDuplicates = updated.filter((_, candidate) => candidate !== index && candidate !== existingIndex);
+    withoutDuplicates.splice(insertionIndex, 0, mergedMessage);
+    return dedupeChatMessages(withoutDuplicates);
+  }
+  updated[index] = acceptedMessage;
   return updated;
 }
 
+export function dedupeChatMessages(messages: readonly ChatMessage[]): ChatMessage[] {
+  const indices = new Map<string, number>();
+  const result: ChatMessage[] = [];
+  for (const message of messages) {
+    const existingIndex = indices.get(message.id);
+    if (existingIndex === undefined) {
+      indices.set(message.id, result.length);
+      result.push(message);
+      continue;
+    }
+    const previous = result[existingIndex]!;
+    result[existingIndex] = {
+      ...previous,
+      ...message,
+      attachments: message.attachments?.length ? message.attachments : previous.attachments,
+    };
+  }
+  return result;
+}
+
 export function reconcileConversationHistory(current: ChatMessage[], recovered: ChatMessage[]): ChatMessage[] {
-  const currentById = new Map(current.map((message) => [message.id, message]));
-  const recoveredIds = new Set(recovered.map((message) => message.id));
-  const merged = recovered.map((message) => {
+  const uniqueCurrent = dedupeChatMessages(current);
+  const uniqueRecovered = dedupeChatMessages(recovered);
+  const currentById = new Map(uniqueCurrent.map((message) => [message.id, message]));
+  const recoveredIds = new Set(uniqueRecovered.map((message) => message.id));
+  const merged = uniqueRecovered.map((message) => {
     const previous = currentById.get(message.id);
     if (!previous) return message;
     if (previous.role === 'assistant' && previous.text.length > message.text.length && previous.text.startsWith(message.text)) {
@@ -177,11 +215,20 @@ export function reconcileConversationHistory(current: ChatMessage[], recovered: 
     if (previous.role === 'assistant' && previous.streaming && message.text.startsWith(previous.text)) {
       return { ...previous, ...message, streaming: !message.final, final: message.final };
     }
+    if (previous.role === 'user' && message.role === 'user') {
+      return {
+        ...message,
+        ...previous,
+        requestId: message.requestId ?? previous.requestId,
+        attachments: previous.attachments?.length ? previous.attachments : message.attachments,
+      };
+    }
     return { ...previous, ...message, attachments: message.attachments?.length ? message.attachments : previous.attachments };
   });
-  const pendingLocalMessages = current.filter((message) => !recoveredIds.has(message.id)
+  const pendingLocalMessages = uniqueCurrent.filter((message) => !recoveredIds.has(message.id)
     && (message.role === 'user' || message.streaming));
-  return [...merged, ...pendingLocalMessages].sort((left, right) => (left.timestamp ?? 0) - (right.timestamp ?? 0));
+  return dedupeChatMessages([...merged, ...pendingLocalMessages])
+    .sort((left, right) => (left.timestamp ?? 0) - (right.timestamp ?? 0));
 }
 
 export function finalizeAssistantMessage(

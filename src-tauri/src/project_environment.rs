@@ -89,6 +89,8 @@ pub(crate) struct ProjectLocalhostCandidate {
 struct ProjectLocalhostDiscovery {
     frontends: Vec<ProjectLocalhostCandidate>,
     backend_ports: Vec<u16>,
+    communication_failure_ports: Vec<u16>,
+    preferred_frontend_port: Option<u16>,
 }
 
 fn associated_backend_ports(
@@ -115,6 +117,12 @@ fn associated_backend_ports(
 struct LoopbackListener {
     port: u16,
     process_id: u32,
+}
+
+#[derive(Default)]
+struct WorktreeListenerAssociation {
+    process_ids: HashSet<u32>,
+    configured_ports: HashSet<u16>,
 }
 
 #[derive(Debug, Clone, Serialize, PartialEq, Eq)]
@@ -232,14 +240,26 @@ fn take_managed_server_if_current(
 fn verified_frontend_info(
     worktree_path: &str,
     candidates: &[ProjectLocalhostCandidate],
+    preferred_port: Option<u16>,
 ) -> Option<ProjectDevServerInfo> {
-    let mut verified = candidates
+    let verified = candidates
         .iter()
-        .filter(|candidate| candidate.verified_for_worktree);
-    let candidate = verified.next()?;
-    if verified.next().is_some() {
-        return None;
-    }
+        .filter(|candidate| candidate.verified_for_worktree)
+        .collect::<Vec<_>>();
+    let candidate = match verified.as_slice() {
+        [candidate] => *candidate,
+        _ => {
+            let preferred = preferred_port?;
+            let mut matches = verified
+                .into_iter()
+                .filter(|candidate| candidate.port == preferred);
+            let candidate = matches.next()?;
+            if matches.next().is_some() {
+                return None;
+            }
+            candidate
+        }
+    };
     Some(ProjectDevServerInfo {
         state: "connected".into(),
         url: Some(candidate.url.clone()),
@@ -1519,10 +1539,10 @@ fn opencode_listener_process_ids(_process_ids: &[u32]) -> Result<HashSet<u32>, S
 fn worktree_listener_process_ids(
     worktree_path: &str,
     process_ids: &[u32],
-) -> Result<HashSet<u32>, String> {
+) -> Result<WorktreeListenerAssociation, String> {
     use base64::Engine as _;
     if process_ids.is_empty() {
-        return Ok(HashSet::new());
+        return Ok(WorktreeListenerAssociation::default());
     }
     let root = base64::engine::general_purpose::STANDARD.encode(
         worktree_path
@@ -1538,13 +1558,14 @@ fn worktree_listener_process_ids(
     let script = format!(
         r#"
 $root = [System.Text.Encoding]::UTF8.GetString([Convert]::FromBase64String('{root}')).TrimEnd([char]92)
-$pattern = '(?i)(?<![a-z0-9])' + [regex]::Escape($root) + '(?:\\|["''\s]|$)'
+$pattern = '(?i)(?<![a-z0-9])' + [regex]::Escape($root) + '\\'
 $listenerProcessIds = @({ids})
 $processById = @{{}}
-$stopNames = '(?i)^(normandy-desktop|opencode|powershell|pwsh|cargo|rustc|normandy_desktop_lib(?:-[a-z0-9]+)?)\.exe$'
+$stopNames = '(?i)^(normandy-desktop|opencode|powershell|pwsh|cmd|cargo|rustc|normandy_desktop_lib(?:-[a-z0-9]+)?)\.exe$'
 foreach ($listenerProcessId in $listenerProcessIds) {{
   $processId = $listenerProcessId
   $matched = $false
+  $portFound = $false
   $visited = @{{}}
   for ($depth = 0; $processId -gt 0 -and $depth -lt 8; $depth++) {{
     if ($visited.ContainsKey([string]$processId)) {{ break }}
@@ -1555,14 +1576,18 @@ foreach ($listenerProcessId in $listenerProcessIds) {{
       if ($process) {{ $processById[[string]$processId] = $process }}
     }}
     if (-not $process) {{ break }}
+    if ($process.Name -match $stopNames) {{ break }}
     if ($process.CommandLine -and ($process.CommandLine.Replace('/', '\') -match $pattern)) {{
       $matched = $true
-      break
+      $portMatch = [regex]::Match($process.CommandLine, '(?i)(?:^|\s)--port(?:=|\s+)(\d{{1,5}})(?:\s|$)')
+      if ($portMatch.Success) {{
+        [Console]::Out.WriteLine("$listenerProcessId`t$($portMatch.Groups[1].Value)")
+        $portFound = $true
+      }}
     }}
-    if ($process.Name -match $stopNames) {{ break }}
     $processId = $process.ParentProcessId
   }}
-  if ($matched) {{ [Console]::Out.WriteLine($listenerProcessId) }}
+  if ($matched -and -not $portFound) {{ [Console]::Out.WriteLine($listenerProcessId) }}
 }}
 "#
     );
@@ -1582,18 +1607,26 @@ foreach ($listenerProcessId in $listenerProcessIds) {{
     if !output.status.success() || output.stdout.len() > 8_192 {
         return Err("Não foi possível identificar os processos dos listeners localhost.".into());
     }
-    Ok(String::from_utf8_lossy(&output.stdout)
-        .lines()
-        .filter_map(|line| line.trim().parse::<u32>().ok())
-        .collect())
+    let mut association = WorktreeListenerAssociation::default();
+    for line in String::from_utf8_lossy(&output.stdout).lines() {
+        let mut fields = line.trim().split('\t');
+        let Some(listener_id) = fields.next().and_then(|value| value.parse::<u32>().ok()) else {
+            continue;
+        };
+        association.process_ids.insert(listener_id);
+        if let Some(port) = fields.next().and_then(|value| value.parse::<u16>().ok()) {
+            association.configured_ports.insert(port);
+        }
+    }
+    Ok(association)
 }
 
 #[cfg(not(windows))]
 fn worktree_listener_process_ids(
     _worktree_path: &str,
     _process_ids: &[u32],
-) -> Result<HashSet<u32>, String> {
-    Ok(HashSet::new())
+) -> Result<WorktreeListenerAssociation, String> {
+    Ok(WorktreeListenerAssociation::default())
 }
 
 fn probe_http_port(port: u16) -> Option<u16> {
@@ -1703,7 +1736,8 @@ fn project_localhost_discovery_sync(
         .collect::<HashSet<_>>()
         .into_iter()
         .collect::<Vec<_>>();
-    let worktree_processes = worktree_listener_process_ids(&worktree_path, &process_ids)?;
+    let worktree_association = worktree_listener_process_ids(&worktree_path, &process_ids)?;
+    let worktree_processes = &worktree_association.process_ids;
     let valid_listeners = thread::scope(|scope| {
         let probes = listeners
             .iter()
@@ -1743,6 +1777,14 @@ fn project_localhost_discovery_sync(
         &frontend_ports,
         &http_service_ports,
     );
+    let mut communication_failure_ports = listeners.iter()
+        .filter(|listener| worktree_processes.contains(&listener.process_id)
+            && !frontend_ports.contains(&listener.port)
+            && !http_service_ports.contains(&listener.port))
+        .map(|listener| listener.port)
+        .collect::<Vec<_>>();
+    communication_failure_ports.sort_unstable();
+    communication_failure_ports.dedup();
     let mut candidates = HashMap::<u16, ProjectLocalhostCandidate>::new();
     for (listener, status) in valid_listeners {
         let port = listener.port;
@@ -1760,9 +1802,24 @@ fn project_localhost_discovery_sync(
     let mut candidates = candidates.into_values().collect::<Vec<_>>();
     candidates.sort_by_key(|candidate| candidate.port);
     candidates.truncate(32);
+    let configured_frontend_ports = worktree_association
+        .configured_ports
+        .iter()
+        .filter(|port| {
+            candidates
+                .iter()
+                .any(|candidate| candidate.verified_for_worktree && candidate.port == **port)
+        })
+        .copied()
+        .collect::<HashSet<_>>();
+    let preferred_frontend_port = (configured_frontend_ports.len() == 1)
+        .then(|| configured_frontend_ports.iter().next().copied())
+        .flatten();
     Ok(ProjectLocalhostDiscovery {
         frontends: candidates,
         backend_ports,
+        communication_failure_ports,
+        preferred_frontend_port,
     })
 }
 
@@ -1786,15 +1843,83 @@ pub(super) async fn project_localhost_candidates(
     .map_err(|_| "A descoberta de servidores localhost foi interrompida.".to_string())?
 }
 
-fn detected_worktree_frontend(
+fn server_status_from_discovery(
     worktree_path: &str,
-    exclude_url: Option<&str>,
-) -> Option<ProjectDevServerInfo> {
-    let candidates = project_localhost_candidates_sync(
-        worktree_path.to_string(),
-        exclude_url.map(str::to_string),
-    ).ok()?;
-    verified_frontend_info(worktree_path, &candidates)
+    discovery: ProjectLocalhostDiscovery,
+) -> ProjectDevServerInfo {
+    if let Some(verified) = verified_frontend_info(
+        worktree_path,
+        &discovery.frontends,
+        discovery.preferred_frontend_port,
+    ) {
+        return verified;
+    }
+    let unassociated = discovery
+        .frontends
+        .iter()
+        .filter(|candidate| !candidate.verified_for_worktree)
+        .collect::<Vec<_>>();
+    if !unassociated.is_empty() {
+        let candidate = (unassociated.len() == 1).then_some(unassociated[0]);
+        return ProjectDevServerInfo {
+            state: "unassociated".into(),
+            url: candidate.map(|item| item.url.clone()),
+            worktree_path: Some(worktree_path.to_string()),
+            script_name: None,
+            verified_for_worktree: false,
+            http_status: candidate.map(|item| item.http_status),
+            error: Some(if candidate.is_some() {
+                "O frontend respondeu, mas o processo não pôde ser associado com segurança a esta worktree. A conexão não foi alterada.".into()
+            } else {
+                "Há vários frontends ativos sem associação confirmada a esta worktree. Nenhuma origem foi escolhida.".into()
+            }),
+            logs: None,
+        };
+    }
+    let verified_count = discovery
+        .frontends
+        .iter()
+        .filter(|candidate| candidate.verified_for_worktree)
+        .count();
+    if verified_count > 1 {
+        return ProjectDevServerInfo {
+            state: "ambiguous".into(),
+            url: None,
+            worktree_path: Some(worktree_path.to_string()),
+            script_name: None,
+            verified_for_worktree: false,
+            http_status: None,
+            error: Some("Vários frontends estão associados à worktree e não há uma porta principal configurada; nenhum foi selecionado.".into()),
+            logs: None,
+        };
+    }
+    if !discovery.backend_ports.is_empty() {
+        let ports = discovery.backend_ports.iter().map(u16::to_string).collect::<Vec<_>>().join(", ");
+        return ProjectDevServerInfo {
+            state: "unavailable".into(),
+            url: None,
+            worktree_path: Some(worktree_path.to_string()),
+            script_name: None,
+            verified_for_worktree: false,
+            http_status: None,
+            error: Some(format!("A worktree ainda tem serviço(s) HTTP/backend na(s) porta(s) {ports}, mas nenhum frontend HTML foi confirmado.")),
+            logs: None,
+        };
+    }
+    if !discovery.communication_failure_ports.is_empty() {
+        let ports = discovery.communication_failure_ports.iter().map(u16::to_string).collect::<Vec<_>>().join(", ");
+        return ProjectDevServerInfo {
+            state: "unavailable".into(),
+            url: None,
+            worktree_path: Some(worktree_path.to_string()),
+            script_name: None,
+            verified_for_worktree: false,
+            http_status: None,
+            error: Some(format!("Há listener(s) associado(s) à worktree nas portas {ports}, mas a sonda HTTP não conseguiu confirmar o estado do frontend. O estado não será marcado como parado.")),
+            logs: None,
+        };
+    }
+    stopped_server_info(worktree_path)
 }
 
 fn stopped_server_info(worktree_path: &str) -> ProjectDevServerInfo {
@@ -1821,12 +1946,30 @@ fn terminal_or_detected_status(
         .map_err(|_| "O estado final do servidor local está indisponível.".to_string())?
         .get(worktree_path)
         .cloned();
-    let detected = detected_worktree_frontend(worktree_path, exclude_url);
-    Ok(prefer_detected_frontend_status(
-        worktree_path,
-        detected,
-        terminal,
-    ))
+    match project_localhost_discovery_sync(
+        worktree_path.to_string(),
+        exclude_url.map(str::to_string),
+    ) {
+        Ok(discovery) => {
+            let detected = server_status_from_discovery(worktree_path, discovery);
+            if detected.state != "stopped" {
+                return Ok(detected);
+            }
+            Ok(terminal
+                .filter(|status| status.state == "failed")
+                .unwrap_or(detected))
+        }
+        Err(reason) => Ok(ProjectDevServerInfo {
+            state: "unavailable".into(),
+            url: terminal.as_ref().and_then(|status| status.url.clone()),
+            worktree_path: Some(worktree_path.to_string()),
+            script_name: terminal.as_ref().and_then(|status| status.script_name.clone()),
+            verified_for_worktree: false,
+            http_status: None,
+            error: Some(format!("A consulta de portas localhost falhou; o estado não será marcado como parado. {reason}")),
+            logs: terminal.and_then(|status| status.logs),
+        }),
+    }
 }
 
 fn prefer_detected_frontend_status(
@@ -1937,20 +2080,33 @@ fn start_server_for_worktree(
                     "Não foi possível consultar o processo do servidor local.".to_string()
                 })?
                 .is_some();
-            let previously_failed = managed
-                .info
-                .lock()
-                .map_err(|_| "O estado do servidor local está indisponível.".to_string())?
-                .state
-                == "failed";
-            if !child_exited && !previously_failed {
+            if !child_exited {
                 return managed
                     .info
                     .lock()
                     .map(|info| info.clone())
                     .map_err(|_| "O estado do servidor local está indisponível.".into());
             }
+            let discovery = project_localhost_discovery_sync(
+                worktree_path.to_string(),
+                exclude_url.map(str::to_string),
+            )?;
+            let detected = server_status_from_discovery(worktree_path, discovery);
+            if detected.state != "stopped" {
+                if matches!(detected.state.as_str(), "connected" | "running") {
+                    let mut info = managed.info.lock().map_err(|_| "O estado do servidor local está indisponível.".to_string())?;
+                    info.state = detected.state;
+                    info.url = detected.url;
+                    info.http_status = detected.http_status;
+                    info.verified_for_worktree = detected.verified_for_worktree;
+                    info.error = detected.error;
+                    return Ok(info.clone());
+                }
+                return Err(detected.error.unwrap_or_else(|| "Há um frontend ativo, mas sua origem ainda não foi confirmada; nenhum novo servidor foi iniciado.".into()));
+            }
             if let Some(mut stale) = servers.remove(worktree_path) {
+                // This cleanup is only reached by an explicit Start action after confirming
+                // that no frontend or backend descendant remains active in the worktree.
                 terminate_process_tree(&mut stale);
             }
         }
@@ -1969,11 +2125,15 @@ fn start_server_for_worktree(
         .iter()
         .filter(|candidate| candidate.verified_for_worktree)
         .count();
-    if verified_count > 1 {
-        return Err("Mais de um frontend ativo foi atribuído a esta worktree. Escolha a URL correta manualmente antes de iniciar outro script.".into());
-    }
-    if let Some(server) = verified_frontend_info(worktree_path, &discovery.frontends) {
+    if let Some(server) = verified_frontend_info(
+        worktree_path,
+        &discovery.frontends,
+        discovery.preferred_frontend_port,
+    ) {
         return Ok(server);
+    }
+    if verified_count > 1 {
+        return Err("Mais de um frontend ativo foi atribuído a esta worktree sem uma porta de entrada principal inequívoca. Escolha a URL correta manualmente antes de iniciar outro script.".into());
     }
     if !discovery.backend_ports.is_empty() {
         let ports = discovery
@@ -2099,44 +2259,48 @@ async fn dev_server_status_for_worktree_excluding(
             .try_wait()
             .map_err(|_| "Não foi possível consultar o processo do servidor local.".to_string())?
         {
-            let managed = servers
-                .remove(worktree_path)
-                .ok_or("O servidor local terminou e seu registro mudou durante a consulta.")?;
-            let was_running = managed
+            let previous = managed
                 .info
                 .lock()
                 .map_err(|_| "O estado do servidor local está indisponível.".to_string())?
-                .state
-                == "running";
-            drop(servers);
-            let mut managed = managed;
-            terminate_process_tree(&mut managed);
-            let mut info = managed
+                .clone();
+            let mut refreshed = match project_localhost_discovery_sync(
+                worktree_path.to_string(),
+                exclude_url.map(str::to_string),
+            ) {
+                Ok(discovery) => server_status_from_discovery(worktree_path, discovery),
+                Err(reason) => ProjectDevServerInfo {
+                    state: "unavailable".into(),
+                    url: previous.url.clone(),
+                    worktree_path: Some(worktree_path.to_string()),
+                    script_name: previous.script_name.clone(),
+                    verified_for_worktree: false,
+                    http_status: None,
+                    error: Some(format!("O lançador terminou (código {}), mas a verificação do frontend falhou; os processos restantes foram preservados. {reason}", status.code().unwrap_or(-1))),
+                    logs: previous.logs.clone(),
+                },
+            };
+            refreshed.script_name = previous.script_name.clone();
+            refreshed.logs = previous.logs.clone();
+            if refreshed.state == "stopped" {
+                if status.success() && previous.state == "running" {
+                    refreshed.error = None;
+                } else {
+                    refreshed.state = "failed".into();
+                    refreshed.error = Some(format!(
+                        "O lançador terminou (código {}) e não há frontend detectado. Os processos restantes não foram encerrados.",
+                        status.code().unwrap_or(-1)
+                    ));
+                }
+            } else if matches!(refreshed.state.as_str(), "unavailable" | "unassociated" | "ambiguous") {
+                let exit_detail = format!("O processo lançador terminou (código {}); nenhum processo restante foi encerrado automaticamente.", status.code().unwrap_or(-1));
+                refreshed.error = Some(refreshed.error.map_or(exit_detail.clone(), |detail| format!("{detail} {exit_detail}")));
+            }
+            *managed
                 .info
                 .lock()
-                .map_err(|_| "O estado do servidor local está indisponível.".to_string())?;
-            info.state = if status.success() && was_running {
-                "stopped"
-            } else {
-                "failed"
-            }
-            .into();
-            if info.state == "stopped" {
-                info.error = None;
-            } else {
-                let exit_reason = format!(
-                    "O script de desenvolvimento terminou antes de conectar (código {}).",
-                    status.code().unwrap_or(-1)
-                );
-                info.error = Some(info.error.take().map_or(exit_reason.clone(), |last_error| {
-                    format!("{exit_reason} Última falha de conexão: {last_error}")
-                }));
-            }
-            let finished_info = info.clone();
-            drop(info);
-            remember_terminal_status(worktree_path, finished_info, service)?;
-            drop(_operation);
-            return terminal_or_detected_status(worktree_path, service, exclude_url);
+                .map_err(|_| "O estado do servidor local está indisponível.".to_string())? = refreshed.clone();
+            return Ok(refreshed);
         }
         if managed
             .info
@@ -2146,24 +2310,16 @@ async fn dev_server_status_for_worktree_excluding(
             == "starting"
             && startup_timed_out(managed.started_at, Instant::now())
         {
-            let mut managed = servers
-                .remove(worktree_path)
-                .ok_or("O servidor local mudou durante o tempo-limite de inicialização.")?;
-            drop(servers);
-            terminate_process_tree(&mut managed);
             let mut info = managed
                 .info
                 .lock()
                 .map_err(|_| "O estado do servidor local está indisponível.".to_string())?;
-            info.state = "failed".into();
+            info.state = "unavailable".into();
             info.error = Some(format!(
-                "O servidor não anunciou nem validou um frontend localhost em {} segundos.",
+                "O servidor não anunciou nem validou um frontend localhost em {} segundos. O processo foi preservado e não será reiniciado ou encerrado automaticamente.",
                 SERVER_START_TIMEOUT.as_secs()
             ));
-            let failed_info = info.clone();
-            drop(info);
-            remember_terminal_status(worktree_path, failed_info.clone(), service)?;
-            return Ok(failed_info);
+            return Ok(info.clone());
         }
         let now = Instant::now();
         let no_url = managed
@@ -2187,19 +2343,26 @@ async fn dev_server_status_for_worktree_excluding(
         let candidate_path = worktree_path.to_string();
         let candidate_exclude_url = exclude_url.map(str::to_string);
         let discovery = tauri::async_runtime::spawn_blocking(move || {
-            project_localhost_candidates_sync(candidate_path, candidate_exclude_url)
+            project_localhost_discovery_sync(candidate_path, candidate_exclude_url)
         })
         .await
         .map_err(|_| "A descoberta de portas localhost foi interrompida.".to_string())?;
         match discovery {
-            Ok(candidates) => {
-                if let Some(detected) = verified_frontend_info(worktree_path, &candidates) {
+            Ok(discovery) => {
+                let detected = server_status_from_discovery(worktree_path, discovery);
+                if detected.state != "stopped" {
+                    info.state = detected.state;
                     info.url = detected.url;
                     info.http_status = detected.http_status;
-                    info.verified_for_worktree = true;
+                    info.verified_for_worktree = detected.verified_for_worktree;
+                    info.error = detected.error;
                 }
             }
-            Err(error) => info.error = Some(error),
+            Err(error) => {
+                info.state = "unavailable".into();
+                info.verified_for_worktree = false;
+                info.error = Some(format!("Falha de comunicação durante a descoberta do frontend; o processo foi preservado. {error}"));
+            }
         }
     }
     if info.url.is_none() {
@@ -2229,7 +2392,6 @@ async fn dev_server_status_for_worktree_excluding(
         }
         return Ok(latest.clone());
     }
-    let mut invalid_frontend = false;
     if let Some(url) = info.url.as_deref() {
         match probe_frontend_url(url).await {
             Ok(status) => {
@@ -2243,15 +2405,21 @@ async fn dev_server_status_for_worktree_excluding(
                     info.http_status = Some(404);
                     info.error = None;
                 } else {
-                    invalid_frontend = invalid_managed_frontend_error(&error);
-                    info.state = if invalid_frontend {
+                    info.state = if invalid_managed_frontend_error(&error) {
                         "failed"
+                    } else if error.contains("API/backend") {
+                        "unassociated"
                     } else {
-                        "starting"
-                    }
-                    .into();
+                        "unavailable"
+                    }.into();
                     info.http_status = error.contains("HTTP 404").then_some(404);
-                    info.error = Some(error);
+                    info.error = Some(if error.contains("API/backend") {
+                        format!("A porta associada responde como backend/API, não como frontend. {error}")
+                    } else if invalid_managed_frontend_error(&error) {
+                        format!("O endereço respondeu, mas não entregou um frontend HTML válido. O processo foi preservado. {error}")
+                    } else {
+                        format!("Falha de comunicação ao consultar o frontend; o processo foi preservado. {error}")
+                    });
                 }
             }
         }
@@ -2259,46 +2427,6 @@ async fn dev_server_status_for_worktree_excluding(
     let _operation = gate
         .lock()
         .map_err(|_| "O controle do ciclo de vida localhost está indisponível.".to_string())?;
-    if invalid_frontend {
-        let mut servers = service
-            .servers
-            .lock()
-            .map_err(|_| "O controle dos servidores locais está indisponível.".to_string())?;
-        if let Some(mut retired) =
-            take_managed_server_if_current(&mut servers, &worktree_path, &info_ref)
-        {
-            terminate_process_tree(&mut retired);
-            info.state = "failed".into();
-            info.error = Some(
-                "O script iniciou, mas o endereço anunciado não serviu um frontend HTML válido."
-                    .into(),
-            );
-            info.logs = retired
-                .info
-                .lock()
-                .ok()
-                .and_then(|current| current.logs.clone());
-            drop(servers);
-            *info_ref
-                .lock()
-                .map_err(|_| "O estado do servidor local está indisponível.".to_string())? =
-                info.clone();
-            remember_terminal_status(worktree_path, info, service)?;
-            drop(_operation);
-            return terminal_or_detected_status(worktree_path, service, exclude_url);
-        } else {
-            if let Some(managed) = servers.get(worktree_path) {
-                return managed
-                    .info
-                    .lock()
-                    .map(|current_info| current_info.clone())
-                    .map_err(|_| "O estado do servidor local está indisponível.".into());
-            }
-            drop(servers);
-            drop(_operation);
-            return terminal_or_detected_status(worktree_path, service, exclude_url);
-        }
-    }
     let servers = service
         .servers
         .lock()
@@ -3357,6 +3485,7 @@ mod tests {
         parse_netstat_loopback_listeners,
         parse_netstat_loopback_ports, parse_worktrees, port_has_opencode_listener, probe_frontend_url, probe_http_port,
         prefer_detected_frontend_status,
+        server_status_from_discovery,
         project_dev_scripts_sync, project_file_entries_sync, project_previews_ui_image_read_sync,
         project_previews_ui_list_sync, project_worktree_or_plain_directory, project_worktrees_sync,
         project_worktrees_sync_selected, start_server_for_worktree, startup_timed_out,
@@ -3365,7 +3494,7 @@ mod tests {
         validate_manual_screenshot_route, verified_frontend_info,
         worktree_listener_process_ids, worktree_status, LoopbackListener, ManagedDevServer,
         ProjectDevServerInfo, ProjectEnvironmentService, ProjectFileEntryKind,
-        ProjectLocalhostCandidate, ProjectVersionControl, SERVER_START_TIMEOUT,
+        ProjectLocalhostCandidate, ProjectLocalhostDiscovery, ProjectVersionControl, SERVER_START_TIMEOUT,
     };
     use std::collections::{HashMap, HashSet};
     use std::fs;
@@ -3909,6 +4038,41 @@ mod tests {
     }
 
     #[test]
+    fn localhost_status_distinguishes_stopped_from_unassociated_and_communication_states() {
+        let stopped = server_status_from_discovery("C:/repo", ProjectLocalhostDiscovery {
+            frontends: Vec::new(), backend_ports: Vec::new(), communication_failure_ports: Vec::new(), preferred_frontend_port: None,
+        });
+        let unassociated = server_status_from_discovery("C:/repo", ProjectLocalhostDiscovery {
+            frontends: vec![ProjectLocalhostCandidate {
+                url: "http://127.0.0.1:5173/".into(), port: 5173, http_status: 200, verified_for_worktree: false,
+            }],
+            backend_ports: Vec::new(), communication_failure_ports: Vec::new(), preferred_frontend_port: None,
+        });
+        let unavailable = server_status_from_discovery("C:/repo", ProjectLocalhostDiscovery {
+            frontends: Vec::new(), backend_ports: vec![4100], communication_failure_ports: Vec::new(), preferred_frontend_port: None,
+        });
+        let failed_probe = server_status_from_discovery("C:/repo", ProjectLocalhostDiscovery {
+            frontends: Vec::new(), backend_ports: Vec::new(), communication_failure_ports: vec![5174], preferred_frontend_port: None,
+        });
+        let ambiguous = server_status_from_discovery("C:/repo", ProjectLocalhostDiscovery {
+            frontends: vec![
+                ProjectLocalhostCandidate { url: "http://127.0.0.1:5173/".into(), port: 5173, http_status: 200, verified_for_worktree: true },
+                ProjectLocalhostCandidate { url: "http://127.0.0.1:4173/".into(), port: 4173, http_status: 200, verified_for_worktree: true },
+            ],
+            backend_ports: Vec::new(), communication_failure_ports: Vec::new(), preferred_frontend_port: None,
+        });
+
+        assert_eq!(stopped.state, "stopped");
+        assert_eq!(unassociated.state, "unassociated");
+        assert_eq!(unassociated.url.as_deref(), Some("http://127.0.0.1:5173/"));
+        assert_eq!(unavailable.state, "unavailable");
+        assert_eq!(failed_probe.state, "unavailable");
+        assert!(failed_probe.error.as_deref().is_some_and(|error| error.contains("sonda HTTP")));
+        assert_eq!(ambiguous.state, "ambiguous");
+        assert!(ambiguous.url.is_none(), "no frontend may be selected from an ambiguous set");
+    }
+
+    #[test]
     fn backend_listener_guard_only_blocks_http_services_owned_by_this_worktree() {
         let listeners = [
             LoopbackListener { port: 5173, process_id: 10 },
@@ -4132,6 +4296,57 @@ mod tests {
 
     #[cfg(windows)]
     #[tokio::test]
+    async fn status_poll_keeps_verified_descendant_alive_after_launcher_exits() {
+        let temporary = TempDir::new();
+        let worktree = temporary.0.join("launcher-exit-fixture");
+        fs::create_dir_all(&worktree).expect("create isolated worktree fixture");
+        let port = TcpListener::bind("127.0.0.1:0").expect("reserve local fixture port")
+            .local_addr().expect("read fixture port").port();
+        fs::write(worktree.join("package.json"), r#"{"scripts":{"dev":"node launcher.cjs"}}"#)
+            .expect("write fixture package manifest");
+        fs::write(worktree.join("launcher.cjs"),
+            "const { spawn } = require('node:child_process');\nconst path = require('node:path');\nconst child = spawn(process.execPath, [path.join(__dirname, 'frontend.cjs')], { cwd: __dirname, stdio: 'inherit', detached: true });\nchild.unref();\n")
+            .expect("write short-lived frontend launcher");
+        fs::write(worktree.join("frontend.cjs"), format!(
+            "const http = require('node:http');\nconst server = http.createServer((_request, response) => {{ response.writeHead(200, {{ 'content-type': 'text/html; charset=utf-8' }}); response.end('<!doctype html><html><body><div>descendant fixture</div></body></html>'); }});\nserver.listen({port}, '127.0.0.1', () => console.log('Local: http://127.0.0.1:{port}/'));\n"
+        )).expect("write long-lived frontend descendant");
+
+        let (worktree_path, _) = project_worktree_or_plain_directory(&worktree.to_string_lossy())
+            .expect("resolve fixture directory");
+        let service = ProjectEnvironmentService::default();
+        start_server_for_worktree(&worktree.to_string_lossy(), &worktree_path, "dev", None, &service)
+            .expect("start fixture server manually through the manager");
+
+        let address = format!("127.0.0.1:{port}").parse().expect("parse fixture server address");
+        let mut reachable = false;
+        for _ in 0..40 {
+            if TcpStream::connect_timeout(&address, Duration::from_millis(100)).is_ok() {
+                reachable = true;
+                break;
+            }
+            tokio::time::sleep(Duration::from_millis(100)).await;
+        }
+        assert!(reachable, "fixture frontend did not start listening");
+        let status = dev_server_status_for_worktree(&worktree_path, &service).await.unwrap();
+        assert!(["running", "connected"].contains(&status.state.as_str()), "live frontend descendant was not retained: {:?}", status.error);
+        assert!(status.verified_for_worktree);
+        assert_eq!(status.http_status, Some(200));
+        assert!(service.servers.lock().unwrap().contains_key(&worktree_path), "status polling discarded the owned JobObject");
+        assert!(TcpStream::connect_timeout(&address, Duration::from_millis(300)).is_ok(),
+            "status polling terminated the launcher descendant's frontend");
+
+        let refreshed = dev_server_status_for_worktree(&worktree_path, &service).await.unwrap();
+        assert!(["running", "connected"].contains(&refreshed.state.as_str()));
+        assert!(TcpStream::connect_timeout(&address, Duration::from_millis(300)).is_ok(),
+            "a later status poll terminated the still-verified frontend");
+
+        stop_server_for_worktree(&worktree_path, &service).expect("explicitly stop only the QA-owned server job");
+        assert!(TcpStream::connect_timeout(&address, Duration::from_millis(300)).is_err(),
+            "explicit QA stop did not close its own JobObject");
+    }
+
+    #[cfg(windows)]
+    #[tokio::test]
     async fn failed_managed_server_retains_exit_error_and_logs_until_restarted_or_stopped() {
         let temporary = TempDir::new();
         let package_directory = temporary.0.join("failing-project");
@@ -4211,12 +4426,12 @@ mod tests {
                 verified_for_worktree: true,
             },
         ];
-        let selected = verified_frontend_info("C:/repo-worktree", &candidates).unwrap();
+        let selected = verified_frontend_info("C:/repo-worktree", &candidates, None).unwrap();
         assert_eq!(selected.url.as_deref(), Some("http://127.0.0.1:5173/"));
         assert_eq!(selected.worktree_path.as_deref(), Some("C:/repo-worktree"));
         assert_eq!(selected.script_name, None);
         assert!(selected.verified_for_worktree);
-        assert!(verified_frontend_info("C:/repo-worktree", &candidates[..1]).is_none());
+        assert!(verified_frontend_info("C:/repo-worktree", &candidates[..1], None).is_none());
         let multiple = [
             candidates[1].clone(),
             ProjectLocalhostCandidate {
@@ -4226,7 +4441,11 @@ mod tests {
                 verified_for_worktree: true,
             },
         ];
-        assert!(verified_frontend_info("C:/repo-worktree", &multiple).is_none());
+        assert!(verified_frontend_info("C:/repo-worktree", &multiple, None).is_none());
+        let configured = verified_frontend_info("C:/repo-worktree", &multiple, Some(5173))
+            .expect("prefer the frontend's configured Wrangler port");
+        assert_eq!(configured.url.as_deref(), Some("http://127.0.0.1:5173/"));
+        assert!(verified_frontend_info("C:/repo-worktree", &multiple, Some(8787)).is_none());
     }
 
     #[cfg(windows)]
@@ -4291,7 +4510,7 @@ mod tests {
 
     #[cfg(windows)]
     #[test]
-    fn listener_process_verification_matches_worktree_command_path_not_sibling_paths() {
+    fn listener_process_verification_does_not_trust_a_shell_marker_for_worktree_association() {
         use std::process::{Command, Stdio};
 
         let active_root = std::env::current_dir().expect("read test worktree root");
@@ -4320,30 +4539,29 @@ mod tests {
         let verified = worktree_listener_process_ids(&active_root.to_string_lossy(), &process_ids)
             .expect("inspect listener process command paths");
 
-        assert!(verified.contains(&active_process.id()));
-        assert!(!verified.contains(&unrelated_process.id()));
+        assert!(!verified.process_ids.contains(&active_process.id()));
+        assert!(!verified.process_ids.contains(&unrelated_process.id()));
         terminate_child_tree(&mut active_process);
         terminate_child_tree(&mut unrelated_process);
     }
 
     #[cfg(windows)]
     #[test]
-    fn listener_process_verification_follows_a_project_wrapper_parent() {
+    fn listener_process_verification_follows_a_wrapper_script_inside_the_worktree() {
         use std::os::windows::process::CommandExt;
 
-        let worktree = std::env::current_dir().expect("read test worktree root");
-        let marker = worktree.to_string_lossy().replace('\'', "''");
-        let script = format!(
-            "$marker = '{marker}'; & node.exe -e 'console.log(process.pid); setTimeout(() => process.exit(0), 30000)'"
+        let directory = TempDir::new();
+        let wrapper_script = directory.0.join("server-wrapper.cjs");
+        let wrapper_source = concat!(
+            "const { spawn } = require('node:child_process');\n",
+            "const child = spawn(process.execPath, ['-e', 'setTimeout(() => process.exit(0), 30000)'], ",
+            "{ windowsHide: true, stdio: ['ignore', 'ignore', 'ignore'] });\n",
+            "console.log(child.pid);\n",
+            "setTimeout(() => process.exit(0), 30000);\n",
         );
-        let mut wrapper = Command::new("powershell.exe")
-            .args([
-                "-NoLogo",
-                "-NoProfile",
-                "-NonInteractive",
-                "-Command",
-                &script,
-            ])
+        std::fs::write(&wrapper_script, wrapper_source).expect("write temporary project wrapper");
+        let mut wrapper = Command::new("node.exe")
+            .arg(&wrapper_script)
             .stdin(Stdio::null())
             .stdout(Stdio::piped())
             .stderr(Stdio::null())
@@ -4359,8 +4577,8 @@ mod tests {
                 .and_then(|_| line.trim().parse::<u32>().ok())
         });
         let verified = child_id.is_some_and(|child_id| {
-            worktree_listener_process_ids(&worktree.to_string_lossy(), &[child_id])
-                .is_ok_and(|processes| processes.contains(&child_id))
+            worktree_listener_process_ids(&directory.0.to_string_lossy(), &[child_id])
+                .is_ok_and(|association| association.process_ids.contains(&child_id))
         });
         terminate_child_tree(&mut wrapper);
 

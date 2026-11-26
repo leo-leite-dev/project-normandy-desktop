@@ -12,7 +12,9 @@ const state = {
   failuresQueued: 0,
   lastFailure: null,
   terminalResponses: 0,
+  requestHistory: [],
   delays: [],
+  streamDelays: [],
   openResponses: new Set(),
   lastToolNames: [],
   lastRoundHasTodoTool: false,
@@ -202,11 +204,17 @@ async function sendStream(response, body) {
   const hasPriorToolResult = isToolRound(body);
   const todoStatus = lastTodoStatus(body);
   const availableTools = hasTodoTool(body);
+  const lastUserMessage = [...(Array.isArray(body.messages) ? body.messages : [])].reverse().find((message) => message?.role === 'user');
+  const lastUserText = typeof lastUserMessage?.content === 'string'
+    ? lastUserMessage.content
+    : Array.isArray(lastUserMessage?.content) ? lastUserMessage.content.map((part) => part?.text ?? '').join(' ') : '';
+  const singleSendMarker = /QA_SINGLE_SEND_[A-Z_]+/.test(lastUserText);
   const toolRound = knowledge
     ? availableTools && !hasPriorToolResult
     : availableTools && (ciu
       ? ciu.continuation ? todoStatus !== 'completed' : todoStatus === null
       : tree ? todoStatus === null : todoStatus !== 'completed');
+  const shouldRunToolRound = !singleSendMarker && toolRound;
   if (knowledge) {
     state.knowledge.requests += 1;
     const readTool = (Array.isArray(body.tools) ? body.tools : []).find((tool) => (tool?.function?.name ?? tool?.name) === 'read');
@@ -234,7 +242,7 @@ async function sendStream(response, body) {
       correlatedTask: previous.correlatedTask || context.includes(`NORMANDY_CIU_QA_TASK=${ciu.taskId}`),
     };
   }
-  if (tree && toolRound) {
+  if (tree && shouldRunToolRound) {
     state.phase4b2.progressByTree[tree] = `phase4b2-${tree}-private-progress`;
   }
   if (tree && hasPriorToolResult && todoStatus === 'in_progress') {
@@ -242,8 +250,8 @@ async function sendStream(response, body) {
     if (!released || response.destroyed || response.writableEnded) return;
   }
   const delayMs = knowledge ? 0
-    : ciu ? toolRound ? 0 : state.delays.shift() ?? 0
-    : toolRound || tree ? 0 : state.delays.shift() ?? 12_000;
+    : ciu ? shouldRunToolRound ? 0 : state.delays.shift() ?? 0
+    : shouldRunToolRound || tree ? 0 : state.delays.shift() ?? 12_000;
   if (delayMs > 0) {
     await new Promise((resolve) => {
       let entry;
@@ -331,8 +339,18 @@ async function sendStream(response, body) {
       : ciu ? `CIU_${ciu.taskId}_${ciu.continuation ? 'CONTINUATION' : 'INITIAL'}_DONE — resposta determinística do mock local.`
       : tree ? `PHASE4B2_TREE_${tree}_DONE — resposta determinística do mock local.`
       : 'PHASE3_A_DONE — resultado determinístico do provedor local.';
+    const streamDelay = state.streamDelays.shift() ?? 0;
     streamChunk(response, id, created, [{ index: 0, delta: { role: 'assistant' }, finish_reason: null }]);
-    streamChunk(response, id, created, [{ index: 0, delta: { content: text }, finish_reason: null }]);
+    const splitAt = Math.max(1, Math.floor(text.length / 2));
+    streamChunk(response, id, created, [{ index: 0, delta: { content: text.slice(0, splitAt) }, finish_reason: null }]);
+    if (streamDelay > 0) {
+      await new Promise((resolve) => {
+        const timer = setTimeout(resolve, streamDelay);
+        response.once('close', () => { clearTimeout(timer); resolve(); });
+      });
+      if (response.destroyed || response.writableEnded) return;
+    }
+    streamChunk(response, id, created, [{ index: 0, delta: { content: text.slice(splitAt) }, finish_reason: null }]);
     streamChunk(response, id, created, [{ index: 0, delta: {}, finish_reason: 'stop' }]);
     state.terminalResponses += 1;
     if (knowledge) state.knowledge.finalResponses += 1;
@@ -394,6 +412,16 @@ const server = createServer(async (request, response) => {
     sendJson(response, 200, { queued: state.delays.length });
     return;
   }
+  if (request.method === 'POST' && url.pathname === '/__control/stream-delay') {
+    const body = await readJson(request).catch(() => null);
+    if (!body || !Number.isSafeInteger(body.delayMs) || body.delayMs < 0 || body.delayMs > 10_000) {
+      sendJson(response, 400, { error: 'delayMs must be an integer from 0 through 10000' });
+      return;
+    }
+    state.streamDelays.push(body.delayMs);
+    sendJson(response, 200, { queued: state.streamDelays.length });
+    return;
+  }
   if (request.method === 'POST' && url.pathname === '/__control/fail-next') {
     const body = await readJson(request).catch(() => null);
     if (!body || !Number.isSafeInteger(body.count) || body.count < 1 || body.count > 5) {
@@ -427,6 +455,18 @@ const server = createServer(async (request, response) => {
       sendJson(response, 400, { error: { message: 'invalid request body' } });
       return;
     }
+    const lastUserMessage = [...(Array.isArray(body.messages) ? body.messages : [])].reverse().find((message) => message?.role === 'user');
+    const userText = typeof lastUserMessage?.content === 'string'
+      ? lastUserMessage.content
+      : Array.isArray(lastUserMessage?.content) ? lastUserMessage.content.map((part) => part?.text ?? '').join(' ') : '';
+    state.requestHistory.push({
+      requestNumber: state.requests,
+      model: typeof body.model === 'string' ? body.model : null,
+      userText: userText.slice(0, 512),
+      tree: phase4b2Tree(body),
+      at: Date.now(),
+    });
+    if (state.requestHistory.length > 256) state.requestHistory.shift();
     if (state.failuresQueued > 0) {
       state.failuresQueued -= 1;
       state.lastFailure = 'fixture provider failure requested by the isolated Phase 3 test';

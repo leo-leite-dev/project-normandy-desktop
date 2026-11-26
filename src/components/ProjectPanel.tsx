@@ -149,7 +149,7 @@ export function ProjectPanel({ view: requestedView, project, sessions, activeSes
         const state = getSessionDisplayStatus(session.id);
         const mutationLocked = isSessionRunning(session.id) || busySession === session.id;
         const stateLabel: Record<OpenCodeSessionDisplayState, string> = {
-          preparing: 'Preparando envio', checking_session: 'Verificando sessão',
+          queued: 'Na fila', preparing: 'Preparando envio', checking_session: 'Verificando sessão',
           running: 'Em execução', waiting_model: 'Aguardando modelo', running_tool: 'Executando ferramenta',
            testing: 'Executando teste', awaiting_authorization: 'Aguardando permissão', awaiting_input: 'Aguardando resposta', processing: 'Processando resultados',
           cancelling: 'Solicitando interrupção', reconnecting: 'Reconectando', completed: 'Última tarefa concluída',
