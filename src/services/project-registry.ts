@@ -159,13 +159,30 @@ export function legacyProjectDirectoryCandidates(snapshot: ProjectRegistrySnapsh
     });
 }
 
+async function syncProjectWorktrees(projectId: ProjectId): Promise<ProjectRegistrySnapshot> {
+  return validateSnapshot(await invoke<unknown>('project_registry_sync_worktrees', { projectId }));
+}
+
 export const projectRegistry = {
   get: async () => validateSnapshot(await invoke<unknown>('project_registry_get')),
-  register: async (directory: string) => validateSnapshot(await invoke<unknown>('project_registry_register', { directory })),
+  register: async (directory: string) => {
+    const snapshot = validateSnapshot(await invoke<unknown>('project_registry_register', { directory }));
+    return snapshot.selectedProjectId ? syncProjectWorktrees(snapshot.selectedProjectId) : snapshot;
+  },
+  syncWorktrees: syncProjectWorktrees,
   createWorktree: async (projectId: string, baseWorktreeId: string) => validateSnapshot(await invoke<unknown>('project_registry_create_worktree', { projectId, baseWorktreeId })),
-  open: async (projectId: string, worktreeId?: string) => validateSnapshot(await invoke<unknown>('project_registry_open', { projectId, worktreeId })),
-  select: async (projectId: string, worktreeId?: string) => validateSnapshot(await invoke<unknown>('project_registry_select', { projectId, worktreeId })),
+  open: async (projectId: string, worktreeId?: string) => {
+    const snapshot = validateSnapshot(await invoke<unknown>('project_registry_open', { projectId, worktreeId }));
+    return syncProjectWorktrees(projectId).catch(() => snapshot);
+  },
+  select: async (projectId: string, worktreeId?: string) => {
+    const snapshot = validateSnapshot(await invoke<unknown>('project_registry_select', { projectId, worktreeId }));
+    return syncProjectWorktrees(projectId).catch(() => snapshot);
+  },
   close: async (projectId: string, worktreeId?: string) => validateSnapshot(await invoke<unknown>('project_registry_close', { projectId, worktreeId })),
   setSession: async (projectId: string, worktreeId: string, sessionId: string | null) => validateSnapshot(await invoke<unknown>('project_registry_set_session', { projectId, worktreeId, sessionId })),
-  reassociate: async (projectId: string, directory: string) => validateSnapshot(await invoke<unknown>('project_registry_reassociate', { projectId, directory })),
+  reassociate: async (projectId: string, directory: string) => {
+    const snapshot = validateSnapshot(await invoke<unknown>('project_registry_reassociate', { projectId, directory }));
+    return syncProjectWorktrees(projectId).catch(() => snapshot);
+  },
 };

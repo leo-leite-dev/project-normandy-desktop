@@ -1,6 +1,6 @@
 # Normandy QA — Desktop/OpenRP bridge
 
-The Normandy Desktop bridge is a native Rust sender from the existing `TaskCoordinator` and OpenCode SSE watcher to the OpenRP local Worker contract in `docs/NORMANDY-QA-BRIDGE.md` in the `openrp-qa` worktree. It does not create an agent, issue prompts, inspect tool output, or poll OpenCode.
+The Normandy Desktop bridge is a native Rust sender from the existing `TaskCoordinator` and OpenCode SSE watcher to the OpenRP local Worker contract in `docs/NORMANDY-QA-BRIDGE.md` in the `openrp-qa` worktree. It does not create an agent, issue prompts, inspect tool output, or poll OpenCode. A separate, explicitly exposed local MCP tool can order one allowlisted NPC destination while an authorized project operation is active.
 
 ## Source and scope
 
@@ -29,6 +29,14 @@ The Desktop Settings panel binds one registered project/worktree to an HTTP IP-l
 The **Capturar OpenRP e analisar** action reuses that saved native credential. Rust submits `POST /api/normandy-qa/capture/request`, polls only `GET /api/normandy-qa/capture/{requestId}`, handles pending/occupied/expired/disabled/transport states, and accepts only a bounded PNG marked `X-Normandy-Capture-Source: game-renderer`. It validates PNG signature, IHDR dimensions (1–8192) and a 4 MB size limit before returning bytes over Tauri IPC. The token is never exposed to game-page JavaScript or the WebView.
 
 The UI is enabled only for the linked project/worktree while the bridge is connected and a model is selected. The captured bytes enter the existing project visual-analysis flow with the selected model and active project session. The original image and analysis report are prepared in that session for the user to review before sending to the OpenCode agent; no model/provider fallback is performed.
+
+## Phase 4 — MCP navigation to blackjack-table
+
+The managed project OpenCode process receives an ephemeral `OPENCODE_CONFIG_CONTENT` overlay that preserves existing MCP servers and adds a local stdio MCP server. The child process relays only `destinationId=blackjack-table` and OpenCode's `_meta["ai.opencode/sessionID"]` through a randomly named Windows pipe. The native relay rejects remote pipe clients and requires the MCP process to be a descendant of the managed OpenCode PID. Rust also requires an active TaskCoordinator operation for that exact session and the QA Bridge's configured ProjectId, WorktreeId and canonical directory before using the saved Windows Credential Manager token.
+
+Rust sends `POST /api/normandy-qa/navigate` with a fresh request ID and the fixed destination, then polls only the authenticated `/api/normandy-qa/bridge` snapshot. It accepts terminal completion only for the matching request ID and destination, and only `arrived`, `blocked` or `failed` are terminal. The client observation deadline is 120 seconds; expiry does not imply cancellation of Worker movement. Worker-provided message text is not returned to the model.
+
+Implementation status (2026-11-27): targeted Rust tests cover MCP configuration preservation, session-ID validation and navigation snapshot correlation. The QA Bridge DEV profile was observed as unconfigured/disconnected, so no live Worker request or model inference was run. End-to-end MCP process discovery, named-pipe relay and gameplay result remain unvalidated in a running Normandy DEV instance.
 
 ## Validation record
 

@@ -17,6 +17,41 @@ export interface ProjectScreenshot {
   dataUrl: string;
 }
 
+export interface WorkspaceSessionSnapshot {
+  messages: unknown[];
+  activityHistory: OpenCodeRuntimeEvent[];
+  pendingForms: ReturnType<typeof parsePendingOpenCodeForms>;
+  sessionActive: boolean | null;
+}
+
+const workspaceSessionSnapshotsInFlight = new Map<string, Promise<WorkspaceSessionSnapshot>>();
+
+function parseWorkspaceSessionSnapshot(value: unknown, directory: string, sessionId: string): WorkspaceSessionSnapshot {
+  if (typeof value !== 'object' || value === null || Array.isArray(value)) {
+    throw new Error('O snapshot da sessão do workspace é inválido.');
+  }
+  const record = value as Record<string, unknown>;
+  if (!Array.isArray(record['messages']) || !Array.isArray(record['activityHistory'])
+    || !(record['sessionActive'] === null || typeof record['sessionActive'] === 'boolean')
+    || !record['activityHistory'].every((event) => typeof event === 'object' && event !== null && !Array.isArray(event)
+      && (event as Record<string, unknown>)['sessionId'] === sessionId
+      && typeof (event as Record<string, unknown>)['eventId'] === 'string'
+      && typeof (event as Record<string, unknown>)['eventType'] === 'string')) {
+    throw new Error('O snapshot da sessão do workspace não passou pela validação.');
+  }
+  return {
+    messages: record['messages'],
+    activityHistory: record['activityHistory'] as OpenCodeRuntimeEvent[],
+    pendingForms: parsePendingOpenCodeForms(record['pendingForms'], sessionId, directory),
+    sessionActive: record['sessionActive'],
+  };
+}
+
+function workspaceSessionSnapshotKey(directory: string, sessionId: string): string {
+  const normalizedDirectory = directory.replace(/\//g, '\\').replace(/\\+$/, '').toLowerCase();
+  return JSON.stringify([normalizedDirectory, sessionId]);
+}
+
 export interface VisualQaWindow { id: string; processId: number; title: string }
 export interface VisualQaCapture { title: string; width: number; height: number; capturedAt: number; dataUrl: string }
 
@@ -100,6 +135,19 @@ export const openCode = {
     invoke<boolean>('opencode_auto_delete_session', { directory, sessionId }),
   messages: (directory: string, sessionId: string) =>
     invoke<unknown[]>('opencode_auto_messages', { directory, sessionId }),
+  workspaceSessionSnapshot: (directory: string, sessionId: string): Promise<WorkspaceSessionSnapshot> => {
+    const key = workspaceSessionSnapshotKey(directory, sessionId);
+    const inFlight = workspaceSessionSnapshotsInFlight.get(key);
+    if (inFlight) return inFlight;
+    const request = invoke<unknown>('opencode_auto_workspace_session_snapshot', { directory, sessionId })
+      .then((value) => parseWorkspaceSessionSnapshot(value, directory, sessionId));
+    workspaceSessionSnapshotsInFlight.set(key, request);
+    const removeInFlight = () => {
+      if (workspaceSessionSnapshotsInFlight.get(key) === request) workspaceSessionSnapshotsInFlight.delete(key);
+    };
+    void request.then(removeInFlight, removeInFlight);
+    return request;
+  },
   activityHistory: (directory: string, sessionId: string) =>
     invoke<OpenCodeRuntimeEvent[]>('opencode_auto_activity_history', { directory, sessionId }),
   cancelTaskOperation: (operationId: string, instanceId: string, requestId: string | null) =>

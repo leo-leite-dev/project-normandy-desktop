@@ -686,13 +686,23 @@ function App() {
     if (!isTauri()) return;
     let active = true;
     setProjectRegistryBusy(true);
-    void projectRegistry.get().then((snapshot) => {
+    void projectRegistry.get().then(async (snapshot) => {
       if (!active) return;
       setProjectRegistrySnapshot(snapshot);
       if (nativeTestProject) return;
-      const selectedId = snapshot.selectedProjectId;
-      const record = snapshot.projects.find((item) => item.id === selectedId);
-      const availability = snapshot.availability.find((item) => item.projectId === selectedId);
+      let currentSnapshot = snapshot;
+      if (snapshot.selectedProjectId) {
+        try {
+          currentSnapshot = await projectRegistry.syncWorktrees(snapshot.selectedProjectId);
+          if (!active) return;
+          setProjectRegistrySnapshot(currentSnapshot);
+        } catch (reason) {
+          if (active) setProjectRegistryError(`As worktrees Git do projeto não puderam ser atualizadas: ${friendlyError(reason)}`);
+        }
+      }
+      const selectedId = currentSnapshot.selectedProjectId;
+      const record = currentSnapshot.projects.find((item) => item.id === selectedId);
+      const availability = currentSnapshot.availability.find((item) => item.projectId === selectedId);
       if (!record || !availability?.available) return;
       const worktree = record.worktrees.find((item) => item.id === record.selectedWorktreeId);
       const directory = worktree?.directory ?? availability.directory;

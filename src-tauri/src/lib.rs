@@ -24,6 +24,7 @@ mod local_image_generator;
 mod local_vision_model;
 mod mobile_bridge;
 mod normandy_qa_bridge;
+mod normandy_qa_mcp;
 mod opencode_v2;
 mod project_assets;
 mod project_environment;
@@ -477,6 +478,7 @@ struct ManagedOpenCode {
     job_handle: isize,
     output_threads: Vec<JoinHandle<()>>,
     target: ServerTarget,
+    qa_mcp_relay: Option<Arc<normandy_qa_mcp::McpRelay>>,
 }
 
 pub(crate) fn configure_hidden_console(command: &mut Command) {
@@ -493,6 +495,14 @@ impl ManagedOpenCode {
     fn start(
         profile: &PersonalRuntimeProfile,
         structured_planning_enabled: bool,
+    ) -> Result<Self, String> {
+        Self::start_with_qa_mcp(profile, structured_planning_enabled, None)
+    }
+
+    fn start_with_qa_mcp(
+        profile: &PersonalRuntimeProfile,
+        structured_planning_enabled: bool,
+        qa_mcp: Option<(normandy_qa_mcp::McpServerConfig, Arc<normandy_qa_mcp::McpRelay>)>,
     ) -> Result<Self, String> {
         prepare_runtime_profile(profile)?;
         let executable = discover_opencode_v2_executable(&profile.version)?;
@@ -519,6 +529,7 @@ impl ManagedOpenCode {
             profile,
             &credentials,
             structured_planning_requested,
+            qa_mcp.as_ref().map(|(config, _)| config),
         )?;
         #[cfg(windows)]
         {
@@ -540,6 +551,9 @@ impl ManagedOpenCode {
                 return Err(error);
             }
         };
+        if let Some((_, relay)) = qa_mcp.as_ref() {
+            relay.set_open_code_pid(child.id());
+        }
 
         let (port_sender, port_receiver) = mpsc::channel();
         let mut output_threads = Vec::new();
@@ -565,6 +579,7 @@ impl ManagedOpenCode {
                         version,
                         structured_planning_enabled,
                     },
+                    qa_mcp_relay: qa_mcp.as_ref().map(|(_, relay)| Arc::clone(relay)),
                 };
                 failed.stop();
                 return Err("O servidor OpenCode não informou uma porta loopback válida.".into());
@@ -583,6 +598,7 @@ impl ManagedOpenCode {
             job_handle,
             output_threads,
             target,
+            qa_mcp_relay: qa_mcp.as_ref().map(|(_, relay)| Arc::clone(relay)),
         };
         if !managed.wait_until_listening(port) {
             managed.stop();
@@ -607,6 +623,7 @@ impl ManagedOpenCode {
     }
 
     fn stop(&mut self) {
+        if let Some(relay) = &self.qa_mcp_relay { relay.set_open_code_pid(0); }
         if !matches!(self.child.try_wait(), Ok(Some(_))) {
             let _ = self.child.kill();
         }
@@ -633,6 +650,8 @@ struct OpenCodeService {
     task_coordinator: task_coordinator::TaskCoordinator,
     runtime_profile: Arc<Mutex<Option<PersonalRuntimeProfile>>>,
     structured_planning_enabled: Arc<AtomicBool>,
+    qa_mcp_relay: Option<Arc<normandy_qa_mcp::McpRelay>>,
+    qa_mcp_config: Arc<Mutex<Option<normandy_qa_mcp::McpServerConfig>>>,
 }
 
 type TaskRequestRegistry = Arc<Mutex<HashMap<String, (String, u64)>>>;
@@ -879,7 +898,21 @@ impl OpenCodeService {
         let profile = profile.ok_or("O perfil side-by-side do OpenCode v2 não foi configurado.")?;
         let structured_planning_enabled =
             self.structured_planning_enabled.load(Ordering::SeqCst) && !profile.personal;
-        let server = ManagedOpenCode::start(&profile, structured_planning_enabled)?;
+        let qa_mcp = if profile.personal {
+            None
+        } else {
+            let config = self
+                .qa_mcp_config
+                .lock()
+                .map_err(|_| "A configuração do relay MCP está indisponível.".to_string())?
+                .clone();
+            config.zip(self.qa_mcp_relay.as_ref().map(Arc::clone))
+        };
+        let server = ManagedOpenCode::start_with_qa_mcp(
+            &profile,
+            structured_planning_enabled,
+            qa_mcp,
+        )?;
         let target = server.target.clone();
         *process = Some(server);
         Ok(target)
@@ -1154,6 +1187,7 @@ fn configure_v2_environment(
     profile: &PersonalRuntimeProfile,
     credentials: &BasicCredentials,
     structured_planning_enabled: bool,
+    qa_mcp: Option<&normandy_qa_mcp::McpServerConfig>,
 ) -> Result<bool, String> {
     let isolated_validation = profile.version == OPENCODE_V2_2_7_VERSION
         && std::env::var_os("NORMANDY_OPENCODE_V2_ISOLATED_TEST").as_deref()
@@ -1191,6 +1225,7 @@ fn configure_v2_environment(
         command.env("OPENCODE_CONFIG_PROJECT_DISABLE", "1");
     }
     let mut active_structured_planning = structured_planning_enabled;
+    let mut runtime_config = None;
     if !profile.personal && !isolated_validation {
         let existing = std::env::var_os("OPENCODE_CONFIG_CONTENT")
             .map(|value| {
@@ -1213,12 +1248,23 @@ fn configure_v2_environment(
             )?
         } else if profile.version == OPENCODE_V2_VERSION {
             opencode_config_content_with_question_deny(existing.as_deref())?
-        } else if let Some(existing) = existing {
-            command.env("OPENCODE_CONFIG_CONTENT", existing);
-            return Ok(active_structured_planning);
         } else {
-            return Ok(active_structured_planning);
+            existing.unwrap_or_default()
         };
+        runtime_config = Some(content);
+    }
+    if !profile.personal && !isolated_validation {
+        if let Some(server) = qa_mcp {
+            let existing = runtime_config
+                .clone()
+                .or_else(|| std::env::var("OPENCODE_CONFIG_CONTENT").ok());
+            runtime_config = Some(normandy_qa_mcp::add_server_config(
+                existing.as_deref(),
+                server,
+            )?);
+        }
+    }
+    if let Some(content) = runtime_config {
         command.env("OPENCODE_CONFIG_CONTENT", content);
     }
     Ok(active_structured_planning)
@@ -2257,8 +2303,14 @@ fn safe_historical_attachment(
 }
 
 fn chat_history_for_frontend(messages: Vec<serde_json::Value>) -> Vec<serde_json::Value> {
+    chat_history_for_frontend_from_slice(&messages)
+}
+
+fn chat_history_for_frontend_from_slice(
+    messages: &[serde_json::Value],
+) -> Vec<serde_json::Value> {
     messages
-        .into_iter()
+        .iter()
         .filter_map(|entry| {
             let info = entry.get("info")?;
             let role = info.get("role")?.as_str()?;
@@ -2335,6 +2387,14 @@ fn chat_history_for_frontend(messages: Vec<serde_json::Value>) -> Vec<serde_json
 
 fn activity_history_for_session(
     messages: Vec<serde_json::Value>,
+    session_id: &str,
+    directory: Option<&str>,
+) -> Vec<OpenCodeRuntimeEvent> {
+    activity_history_for_session_from_slice(&messages, session_id, directory)
+}
+
+fn activity_history_for_session_from_slice(
+    messages: &[serde_json::Value],
     session_id: &str,
     directory: Option<&str>,
 ) -> Vec<OpenCodeRuntimeEvent> {
@@ -7301,6 +7361,98 @@ async fn opencode_auto_activity_history(
     ))
 }
 
+#[derive(Debug, Serialize)]
+#[serde(rename_all = "camelCase")]
+struct WorkspaceSessionSnapshot {
+    messages: Vec<serde_json::Value>,
+    activity_history: Vec<OpenCodeRuntimeEvent>,
+    pending_forms: Vec<serde_json::Value>,
+    session_active: Option<bool>,
+}
+
+fn workspace_session_snapshot_from_messages(
+    messages: Vec<serde_json::Value>,
+    session_id: &str,
+    directory: &str,
+    pending_forms: Vec<serde_json::Value>,
+    session_active: Option<bool>,
+) -> Result<WorkspaceSessionSnapshot, String> {
+    let normalized = opencode_v2::history(&serde_json::json!({ "data": messages }), session_id)?;
+    Ok(WorkspaceSessionSnapshot {
+        messages: chat_history_for_frontend_from_slice(&normalized),
+        activity_history: activity_history_for_session_from_slice(
+            &normalized,
+            session_id,
+            Some(directory),
+        ),
+        pending_forms,
+        session_active,
+    })
+}
+
+#[tauri::command]
+async fn opencode_auto_workspace_session_snapshot(
+    directory: String,
+    session_id: String,
+    service: State<'_, OpenCodeService>,
+) -> Result<WorkspaceSessionSnapshot, String> {
+    if !valid_session_id(&session_id) {
+        return Err("Identificador de sessão inválido.".into());
+    }
+    let target = service.target(true)?;
+    let directory = verified_project_session_directory(
+        &target.base_url,
+        directory,
+        &session_id,
+        &target.credentials,
+    )
+    .await?;
+
+    let messages = opencode_v2::messages_for_directory(
+        &target.base_url,
+        &target.version,
+        &directory,
+        &session_id,
+        &target.credentials,
+    );
+    let forms = async {
+        if !service
+            .question_forms_supported(&target)
+            .await
+            .unwrap_or(false)
+        {
+            return Vec::new();
+        }
+        let Ok(forms) = opencode_v2::list_session_forms(
+            &target.base_url,
+            &session_id,
+            &target.credentials,
+        )
+        .await
+        else {
+            return Vec::new();
+        };
+        forms
+            .iter()
+            .map(|form| safe_pending_form(form, &session_id))
+            .collect::<Option<Vec<_>>>()
+            .unwrap_or_default()
+    };
+    let active = async {
+        opencode_v2::session_is_active(&target.base_url, &session_id, &target.credentials)
+            .await
+            .ok()
+    };
+    let (messages, pending_forms, session_active) = tokio::join!(messages, forms, active);
+    workspace_session_snapshot_from_messages(
+        messages?,
+        &session_id,
+        &directory,
+        pending_forms,
+        session_active,
+    )
+}
+
 #[tauri::command]
 fn opencode_auto_task_changes(
     directory: String,
@@ -11226,9 +11378,18 @@ fn personal_mirror_observation_image(
 
 #[cfg_attr(mobile, tauri::mobile_entry_point)]
 pub fn run() {
+    if let Some(result) = normandy_qa_mcp::run_stdio_from_args() {
+        if let Err(error) = result {
+            eprintln!("{error}");
+            std::process::exit(1);
+        }
+        return;
+    }
     let task_coordinator = task_coordinator::TaskCoordinator::default();
+    let qa_mcp_relay = Arc::new(normandy_qa_mcp::McpRelay::default());
     let project_service = OpenCodeService {
         task_coordinator: task_coordinator.clone(),
+        qa_mcp_relay: Some(Arc::clone(&qa_mcp_relay)),
         ..OpenCodeService::default()
     };
     let personal_service = PersonalOpenCodeService {
@@ -11254,7 +11415,19 @@ pub fn run() {
         .plugin(tauri_plugin_dialog::init())
         .plugin(tauri_plugin_opener::init())
         .plugin(tauri_plugin_clipboard_manager::init())
-        .setup(|app| {
+        .setup(move |app| {
+            #[cfg(windows)]
+            {
+                let config = qa_mcp_relay
+                    .start(app.handle().clone())
+                    .map_err(std::io::Error::other)?;
+                let service = app.state::<OpenCodeService>();
+                *service
+                    .qa_mcp_config
+                    .lock()
+                    .map_err(|_| std::io::Error::other("A configuração MCP está indisponível."))? =
+                    Some(config);
+            }
             let service = app.state::<OpenCodeService>();
             let planning_enabled = read_structured_planning_preference(app.handle())
                 .map_err(|error| std::io::Error::other(error))?;
@@ -11277,6 +11450,7 @@ pub fn run() {
         .invoke_handler(tauri::generate_handler![
             project_registry::project_registry_get,
             project_registry::project_registry_register,
+            project_registry::project_registry_sync_worktrees,
             project_registry::project_registry_create_worktree,
             project_registry::project_registry_open,
             project_registry::project_registry_select,
@@ -11309,6 +11483,7 @@ pub fn run() {
             opencode_auto_sessions,
             opencode_auto_messages,
             opencode_auto_activity_history,
+            opencode_auto_workspace_session_snapshot,
             opencode_auto_task_changes,
             project_assets::project_assets_list,
             project_assets::project_asset_import,
@@ -11519,6 +11694,7 @@ mod tests {
         take_sse_frame, task_progress_from_todowrite, task_progress_proposal,
         validate_local_autonomy_schedule, validate_local_mirror_generation_prompt,
         validate_mirror_autonomy_start, validate_mirror_memory, validate_personal_model_selection,
+        workspace_session_snapshot_from_messages,
         verify_generated_portrait_sources, verify_mirror_response_sources,
         verify_personal_reflection_source, wait_for_personal_provider_error,
         zero_cost_image_generators, Arc, BasicCredentials, ChatAttachmentInput, Health,
@@ -11545,6 +11721,40 @@ mod tests {
     use url::Url;
 
     static NETWORK_TEST_LOCK: Mutex<()> = Mutex::new(());
+
+    #[test]
+    fn workspace_session_snapshot_projects_messages_and_activity_from_one_history() {
+        let snapshot = workspace_session_snapshot_from_messages(
+            vec![
+                serde_json::json!({
+                    "id":"msg_user_1", "type":"user", "time":{"created":10}, "text":"Inspect status"
+                }),
+                serde_json::json!({
+                    "id":"msg_assistant_1", "type":"assistant", "time":{"created":11},
+                    "content":[
+                        {"type":"text","text":"Checking."},
+                        {"type":"tool","id":"call_read_1","tool":"read","state":{"status":"completed","time":{"start":12,"end":13},"input":{"filePath":"README.md"},"output":"finished"}}
+                    ]
+                }),
+            ],
+            "ses_snapshot_1",
+            "C:\\project\\worktree",
+            vec![serde_json::json!({"id":"frm_snapshot_1"})],
+            Some(false),
+        )
+        .expect("build shared session snapshot");
+
+        assert_eq!(snapshot.messages.len(), 2);
+        assert_eq!(snapshot.messages[1]["parts"][0]["text"], "Checking.");
+        assert_eq!(snapshot.activity_history.len(), 1);
+        assert_eq!(snapshot.activity_history[0].session_id, "ses_snapshot_1");
+        assert_eq!(
+            snapshot.activity_history[0].directory.as_deref(),
+            Some("C:\\project\\worktree")
+        );
+        assert_eq!(snapshot.pending_forms.len(), 1);
+        assert_eq!(snapshot.session_active, Some(false));
+    }
 
     #[test]
     fn local_autonomy_schedule_accepts_only_bounded_user_choices() {

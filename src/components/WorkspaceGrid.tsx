@@ -8,7 +8,12 @@ import { TaskProgressPanel } from './TaskProgressPanel';
 import { chatMessagesFromHistory, reconcileConversationHistory } from '../services/conversation';
 import { modelSelectionFromHistory, openCode, type ModelSelection, type Provider } from '../services/opencode';
 import { CONTINUATION_PROMPT } from '../services/opencode-events';
-import { clearProjectLocalhostDraft, projectEnvironment, rememberProjectLocalhostSelection } from '../services/project-environment';
+import {
+  clearProjectLocalhostDraft,
+  projectEnvironment,
+  projectLocalhostSelectionFor,
+  rememberProjectLocalhostSelection,
+} from '../services/project-environment';
 import { taskCoordinator } from '../services/task-coordinator';
 import { workspaceContextKey, workspaceSessionKey, workspaceStateStore, type OperationReference, type SendCellTarget, type WorkspaceContext } from '../services/workspace-state';
 import type { OpenCodeFormAnswer, OpenCodePendingForm } from '../services/opencode-forms';
@@ -79,13 +84,26 @@ function logTime(timestamp: number | null | undefined): string {
     : 'Horário não informado';
 }
 
-function serverLabelForCard(server: ProjectDevServerInfo | null): string {
+function serverLabelForCard(server: ProjectDevServerInfo | null, rememberedUrl?: string | null): string {
   if (!server) return 'indisponível';
   if (server.state === 'connected') return 'connected';
   if (server.state === 'running') return 'running';
   if (server.state === 'starting') return 'verificando';
+  if (server.state === 'unassociated') {
+    const sameRememberedEndpoint = Boolean(
+      server.url && rememberedUrl && (() => {
+        try {
+          return new URL(server.url).origin === new URL(rememberedUrl).origin;
+        } catch {
+          return false;
+        }
+      })(),
+    );
+    return sameRememberedEndpoint
+      ? 'frontend detectado · vínculo salvo; confirmação atual pendente'
+      : server.url ? 'frontend detectado · worktree não confirmada' : 'frontends sem worktree confirmada';
+  }
   if (server.state === 'unavailable') return 'falha de comunicação';
-  if (server.state === 'unassociated') return 'associação perdida';
   if (server.state === 'ambiguous') return 'frontend ambíguo';
   return server.state;
 }
@@ -187,7 +205,8 @@ function WorkspaceSlotCard({ index, slot, project, context: contextProp, props }
     }
     const serverStatus = projectEnvironment.devServerStatus(context.directory).catch(() => null);
     const server = await serverStatus;
-    setServerLabel(serverLabelForCard(server));
+    const rememberedServer = projectLocalhostSelectionFor(context.directory);
+    setServerLabel(serverLabelForCard(server, rememberedServer?.url));
     setServerInfo(server ?? null);
     if (!sessionId) {
       return;
@@ -197,12 +216,8 @@ function WorkspaceSlotCard({ index, slot, project, context: contextProp, props }
       return;
     }
     try {
-      const [messages, events, forms, sessionActive] = await Promise.all([
-        openCode.messages(context.directory, sessionId),
-        openCode.activityHistory(context.directory, sessionId),
-        openCode.pendingForms(context.directory, sessionId).catch(() => []),
-        openCode.sessionIsActive(context.directory, sessionId).catch(() => null),
-      ]);
+      const snapshot = await openCode.workspaceSessionSnapshot(context.directory, sessionId);
+      const { messages, activityHistory: events, pendingForms: forms, sessionActive } = snapshot;
       const current = workspaceStateStore.get(context).sessionStates[sessionId];
       const activeOperation = taskCoordinator.getOperationForSession(context, sessionId);
       const latestHistoricalModel = [...messages].reverse().find((entry) => {

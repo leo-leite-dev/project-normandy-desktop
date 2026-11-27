@@ -18,9 +18,12 @@ const MAX_RECENT_RESULTS: usize = 8;
 const HEARTBEAT_INTERVAL: Duration = Duration::from_secs(10);
 const MAX_RETRIES: usize = 4;
 const MAX_REMOTE_SNAPSHOT_BYTES: usize = 64 * 1024;
+const MAX_NAVIGATION_RESPONSE_BYTES: usize = 16 * 1024;
 const MAX_REMOTE_ACTIVITIES: usize = 8;
 const MAX_CAPTURE_BYTES: usize = 4_000_000;
 const CAPTURE_POLL_INTERVAL: Duration = Duration::from_millis(250);
+const NAVIGATION_POLL_INTERVAL: Duration = Duration::from_millis(500);
+const NAVIGATION_TIMEOUT: Duration = Duration::from_secs(120);
 
 #[derive(Debug, Clone, Serialize, Deserialize)]
 #[serde(rename_all = "camelCase")]
@@ -92,6 +95,29 @@ struct RemoteBridgeSnapshot {
     last_result: Option<BridgeResultSummary>,
 }
 
+#[derive(Debug, Deserialize)]
+#[serde(rename_all = "camelCase")]
+struct NavigationResponse {
+    accepted: bool,
+    #[serde(rename = "duplicate")]
+    _duplicate: bool,
+    navigation: NavigationStatus,
+    #[serde(rename = "normandy")]
+    _normandy: Value,
+}
+
+#[derive(Debug, Deserialize)]
+#[serde(rename_all = "camelCase")]
+struct NavigationStatus {
+    request_id: String,
+    destination_id: String,
+    destination_name: String,
+    status: String,
+    updated_at: u64,
+    #[serde(default, rename = "message")]
+    _message: Option<String>,
+}
+
 #[derive(Debug, Clone, Serialize)]
 #[serde(rename_all = "camelCase")]
 pub(crate) struct BridgeSnapshotView {
@@ -131,6 +157,154 @@ pub(crate) struct NormandyQaBridge {
 }
 
 impl NormandyQaBridge {
+    pub(crate) fn authorizes_operation(&self, operation: &task_coordinator::TaskOperation) -> bool {
+        self.config
+            .lock()
+            .ok()
+            .and_then(|config| {
+                config
+                    .as_ref()
+                    .map(|config| matches_scope(config, operation))
+            })
+            .unwrap_or(false)
+    }
+
+    pub(crate) async fn navigate_to_blackjack(&self) -> Result<String, String> {
+        let config = self
+            .config
+            .lock()
+            .map_err(|_| "A configuração da ponte Normandy QA está indisponível.".to_string())?
+            .clone()
+            .ok_or("A ponte Normandy QA não está configurada.")?;
+        let token = read_token(&config.credential_target)?
+            .ok_or("A credencial da ponte Normandy QA não está disponível.")?;
+        let client = http_client()?;
+        let request_id = format!("nav_{}", fresh_event_id());
+        let url = local_url(&config.endpoint, "/api/normandy-qa/navigate")?;
+        let response = client
+            .post(url)
+            .bearer_auth(&*token)
+            .json(&json!({"requestId":request_id,"destinationId":"blackjack-table"}))
+            .timeout(Duration::from_secs(5))
+            .send()
+            .await
+            .map_err(|_| "Não foi possível enviar a navegação ao Worker local.".to_string())?;
+        match response.status().as_u16() {
+            200 => {}
+            400 => return Err("O Worker recusou os parâmetros da navegação QA.".into()),
+            401 | 403 => return Err("O Worker recusou a autenticação da ponte QA.".into()),
+            404 => return Err("O Worker não reconhece o destino blackjack-table.".into()),
+            409 => return Err("O Worker já está processando uma navegação incompatível.".into()),
+            _ => return Err("O Worker não aceitou a solicitação de navegação.".into()),
+        }
+        if response
+            .content_length()
+            .is_some_and(|length| length > MAX_NAVIGATION_RESPONSE_BYTES as u64)
+        {
+            return Err("A confirmação de navegação do Worker excede o limite permitido.".into());
+        }
+        let bytes = response
+            .bytes()
+            .await
+            .map_err(|_| "O Worker retornou uma confirmação de navegação inválida.".to_string())?;
+        if bytes.len() > MAX_NAVIGATION_RESPONSE_BYTES {
+            return Err("A confirmação de navegação do Worker excede o limite permitido.".into());
+        }
+        let body: NavigationResponse = serde_json::from_slice(&bytes)
+            .map_err(|_| "O Worker retornou uma confirmação de navegação inválida.".to_string())?;
+        if !body.accepted
+            || body.navigation.request_id != request_id
+            || body.navigation.destination_id != "blackjack-table"
+            || body.navigation.destination_name.is_empty()
+            || body.navigation.destination_name.len() > 160
+            || body.navigation.updated_at == 0
+            || !valid_navigation_state(&body.navigation.status)
+        {
+            return Err(
+                "A confirmação do Worker não corresponde à solicitação desta navegação.".into(),
+            );
+        }
+        let deadline = tokio::time::Instant::now() + NAVIGATION_TIMEOUT;
+        let mut consecutive_failures = 0_u8;
+        loop {
+            if tokio::time::Instant::now() >= deadline {
+                return Err("O acompanhamento da navegação expirou sem estado terminal; o Worker pode continuar movimentando o NPC.".into());
+            }
+            tokio::time::sleep(NAVIGATION_POLL_INTERVAL).await;
+            let url = local_url(&config.endpoint, "/api/normandy-qa/bridge")?;
+            let snapshot = client
+                .get(url)
+                .bearer_auth(&*token)
+                .timeout(Duration::from_secs(3))
+                .send()
+                .await;
+            let response = match snapshot {
+                Ok(response) if response.status().is_success() => response,
+                Ok(response)
+                    if response.status().as_u16() == 401 || response.status().as_u16() == 403 =>
+                {
+                    return Err(
+                        "O Worker recusou a autenticação durante o acompanhamento QA.".into(),
+                    )
+                }
+                Ok(_) | Err(_) => {
+                    consecutive_failures = consecutive_failures.saturating_add(1);
+                    if consecutive_failures >= 5 {
+                        return Err(
+                            "A conexão com o Worker caiu durante o acompanhamento da navegação."
+                                .into(),
+                        );
+                    }
+                    continue;
+                }
+            };
+            let bytes = match response.bytes().await {
+                Ok(bytes) if bytes.len() <= MAX_REMOTE_SNAPSHOT_BYTES => bytes,
+                _ => {
+                    consecutive_failures = consecutive_failures.saturating_add(1);
+                    if consecutive_failures >= 5 {
+                        return Err(
+                            "O Worker retornou snapshots inválidos durante o acompanhamento QA."
+                                .into(),
+                        );
+                    }
+                    continue;
+                }
+            };
+            let snapshot = match serde_json::from_slice::<Value>(&bytes) {
+                Ok(value) => value,
+                Err(_) => {
+                    consecutive_failures = consecutive_failures.saturating_add(1);
+                    if consecutive_failures >= 5 {
+                        return Err(
+                            "O Worker retornou snapshots inválidos durante o acompanhamento QA."
+                                .into(),
+                        );
+                    }
+                    continue;
+                }
+            };
+            consecutive_failures = 0;
+            let Some(state) = navigation_state_for_request(&snapshot, &request_id) else {
+                continue;
+            };
+            match state {
+                "arrived" => {
+                    return Ok(
+                        "Worker confirmou chegada ao destino blackjack-table (arrived).".into(),
+                    )
+                }
+                "blocked" => {
+                    return Err(
+                        "O Worker confirmou que a navegação foi bloqueada (blocked).".into(),
+                    )
+                }
+                "failed" => return Err("O Worker confirmou falha na navegação (failed).".into()),
+                _ => {}
+            }
+        }
+    }
+
     pub(crate) fn restore<R: Runtime>(
         &self,
         app: &AppHandle<R>,
@@ -754,6 +928,24 @@ fn valid_bridge_id(value: &str) -> bool {
             .all(|byte| byte.is_ascii_alphanumeric() || matches!(byte, b'_' | b'-'))
 }
 
+fn valid_navigation_state(value: &str) -> bool {
+    matches!(
+        value,
+        "destination-located" | "moving" | "arrived" | "blocked" | "failed"
+    )
+}
+
+fn navigation_state_for_request<'a>(snapshot: &'a Value, request_id: &str) -> Option<&'a str> {
+    let navigation = snapshot.get("normandy")?.get("navigation")?;
+    if navigation.get("requestId")?.as_str()? != request_id
+        || navigation.get("destinationId")?.as_str()? != "blackjack-table"
+    {
+        return None;
+    }
+    let state = navigation.get("status")?.as_str()?;
+    valid_navigation_state(state).then_some(state)
+}
+
 fn bridge_snapshot_view(value: Value, operation_id: &str) -> Result<BridgeSnapshotView, String> {
     let snapshot: RemoteBridgeSnapshot = serde_json::from_value(value)
         .map_err(|_| "O Worker retornou um snapshot QA inválido.".to_string())?;
@@ -1207,6 +1399,23 @@ pub(crate) fn normandy_qa_bridge_disable<R: Runtime>(
 mod tests {
     use super::*;
     use crate::task_coordinator::{OperationStatus, TaskOperation, TaskOperationResult};
+
+    #[test]
+    fn navigation_completion_requires_matching_request_and_terminal_state() {
+        let snapshot = json!({"normandy":{"navigation":{"requestId":"nav_123","destinationId":"blackjack-table","status":"arrived"}}});
+        assert_eq!(navigation_state_for_request(&snapshot, "nav_other"), None);
+        assert_eq!(
+            navigation_state_for_request(&snapshot, "nav_123"),
+            Some("arrived")
+        );
+        let moving = json!({"normandy":{"navigation":{"requestId":"nav_123","destinationId":"blackjack-table","status":"moving"}}});
+        assert_eq!(
+            navigation_state_for_request(&moving, "nav_123"),
+            Some("moving")
+        );
+        let unexpected = json!({"normandy":{"navigation":{"requestId":"nav_123","destinationId":"blackjack-table","status":"teleport"}}});
+        assert_eq!(navigation_state_for_request(&unexpected, "nav_123"), None);
+    }
 
     fn operation() -> TaskOperation {
         TaskOperation {
