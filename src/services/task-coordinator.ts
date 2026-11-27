@@ -1,6 +1,7 @@
 import { invoke } from '@tauri-apps/api/core';
 import type { OpenCodeRuntimeEvent } from '../types';
 import { workspaceContextKey, workspaceStateStore, type OperationReference, type WorkspaceContext } from './workspace-state';
+import { normalizedDirectory } from './project-environment';
 
 interface NativeTaskOperationSnapshot {
   activeOperation: OperationReference | null;
@@ -87,10 +88,6 @@ export interface BeginTaskOperation {
   modelId: string | null;
   variant: string | null;
   agentId: string | null;
-}
-
-function normalizedDirectory(directory: string): string {
-  return directory.replaceAll('/', '\\').replace(/\\+$/, '').toLowerCase();
 }
 
 export class TaskCoordinator {

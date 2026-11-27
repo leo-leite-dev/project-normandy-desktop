@@ -1,13 +1,23 @@
 import type { ModelSelection } from './opencode';
 
-const DEFAULT_PROJECT_MODEL: ModelSelection = {
-  providerID: 'openai',
-  modelID: 'gpt-6-luna',
-  variant: 'medium',
-};
+export function projectDefaultModel(explicitWorkspaceModel: ModelSelection | null | undefined): ModelSelection | null {
+  return explicitWorkspaceModel ? { ...explicitWorkspaceModel } : null;
+}
 
-export function projectDefaultModel(explicitWorkspaceModel: ModelSelection | null | undefined): ModelSelection {
-  return explicitWorkspaceModel ? { ...explicitWorkspaceModel } : { ...DEFAULT_PROJECT_MODEL };
+export function resolveProjectModelPreference(
+  preferred: ModelSelection | null | undefined,
+  configuredDefault: ModelSelection | null | undefined,
+  configuredProviders: readonly { id: string; models?: Record<string, unknown> }[],
+): ModelSelection | null {
+  const hasConfiguredModel = (selection: ModelSelection | null | undefined): selection is ModelSelection => Boolean(
+    selection && configuredProviders.some((provider) => provider.id === selection.providerID
+      && Object.prototype.hasOwnProperty.call(provider.models ?? {}, selection.modelID)),
+  );
+  if (hasConfiguredModel(preferred)) return { ...preferred };
+  if (hasConfiguredModel(configuredDefault)) {
+    return { providerID: configuredDefault.providerID, modelID: configuredDefault.modelID };
+  }
+  return null;
 }
 
 export function sameModelSelection(left: ModelSelection | null | undefined, right: ModelSelection | null | undefined): boolean {

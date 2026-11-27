@@ -283,7 +283,7 @@ async function sendStream(response, body) {
   });
   response.flushHeaders?.();
   response.write(': phase3 deterministic local provider\n\n');
-  if (toolRound) {
+  if (shouldRunToolRound) {
     if (knowledge) {
       const targets = [knowledge.roadmapPath, knowledge.historyPath];
       state.knowledge.readCalls.push(...targets);

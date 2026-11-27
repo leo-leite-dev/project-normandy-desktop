@@ -13,7 +13,7 @@ export function startHealthPolling(
   const refresh = async (showChecking: boolean) => {
     if (!active || checking) return;
     checking = true;
-    try { await check(showChecking, showChecking); }
+    try { await check(showChecking, true); }
     finally { checking = false; }
   };
   void refresh(true);

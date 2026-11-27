@@ -513,12 +513,12 @@ impl ManagedOpenCode {
             .stdin(Stdio::null())
             .stdout(Stdio::piped())
             .stderr(Stdio::piped());
-        let structured_planning_enabled = structured_planning_enabled && !profile.personal;
-        configure_v2_environment(
+        let structured_planning_requested = structured_planning_enabled && !profile.personal;
+        let structured_planning_enabled = configure_v2_environment(
             &mut command,
             profile,
             &credentials,
-            structured_planning_enabled,
+            structured_planning_requested,
         )?;
         #[cfg(windows)]
         {
@@ -1154,7 +1154,7 @@ fn configure_v2_environment(
     profile: &PersonalRuntimeProfile,
     credentials: &BasicCredentials,
     structured_planning_enabled: bool,
-) -> Result<(), String> {
+) -> Result<bool, String> {
     let isolated_validation = profile.version == OPENCODE_V2_2_7_VERSION
         && std::env::var_os("NORMANDY_OPENCODE_V2_ISOLATED_TEST").as_deref()
             == Some(std::ffi::OsStr::new("1"));
@@ -1190,6 +1190,7 @@ fn configure_v2_environment(
     if profile.personal || isolated_validation {
         command.env("OPENCODE_CONFIG_PROJECT_DISABLE", "1");
     }
+    let mut active_structured_planning = structured_planning_enabled;
     if !profile.personal && !isolated_validation {
         let existing = std::env::var_os("OPENCODE_CONFIG_CONTENT")
             .map(|value| {
@@ -1198,8 +1199,13 @@ fn configure_v2_environment(
                 })
             })
             .transpose()?;
-        let content = if structured_planning_enabled {
-            let instruction_path = ensure_task_planning_instruction(profile)?;
+        let planning_instruction = if structured_planning_enabled {
+            ensure_task_planning_instruction(profile)?
+        } else {
+            None
+        };
+        active_structured_planning = structured_planning_enabled && planning_instruction.is_some();
+        let content = if let Some(instruction_path) = planning_instruction {
             opencode_config_content_with_task_planning(
                 existing.as_deref(),
                 &instruction_path,
@@ -1207,15 +1213,15 @@ fn configure_v2_environment(
             )?
         } else if profile.version == OPENCODE_V2_VERSION {
             opencode_config_content_with_question_deny(existing.as_deref())?
+        } else if let Some(existing) = existing {
+            command.env("OPENCODE_CONFIG_CONTENT", existing);
+            return Ok(active_structured_planning);
         } else {
-            if let Some(existing) = existing {
-                command.env("OPENCODE_CONFIG_CONTENT", existing);
-            }
-            return Ok(());
+            return Ok(active_structured_planning);
         };
         command.env("OPENCODE_CONFIG_CONTENT", content);
     }
-    Ok(())
+    Ok(active_structured_planning)
 }
 
 #[cfg(test)]
@@ -1283,7 +1289,9 @@ fn opencode_config_content_with_task_planning_inner(
     })
 }
 
-fn ensure_task_planning_instruction(profile: &PersonalRuntimeProfile) -> Result<PathBuf, String> {
+fn ensure_task_planning_instruction(
+    profile: &PersonalRuntimeProfile,
+) -> Result<Option<PathBuf>, String> {
     let directory = profile.root.join("managed-instructions");
     std::fs::create_dir_all(&directory)
         .map_err(|_| "Não foi possível preparar a instrução local de planejamento.".to_string())?;
@@ -1320,13 +1328,13 @@ fn ensure_task_planning_instruction(profile: &PersonalRuntimeProfile) -> Result<
                 "A instrução gerenciada de planejamento não pôde ser lida.".to_string()
             })?;
             if content == TASK_PLANNING_INSTRUCTION {
-                return Ok(path);
+                return Ok(Some(path));
             }
             if content != LEGACY_TASK_PLANNING_INSTRUCTION {
-                return Err("A instrução gerenciada de planejamento foi alterada; ela não será sobrescrita.".into());
+                return Ok(Some(path));
             }
             replace_legacy_task_planning_instruction(&path)?;
-            return Ok(path);
+            return Ok(Some(path));
         }
         Err(error) if error.kind() == std::io::ErrorKind::NotFound => {}
         Err(_) => {
@@ -1347,7 +1355,7 @@ fn ensure_task_planning_instruction(profile: &PersonalRuntimeProfile) -> Result<
         let _ = std::fs::remove_file(&path);
         "Não foi possível sincronizar a instrução local de planejamento.".to_string()
     })?;
-    Ok(path)
+    Ok(Some(path))
 }
 
 fn replace_legacy_task_planning_instruction(path: &Path) -> Result<(), String> {
@@ -12279,7 +12287,8 @@ mod tests {
     ) {
         let profile = test_project_profile("task-planning-instruction");
         let prompt_path = ensure_task_planning_instruction(&profile)
-            .expect("create Normandy-managed planning guidance");
+            .expect("create Normandy-managed planning guidance")
+            .expect("planning instruction is available");
         assert!(prompt_path.starts_with(profile.root.canonicalize().unwrap()));
         assert!(!profile.workspace.join("AGENTS.md").exists());
         let config = opencode_config_content_with_task_planning(
@@ -12362,7 +12371,8 @@ mod tests {
         let instruction_path = managed_directory.join("complex-task-planning.md");
         std::fs::write(&instruction_path, LEGACY_TASK_PLANNING_INSTRUCTION).unwrap();
         let resolved = ensure_task_planning_instruction(&profile)
-            .expect("upgrade Normandy-managed prior guidance");
+            .expect("upgrade Normandy-managed prior guidance")
+            .expect("upgraded planning instruction is available");
         assert_eq!(resolved, instruction_path.canonicalize().unwrap());
         let upgraded = std::fs::read_to_string(&resolved).unwrap();
         assert_eq!(upgraded, TASK_PLANNING_INSTRUCTION);
@@ -12385,12 +12395,64 @@ mod tests {
         std::fs::create_dir_all(&managed_directory).unwrap();
         let instruction_path = managed_directory.join("complex-task-planning.md");
         std::fs::write(&instruction_path, "custom user content").unwrap();
-        assert!(ensure_task_planning_instruction(&profile).is_err());
+        assert_eq!(
+            ensure_task_planning_instruction(&profile).unwrap(),
+            Some(instruction_path.canonicalize().unwrap())
+        );
         assert_eq!(
             std::fs::read_to_string(&instruction_path).unwrap(),
             "custom user content"
         );
         std::fs::remove_dir_all(profile.root).unwrap();
+    }
+
+    #[tokio::test]
+    async fn project_health_starts_when_managed_planning_instruction_was_modified() {
+        let _lock = NETWORK_TEST_LOCK.lock().unwrap();
+        let profile = test_project_profile("modified-planning-health");
+        prepare_runtime_profile(&profile).expect("prepare isolated project profile");
+        let managed_directory = profile.root.join("managed-instructions");
+        std::fs::create_dir_all(&managed_directory).expect("create managed instruction directory");
+        let instruction_path = managed_directory.join("complex-task-planning.md");
+        std::fs::write(&instruction_path, "custom user content")
+            .expect("write sentinel user-modified instruction");
+
+        let instance = ManagedOpenCode::start(&profile, true)
+            .expect("modified planner must not prevent server startup");
+        let service = OpenCodeService::default();
+        *service.process.lock().expect("OpenCode process lock") = Some(instance);
+        let target = service.target(false).expect("reuse the managed project server");
+        assert!(target.structured_planning_enabled);
+        let planning_settings = super::structured_planning_settings(&service, true)
+            .expect("read saved structured-planning preference");
+        assert!(planning_settings.enabled);
+        assert_eq!(planning_settings.active_server_enabled, Some(true));
+        assert!(!planning_settings.restart_required);
+        let project_directory = profile.workspace.to_string_lossy().into_owned();
+        let health = opencode_v2::health(
+            &target.base_url,
+            &target.credentials,
+            &target.version,
+            false,
+        )
+        .await
+        .expect("authenticated project health with the modified instruction");
+        assert!(health.healthy);
+        let project_catalog = opencode_v2::provider_snapshot(
+            &target.base_url,
+            &project_directory,
+            &target.credentials,
+        )
+        .await
+        .expect("read project provider catalog with the modified instruction preserved");
+        assert!(project_catalog["catalog"]["all"].as_array().is_some());
+        assert_eq!(
+            std::fs::read_to_string(&instruction_path).expect("preserved modified instruction"),
+            "custom user content"
+        );
+
+        service.shutdown();
+        std::fs::remove_dir_all(profile.root).expect("remove isolated test profile");
     }
 
     #[test]

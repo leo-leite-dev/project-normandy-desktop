@@ -13,6 +13,7 @@ import { taskCoordinator } from '../services/task-coordinator';
 import { workspaceContextKey, workspaceSessionKey, workspaceStateStore, type OperationReference, type SendCellTarget, type WorkspaceContext } from '../services/workspace-state';
 import type { OpenCodeFormAnswer, OpenCodePendingForm } from '../services/opencode-forms';
 import { MAX_WORKSPACE_SLOTS, workspaceSlotsStore, type WorkspaceSlotAssignment, type WorkspaceSlotState } from '../services/workspace-slots';
+import { resolveProjectModelPreference, sameModelSelection } from '../services/model-preferences';
 import type { ChatAttachment, ChatWorkMode, ConnectionState, ProjectDevServerInfo, ProjectVisualAnalysis, SessionExecutionStatus } from '../types';
 import type { ProjectRecord, ProjectRegistrySnapshot } from '../services/project-registry';
 
@@ -148,7 +149,7 @@ function WorkspaceSlotCard({ index, slot, project, context: contextProp, props }
   const [refreshError, setRefreshError] = useState<string | null>(null);
 
   useEffect(() => {
-    if (!props.nativeAvailable) {
+    if (!props.nativeAvailable || props.connection !== 'connected') {
       setCellProviders(props.providers);
       setCellConnectedProviders(props.connectedProviders ?? []);
       return undefined;
@@ -159,12 +160,24 @@ function WorkspaceSlotCard({ index, slot, project, context: contextProp, props }
       setCellProviders(snapshot.catalog.all);
       setCellConnectedProviders(snapshot.catalog.connected);
       const workspaceDefaults = workspaceStateStore.get(context);
-      if (!workspaceDefaults.defaultModel && snapshot.configured.default) {
-        workspaceStateStore.patchWorkspace(context, { defaultModel: snapshot.configured.default });
+      const selectedSession = sessionId ? workspaceDefaults.sessionStates[sessionId] : workspaceDefaults.sessionStates.__draft__;
+      const configuredSessionModel = selectedSession?.selectedModel
+        ? resolveProjectModelPreference(selectedSession.selectedModel, snapshot.configured.default, snapshot.configured.providers)
+        : null;
+      const configuredWorkspaceDefault = resolveProjectModelPreference(
+        workspaceDefaults.defaultModel,
+        snapshot.configured.default,
+        snapshot.configured.providers,
+      );
+      if (selectedSession?.selectedModel && !sameModelSelection(selectedSession.selectedModel, configuredSessionModel)) {
+        workspaceStateStore.patchSession(context, sessionId ?? '__draft__', { selectedModel: configuredSessionModel });
+      }
+      if (!sameModelSelection(workspaceDefaults.defaultModel, configuredWorkspaceDefault)) {
+        workspaceStateStore.patchWorkspace(context, { defaultModel: configuredWorkspaceDefault });
       }
     }).catch(() => undefined);
     return () => { current = false; };
-  }, [context.directory, props.nativeAvailable]);
+  }, [context, props.connection, props.nativeAvailable, props.providers, props.connectedProviders, sessionId]);
 
   const refreshCell = useCallback(async () => {
     if (!props.nativeAvailable) {
@@ -173,17 +186,20 @@ function WorkspaceSlotCard({ index, slot, project, context: contextProp, props }
       return;
     }
     const serverStatus = projectEnvironment.devServerStatus(context.directory).catch(() => null);
+    const server = await serverStatus;
+    setServerLabel(serverLabelForCard(server));
+    setServerInfo(server ?? null);
     if (!sessionId) {
-      const server = await serverStatus;
-       setServerLabel(serverLabelForCard(server));
-      setServerInfo(server ?? null);
+      return;
+    }
+    if (props.connection !== 'connected') {
+      setRefreshError(null);
       return;
     }
     try {
-      const [messages, events, server, forms, sessionActive] = await Promise.all([
+      const [messages, events, forms, sessionActive] = await Promise.all([
         openCode.messages(context.directory, sessionId),
         openCode.activityHistory(context.directory, sessionId),
-        serverStatus,
         openCode.pendingForms(context.directory, sessionId).catch(() => []),
         openCode.sessionIsActive(context.directory, sessionId).catch(() => null),
       ]);
@@ -216,15 +232,13 @@ function WorkspaceSlotCard({ index, slot, project, context: contextProp, props }
         });
       }
       for (const event of events) taskCoordinator.recordRuntimeEvent(context, event);
-       setServerLabel(serverLabelForCard(server));
-      setServerInfo(server ?? null);
       setPendingForms(forms);
       setLastRefresh(Date.now());
       setRefreshError(null);
     } catch (reason) {
       setRefreshError(reason instanceof Error ? reason.message : 'Não foi possível atualizar o log da sessão.');
     }
-  }, [context, props.nativeAvailable, sessionId]);
+  }, [context, props.connection, props.nativeAvailable, sessionId]);
 
   useEffect(() => {
     void refreshCell();
@@ -281,9 +295,12 @@ function WorkspaceSlotCard({ index, slot, project, context: contextProp, props }
     workspaceStateStore.patchSession(context, sessionId ?? '__draft__', { draft });
   }, [context, sessionId]);
   const setSessionModel = useCallback((model: ModelSelection | null) => {
-    if (sessionId) props.onSelectModel(context, sessionId, model);
+    const assignment = workspaceSlotsStore.get().slots[index];
+    if (!assignment || assignment.projectId !== context.projectId || assignment.worktreeId !== context.worktreeId) return;
+    const assignedSessionId = assignment.sessionId;
+    if (assignedSessionId) props.onSelectModel(context, assignedSessionId, model);
     else workspaceStateStore.patchSession(context, '__draft__', { selectedModel: model });
-  }, [context, props.onSelectModel, sessionId]);
+  }, [context, index, props.onSelectModel]);
   const focusCard = useCallback(() => {
     if (workspaceStateStore.get(context).selectedSessionId !== sessionId) {
       workspaceStateStore.patchWorkspace(context, { selectedSessionId: sessionId });

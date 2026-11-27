@@ -113,6 +113,24 @@ describe('TaskCoordinator', () => {
       .toMatchObject({ operationId: 'operation-a', requestId: 'request-current', status: 'preparing' });
   });
 
+  it('accepts OpenCode history events whose Windows directory uses the verbatim prefix', () => {
+    const coordinator = new TaskCoordinator();
+    coordinator.begin(workspaceA, operation('operation-a', 'session-a'));
+    coordinator.associateRequest(workspaceA, 'operation-a', 'request-a');
+
+    const event = idleEvent({
+      eventId: 'verbatim-history-event',
+      eventType: 'message.part.updated',
+      requestId: 'request-a',
+      directory: `\\\\?\\${workspaceA.directory}`,
+      eventTimestamp: Date.now() + 1,
+      detail: 'Ferramenta todowrite registrada pelo OpenCode.',
+    });
+
+    expect(coordinator.recordRuntimeEvent(workspaceA, event)?.operationId).toBe('operation-a');
+    expect(workspaceStateStore.get(workspaceA).sessionStates['session-a']?.events).toContainEqual(event);
+  });
+
   it('keeps an unassociated terminal RequestId unconfirmed without adopting it', () => {
     const coordinator = new TaskCoordinator();
     coordinator.begin(workspaceA, { ...operation('operation-a', 'session-a'), requestId: null });

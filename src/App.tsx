@@ -47,7 +47,7 @@ import { projectRegistry, projectWorkspaceContextForDirectory, type ProjectExecu
 import { emptyWorkspaceSessionState, workspaceContextKey, workspaceSessionKey, workspaceStateStore, type OperationReference, type SendCellTarget, type WorkspaceContext } from './services/workspace-state';
 import { createSingleFlightRequest, startHealthPolling } from './services/connection-health';
 import { taskCoordinator } from './services/task-coordinator';
-import { projectDefaultModel, sameModelSelection } from './services/model-preferences';
+import { projectDefaultModel, resolveProjectModelPreference, sameModelSelection } from './services/model-preferences';
 import { normandyQaBridge } from './services/normandy-qa-bridge';
 import { requireOpenRpScreenshotResponse, sendCapturedOpenRpScreenshot } from './services/openrp-qa-screenshot';
 import { readTaskContinuationAuthorization, reserveAutomaticContinuation, setTaskContinuationAuthorization, TASK_CONTINUATION_AUTHORIZATION_EVENT, taskNeedsContinuation, type TaskContinuationAuthorizationRequest, type TaskContinuationScope } from './services/task-continuation';
@@ -518,7 +518,7 @@ function App() {
   const activeOperationReleasesRef = useRef(new Map<string, () => void>());
   useEffect(() => {
     if (activeSection !== 'chat' || personalMode || hydratedWorkspaceKey !== workspaceKey
-      || !workspaceContextMatchesVisibleSelection(workspaceContext)
+      || connection !== 'connected' || !workspaceContextMatchesVisibleSelection(workspaceContext)
       || workspaceState.selectedSessionId === sessionId) return;
     const selectedSessionId = workspaceState.selectedSessionId;
     if (selectedSessionId) {
@@ -533,7 +533,7 @@ function App() {
     setExecutionStatus('idle');
     setExecutionError(null);
     setError(null);
-  }, [activeSection, personalMode, hydratedWorkspaceKey, workspaceKey, workspaceContext, workspaceState.selectedSessionId, sessionId]);
+  }, [activeSection, personalMode, connection, hydratedWorkspaceKey, workspaceKey, workspaceContext, workspaceState.selectedSessionId, sessionId]);
   const operationHistoryChecksInFlightRef = useRef(new Set<string>());
   const pendingChatSubmissionRef = useRef(new Map<string, { sessionId: string; acknowledge: () => void }>());
   const pendingVisualSubmissionRef = useRef(new Map<string, { submissionId: string; operationId: string; previewId?: string; executionSessionId?: string; sourceSessionId: string | null; conversationSessionId: string | null; sourceDirectory: string; contextSessionId: string; userMessageId: string; targeted: boolean; slotIndex: number | null; accepted: boolean; acknowledge: () => void; complete: () => void }>());
@@ -1467,10 +1467,19 @@ function App() {
     try {
       const snapshot = await openCode.providerCatalog(directory);
       const targetContext = directory ? workspaceContextForDirectory(directory) : null;
-      if (targetContext && !Object.prototype.hasOwnProperty.call(workspaceDefaultModels, workspaceContextKey(targetContext))) {
-        const initialModel = projectDefaultModel(workspaceStateStore.get(targetContext).defaultModel);
-        workspaceStateStore.patchWorkspace(targetContext, { defaultModel: initialModel });
-        setWorkspaceDefaultModels((current) => ({ ...current, [workspaceContextKey(targetContext)]: initialModel }));
+      if (targetContext) {
+        const key = workspaceContextKey(targetContext);
+        const workspaceState = workspaceStateStore.get(targetContext);
+        const preference = Object.prototype.hasOwnProperty.call(workspaceDefaultModels, key)
+          ? workspaceDefaultModels[key]
+          : workspaceState.defaultModel;
+        const configuredModel = resolveProjectModelPreference(preference, snapshot.configured.default, snapshot.configured.providers);
+        if (!sameModelSelection(workspaceState.defaultModel, configuredModel)) {
+          workspaceStateStore.patchWorkspace(targetContext, { defaultModel: configuredModel });
+        }
+        setWorkspaceDefaultModels((current) => sameModelSelection(current[key], configuredModel)
+          ? current
+          : { ...current, [key]: configuredModel });
       }
       if (directory && normalizedDirectory(projectRef.current) !== normalizedDirectory(directory)) return snapshot.catalog.connected;
       setConnectedProviders(snapshot.catalog.connected);
@@ -1530,9 +1539,9 @@ function App() {
     return catalog.connected;
   }, [refreshPersonalImageGeneratorCatalog]);
 
-  const personalHealthCheckRef = useRef(createSingleFlightRequest<void>());
+  const personalHealthCheckRef = useRef(createSingleFlightRequest<boolean>());
   const checkPersonalConnection = useCallback(() => personalHealthCheckRef.current.run(async () => {
-    if (!isTauri()) { setPersonalConnection('web_preview'); return; }
+    if (!isTauri()) { setPersonalConnection('web_preview'); return false; }
     setPersonalConnection((current) => current === 'connected' ? current : 'checking');
     let health: OpenCodeHealth;
     try {
@@ -1540,14 +1549,15 @@ function App() {
     } catch (reason) {
       setPersonalConnection('disconnected');
       setError(friendlyError(reason));
-      return;
+      return false;
     }
     setPersonalVersion((current) => current === health.version ? current : health.version);
     setPersonalEndpoint((current) => current === health.endpoint ? current : health.endpoint);
     setPersonalConnection((current) => current === (health.healthy ? 'connected' : 'error') ? current : health.healthy ? 'connected' : 'error');
-    if (!health.healthy) return;
+    if (!health.healthy) return false;
     try { await refreshPersonalProviders(); }
     catch (reason) { setError(`OpenCode pessoal está conectado, mas o catálogo de provedores falhou: ${friendlyError(reason)}`); }
+    return true;
   }), [refreshPersonalProviders]);
 
   const refreshPersonalSessions = useCallback(async () => {
@@ -2048,9 +2058,9 @@ function App() {
   }, [projectRegistrySnapshot, workspaceContext, project, personalMode]);
 
   useEffect(() => {
-    if (isActivityVisualPreview || sessionMenuPreview || instructionsPreview || personalityPreview) return;
+    if ((isTauri() && personalMode) || isActivityVisualPreview || sessionMenuPreview || instructionsPreview || personalityPreview) return;
     return startHealthPolling(checkConnection);
-  }, [checkConnection, isActivityVisualPreview]);
+  }, [checkConnection, isActivityVisualPreview, personalMode]);
   useEffect(() => {
     if (personalMode || !project || connection !== 'connected') return;
     void refreshSessions(project);
@@ -2061,7 +2071,11 @@ function App() {
     if (!isTauri()) return;
     let active = true;
     const reconcile = () => {
-      if (active) void Promise.all(taskCoordinator.getActiveOperations().map((operation) => reconcileActiveChatOperationFromOpenCode(operation)));
+      if (!active) return;
+      const operations = taskCoordinator.getActiveOperations().filter((operation) => (
+        operation.instance === 'personal' ? personalConnection : connection
+      ) === 'connected');
+      void Promise.all(operations.map((operation) => reconcileActiveChatOperationFromOpenCode(operation)));
     };
     reconcile();
     const timer = window.setInterval(reconcile, 2_500);
@@ -2069,20 +2083,18 @@ function App() {
       active = false;
       window.clearInterval(timer);
     };
-  }, []);
-  useEffect(() => {
-    if (!personalMode || !isTauri()) return;
-    const timer = window.setInterval(() => { void refreshPersonalSessions(); }, 15_000);
-    return () => window.clearInterval(timer);
-  }, [personalMode, refreshPersonalSessions]);
+  }, [connection, personalConnection]);
   useEffect(() => {
     if (!personalMode || !isTauri() || personalityPreview || instructionsPreview || sessionMenuPreview || isActivityVisualPreview) return;
     let active = true;
-    void checkPersonalConnection().then(() => { if (active) void refreshPersonalSessions(); });
+    const stopHealthPolling = startHealthPolling(async () => {
+      const healthy = await checkPersonalConnection();
+      if (active && healthy) await refreshPersonalSessions();
+    });
     void refreshMirrorState().catch((reason: unknown) => { if (active) setMirrorLoadError(friendlyError(reason)); });
     void refreshLocalMirrorGeneratorStatus().catch(() => undefined);
     void refreshLocalMirrorVisionStatus().catch(() => undefined);
-    return () => { active = false; };
+    return () => { active = false; stopHealthPolling(); };
   }, [personalMode, checkPersonalConnection, refreshPersonalSessions, refreshMirrorState, refreshLocalMirrorGeneratorStatus, refreshLocalMirrorVisionStatus, personalityPreview, instructionsPreview, sessionMenuPreview, isActivityVisualPreview]);
 
   useEffect(() => {
@@ -3022,6 +3034,10 @@ function App() {
     const contextKey = instructionContextKey(personal, directory, targetSessionId);
     if (!isTauri()) { setInstructionContextStatus(null); return; }
     if (!personal && !directory) { setInstructionContextStatus(null); return; }
+    if ((personal ? personalConnection : connection) !== 'connected') {
+      setInstructionContextStatus(null);
+      return;
+    }
     const previous = instructionStatusMatchesContext(instructionContextStatus, personal, directory, targetSessionId);
     const agentEvidence = observedAgent ?? (targetSessionId && previous?.sessionId === targetSessionId ? {
       sessionId: targetSessionId,

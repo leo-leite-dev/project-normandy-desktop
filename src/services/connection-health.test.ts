@@ -28,7 +28,7 @@ describe('single-flight health checks', () => {
     await expect(gate.run(async () => undefined)).resolves.toBeUndefined();
   });
 
-  it('uses one app-wide timer and prevents overlapping checks regardless of open-project count', async () => {
+  it('retries server startup on later checks and prevents overlapping health requests', async () => {
     vi.useFakeTimers();
     try {
       let openProjects = 1;
@@ -48,7 +48,7 @@ describe('single-flight health checks', () => {
       await Promise.resolve();
       await vi.advanceTimersByTimeAsync(100);
       expect(check).toHaveBeenCalledTimes(2);
-      expect(check).toHaveBeenLastCalledWith(false, false);
+      expect(check).toHaveBeenLastCalledWith(false, true);
       stop();
       await vi.advanceTimersByTimeAsync(500);
       expect(check).toHaveBeenCalledTimes(2);
