@@ -44,13 +44,25 @@ export interface ProjectRegistrySnapshot {
 
 export interface ProjectRepositoryGroup {
   principalProjectId: string;
+  principalWorktreeId: string;
+  principalDirectory: string;
+  principalName: string;
+  gitCommonDirectory?: string | null;
+  isGitRepository: boolean;
+  selectable: boolean;
   projectIds: string[];
+  worktrees: Array<{ projectId: string; worktreeId: string; status: 'active' | 'historical' | 'prunable' }>;
 }
 
 export interface WorkspaceProjectGroup {
   principal: ProjectRecord;
+  name: string;
+  isGitRepository: boolean;
+  selectable: boolean;
   projects: ProjectRecord[];
-  worktrees: Array<{ project: ProjectRecord; worktree: ProjectWorktreeRef }>;
+  principalWorktree: { project: ProjectRecord; worktree: ProjectWorktreeRef; status: 'active' | 'historical' | 'prunable' };
+  worktrees: Array<{ project: ProjectRecord; worktree: ProjectWorktreeRef; status: 'active' | 'historical' | 'prunable' }>;
+  secondaryWorktrees: Array<{ project: ProjectRecord; worktree: ProjectWorktreeRef; status: 'active' | 'historical' | 'prunable' }>;
 }
 
 export interface ProjectTabRef {
@@ -127,10 +139,41 @@ function validateSnapshot(value: unknown): ProjectRegistrySnapshot {
     const groupedProjectIds = new Set<string>();
     for (const group of snapshot.repositoryGroups) {
       if (!group || typeof group.principalProjectId !== 'string' || !Array.isArray(group.projectIds)
+        || typeof group.principalWorktreeId !== 'string' || typeof group.principalDirectory !== 'string'
+        || typeof group.principalName !== 'string' || !group.principalName.trim()
+        || (group.gitCommonDirectory !== undefined
+          && !(group.gitCommonDirectory === null || typeof group.gitCommonDirectory === 'string'))
+        || typeof group.isGitRepository !== 'boolean' || typeof group.selectable !== 'boolean'
+        || !Array.isArray(group.worktrees)
         || group.projectIds.length === 0 || !group.projectIds.includes(group.principalProjectId)
         || !snapshot.projects.some((project) => project.id === group.principalProjectId)
         || group.projectIds.some((id) => typeof id !== 'string' || !ids.has(id) || groupedProjectIds.has(id))) {
         throw new Error('O catálogo contém um grupo de repositórios inválido ou ambíguo.');
+      }
+      const worktreeKeys = new Set<string>();
+      const worktreeDirectories = new Set<string>();
+      let principalWorktreeMatches = 0;
+      let principalWorktreeIsActive = false;
+      for (const reference of group.worktrees) {
+        const owner = snapshot.projects.find((project) => project.id === reference.projectId);
+        const worktree = owner?.worktrees.find((item) => item.id === reference.worktreeId);
+        const key = JSON.stringify([reference.projectId, reference.worktreeId]);
+        const directoryKey = worktree ? normalizedProjectDirectory(worktree.directory) : '';
+        if (!owner || !group.projectIds.includes(owner.id) || !worktree || !directoryKey
+          || !['active', 'historical', 'prunable'].includes(reference.status)
+          || worktreeKeys.has(key) || worktreeDirectories.has(directoryKey)) {
+          throw new Error('O grupo contém uma worktree não verificada ou duplicada.');
+        }
+        worktreeKeys.add(key);
+        worktreeDirectories.add(directoryKey);
+        if (reference.projectId === group.principalProjectId && reference.worktreeId === group.principalWorktreeId
+          && directoryKey === normalizedProjectDirectory(group.principalDirectory)) {
+          principalWorktreeMatches += 1;
+          principalWorktreeIsActive = reference.status === 'active';
+        }
+      }
+      if (principalWorktreeMatches !== 1 || (group.selectable && !principalWorktreeIsActive)) {
+        throw new Error('O grupo não aponta para uma worktree principal ativa e registrada.');
       }
       for (const id of group.projectIds) groupedProjectIds.add(id);
     }
@@ -176,7 +219,20 @@ export function workspaceProjectGroups(snapshot: ProjectRegistrySnapshot | null)
   if (!snapshot) return [];
   const definitions = snapshot.repositoryGroups?.length
     ? snapshot.repositoryGroups
-    : snapshot.projects.map((project) => ({ principalProjectId: project.id, projectIds: [project.id] }));
+    : snapshot.projects.map((project) => {
+      const principalWorktree = project.worktrees.find((worktree) => worktree.id === project.selectedWorktreeId)
+        ?? project.worktrees[0];
+      return {
+        principalProjectId: project.id,
+        principalWorktreeId: principalWorktree?.id ?? '',
+        principalDirectory: principalWorktree?.directory ?? project.directory,
+        principalName: project.name,
+        isGitRepository: false,
+        selectable: true,
+        projectIds: [project.id],
+        worktrees: principalWorktree ? [{ projectId: project.id, worktreeId: principalWorktree.id, status: 'active' as const }] : [],
+      };
+    });
   return definitions.flatMap((definition) => {
     const registeredProjects = definition.projectIds
       .map((id) => snapshot.projects.find((project) => project.id === id))
@@ -184,15 +240,19 @@ export function workspaceProjectGroups(snapshot: ProjectRegistrySnapshot | null)
     const principal = registeredProjects.find((project) => project.id === definition.principalProjectId);
     if (!principal) return [];
     const projects = [principal, ...registeredProjects.filter((project) => project.id !== principal.id)];
-    const seenDirectories = new Set<string>();
-    const worktrees = projects.flatMap((project) => project.worktrees.map((worktree) => ({ project, worktree })))
-      .filter(({ worktree }) => {
-        const key = normalizedProjectDirectory(worktree.directory);
-        if (!key || seenDirectories.has(key)) return false;
-        seenDirectories.add(key);
-        return true;
-      });
-    return [{ principal, projects, worktrees }];
+    const worktrees = definition.worktrees.flatMap((reference) => {
+      const project = projects.find((item) => item.id === reference.projectId);
+      const worktree = project?.worktrees.find((item) => item.id === reference.worktreeId);
+      return project && worktree ? [{ project, worktree, status: reference.status }] : [];
+    });
+    const principalWorktree = worktrees.find(({ project, worktree }) => project.id === principal.id
+      && worktree.id === definition.principalWorktreeId
+      && normalizedProjectDirectory(worktree.directory) === normalizedProjectDirectory(definition.principalDirectory));
+    if (!principalWorktree) return [];
+    const secondaryWorktrees = worktrees.filter(({ project, worktree }) =>
+      project.id !== principalWorktree.project.id || worktree.id !== principalWorktree.worktree.id);
+    return [{ principal, name: definition.principalName, isGitRepository: definition.isGitRepository,
+      selectable: definition.selectable, projects, principalWorktree, worktrees, secondaryWorktrees }];
   });
 }
 

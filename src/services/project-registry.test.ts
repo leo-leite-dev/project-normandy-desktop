@@ -61,9 +61,12 @@ describe('compatibilidade dos caminhos legados de projeto', () => {
       schemaVersion: 1,
       projects: [
         {
-          id: 'repo-main', name: 'Normandy Desktop', directory: 'D:\\repos\\normandy', alternateDirectories: [],
-          worktrees: [{ id: 'tree-main', directory: 'D:\\repos\\normandy', gitCommonDirectory: 'D:\\repos\\normandy\\.git', selectedSessionId: 'ses_main' }],
-          selectedWorktreeId: 'tree-main', metadata: {}, createdAt: 1, updatedAt: 1,
+          id: 'repo-main', name: 'Normandy-Mobile-Bridge', directory: 'C:\\worktrees\\Normandy-Mobile-Bridge', alternateDirectories: [],
+          worktrees: [
+            { id: 'tree-main', directory: 'D:\\repos\\normandy', gitCommonDirectory: 'D:\\repos\\normandy\\.git', selectedSessionId: 'ses_main' },
+            { id: 'tree-mobile-bridge', directory: 'C:\\worktrees\\Normandy-Mobile-Bridge', gitCommonDirectory: null, selectedSessionId: 'ses_mobile' },
+          ],
+          selectedWorktreeId: 'tree-mobile-bridge', metadata: {}, createdAt: 1, updatedAt: 1,
         },
         {
           id: 'repo-visual-qa', name: 'Normandy-Visual-QA', directory: 'C:\\worktrees\\Normandy-Visual-QA', alternateDirectories: [],
@@ -82,18 +85,42 @@ describe('compatibilidade dos caminhos legados de projeto', () => {
         },
       ],
       repositoryGroups: [
-        { principalProjectId: 'repo-main', projectIds: ['repo-visual-qa', 'repo-main'] },
-        { principalProjectId: 'repo-clone', projectIds: ['repo-clone'] },
-        { principalProjectId: 'folder-project', projectIds: ['folder-project'] },
+        {
+          principalProjectId: 'repo-main', principalWorktreeId: 'tree-main',
+          principalDirectory: 'D:\\repos\\normandy', principalName: 'Normandy Desktop', isGitRepository: true,
+          selectable: true,
+          projectIds: ['repo-visual-qa', 'repo-main'],
+          worktrees: [
+            { projectId: 'repo-main', worktreeId: 'tree-main', status: 'active' },
+            { projectId: 'repo-main', worktreeId: 'tree-mobile-bridge', status: 'historical' },
+            { projectId: 'repo-visual-qa', worktreeId: 'tree-visual-qa', status: 'active' },
+          ],
+        },
+        {
+          principalProjectId: 'repo-clone', principalWorktreeId: 'tree-clone',
+          principalDirectory: 'D:\\clones\\normandy', principalName: 'Normandy Clone', isGitRepository: true,
+          selectable: true, projectIds: ['repo-clone'],
+          worktrees: [{ projectId: 'repo-clone', worktreeId: 'tree-clone', status: 'active' }],
+        },
+        {
+          principalProjectId: 'folder-project', principalWorktreeId: 'tree-plain',
+          principalDirectory: 'D:\\projects\\plain', principalName: 'Pasta sem Git', isGitRepository: false,
+          selectable: true, projectIds: ['folder-project'],
+          worktrees: [{ projectId: 'folder-project', worktreeId: 'tree-plain', status: 'active' }],
+        },
       ],
       openProjectIds: [], openProjectTabs: [], selectedProjectId: null, selectedWorktreeId: null, availability: [],
     };
 
     const groups = workspaceProjectGroups(snapshot);
     expect(groups.map((group) => group.principal.id)).toEqual(['repo-main', 'repo-clone', 'folder-project']);
+    expect(groups[0]?.name).toBe('Normandy Desktop');
+    expect(groups[0]?.principal.name).toBe('Normandy-Mobile-Bridge');
     expect(groups[0]?.worktrees.map(({ project, worktree }) => [project.id, worktree.id])).toEqual([
-      ['repo-main', 'tree-main'], ['repo-visual-qa', 'tree-visual-qa'],
+      ['repo-main', 'tree-main'], ['repo-main', 'tree-mobile-bridge'], ['repo-visual-qa', 'tree-visual-qa'],
     ]);
-    expect(groups[0]?.worktrees[1]?.worktree.selectedSessionId).toBe('ses_qa');
+    expect(groups[0]?.secondaryWorktrees.map(({ worktree }) => worktree.id)).toEqual(['tree-mobile-bridge', 'tree-visual-qa']);
+    expect(groups[0]?.secondaryWorktrees.find(({ worktree }) => worktree.id === 'tree-mobile-bridge')?.status).toBe('historical');
+    expect(groups[0]?.worktrees.find(({ worktree }) => worktree.id === 'tree-visual-qa')?.worktree.selectedSessionId).toBe('ses_qa');
   });
 });

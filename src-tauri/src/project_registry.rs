@@ -157,7 +157,36 @@ pub(crate) struct ProjectRegistrySnapshot {
 #[serde(rename_all = "camelCase")]
 pub(crate) struct ProjectRepositoryGroup {
     pub principal_project_id: String,
+    pub principal_worktree_id: String,
+    pub principal_directory: String,
+    pub principal_name: String,
+    pub git_common_directory: Option<String>,
+    pub is_git_repository: bool,
+    pub selectable: bool,
     pub project_ids: Vec<String>,
+    pub worktrees: Vec<ProjectRepositoryWorktree>,
+}
+
+#[derive(Debug, Clone, Serialize, Deserialize, PartialEq, Eq)]
+#[serde(rename_all = "camelCase")]
+pub(crate) struct ProjectRepositoryWorktree {
+    pub project_id: String,
+    pub worktree_id: String,
+    pub status: ProjectRepositoryWorktreeStatus,
+}
+
+#[derive(Debug, Clone, Serialize, Deserialize, PartialEq, Eq)]
+#[serde(rename_all = "camelCase")]
+pub(crate) enum ProjectRepositoryWorktreeStatus {
+    Active,
+    Historical,
+    Prunable,
+}
+
+struct GitWorktreeEntry {
+    directory: PathBuf,
+    canonical_directory: Option<PathBuf>,
+    prunable: bool,
 }
 
 #[derive(Debug, Clone, Serialize, Deserialize)]
@@ -348,6 +377,271 @@ fn project_name(directory: &Path) -> String {
         .chars()
         .take(120)
         .collect()
+}
+
+fn humanized_repository_name(directory: &Path) -> String {
+    project_name(directory)
+        .split(|character: char| character == '-' || character == '_' || character.is_whitespace())
+        .filter(|segment| !segment.is_empty())
+        .map(|segment| {
+            let mut characters = segment.chars();
+            characters
+                .next()
+                .map(|first| {
+                    format!(
+                        "{}{}",
+                        first.to_uppercase().collect::<String>(),
+                        characters.as_str()
+                    )
+                })
+                .unwrap_or_default()
+        })
+        .collect::<Vec<_>>()
+        .join(" ")
+}
+
+fn project_git_common_directory(project: &ProjectRecord) -> Option<PathBuf> {
+    let mut common_directories = Vec::<PathBuf>::new();
+    let mut has_accessible_directory = false;
+    for directory in std::iter::once(project.directory.as_str()).chain(
+        project
+            .worktrees
+            .iter()
+            .map(|worktree| worktree.directory.as_str()),
+    ) {
+        let Ok(directory) = canonical_directory(directory) else {
+            continue;
+        };
+        has_accessible_directory = true;
+        let Some(common) = git_common_directory(&directory) else {
+            continue;
+        };
+        if common_directories
+            .iter()
+            .all(|existing| normalize_path(existing) != normalize_path(&common))
+        {
+            common_directories.push(common);
+        }
+    }
+    if common_directories.len() == 1 {
+        return common_directories.pop();
+    }
+    if !common_directories.is_empty() {
+        return None;
+    }
+    if has_accessible_directory {
+        return None;
+    }
+
+    let mut stored_common_directories = project
+        .worktrees
+        .iter()
+        .filter_map(|worktree| worktree.git_common_directory.as_deref())
+        .map(|directory| normalize_path(Path::new(directory)))
+        .collect::<HashSet<_>>();
+    if stored_common_directories.len() != 1 {
+        return None;
+    }
+    let normalized = stored_common_directories.drain().next()?;
+    project
+        .worktrees
+        .iter()
+        .filter_map(|worktree| worktree.git_common_directory.as_deref())
+        .find(|directory| normalize_path(Path::new(directory)) == normalized)
+        .map(PathBuf::from)
+}
+
+fn stored_git_common_directory(project: &ProjectRecord) -> Option<PathBuf> {
+    let mut common_directories = project
+        .worktrees
+        .iter()
+        .filter_map(|worktree| worktree.git_common_directory.as_deref())
+        .map(|directory| normalize_path(Path::new(directory)))
+        .collect::<HashSet<_>>();
+    if common_directories.len() != 1 {
+        return None;
+    }
+    let normalized = common_directories.drain().next()?;
+    project
+        .worktrees
+        .iter()
+        .filter_map(|worktree| worktree.git_common_directory.as_deref())
+        .find(|directory| normalize_path(Path::new(directory)) == normalized)
+        .map(PathBuf::from)
+}
+
+fn git_worktree_inventory(directory: &Path) -> Option<Vec<GitWorktreeEntry>> {
+    let mut command = Command::new("git");
+    command
+        .arg("-C")
+        .arg(directory.to_str()?)
+        .args(["worktree", "list", "--porcelain"]);
+    super::configure_hidden_console(&mut command);
+    let output = command.output().ok()?;
+    if !output.status.success() {
+        return None;
+    }
+    let output = String::from_utf8(output.stdout).ok()?;
+    let mut entries = Vec::new();
+    let mut current_path: Option<PathBuf> = None;
+    let mut current_prunable = false;
+    for line in output.lines() {
+        if let Some(path) = line.strip_prefix("worktree ") {
+            let path = PathBuf::from(path);
+            let path = if path.is_absolute() {
+                path
+            } else {
+                directory.join(path)
+            };
+            if let Some(previous) = current_path.replace(path) {
+                entries.push(GitWorktreeEntry {
+                    canonical_directory: canonical_directory(&previous.to_string_lossy()).ok(),
+                    directory: previous,
+                    prunable: current_prunable,
+                });
+            }
+            current_prunable = false;
+        } else if line.starts_with("prunable ") {
+            current_prunable = true;
+        } else if line.is_empty() {
+            if let Some(previous) = current_path.take() {
+                entries.push(GitWorktreeEntry {
+                    canonical_directory: canonical_directory(&previous.to_string_lossy()).ok(),
+                    directory: previous,
+                    prunable: current_prunable,
+                });
+            }
+            current_prunable = false;
+        }
+    }
+    if let Some(previous) = current_path.take() {
+        entries.push(GitWorktreeEntry {
+            canonical_directory: canonical_directory(&previous.to_string_lossy()).ok(),
+            directory: previous,
+            prunable: current_prunable,
+        });
+    }
+    Some(entries)
+}
+
+fn canonical_git_worktree_entry(entry: &GitWorktreeEntry) -> Option<PathBuf> {
+    entry
+        .canonical_directory
+        .clone()
+        .or_else(|| canonical_directory(&entry.directory.to_string_lossy()).ok())
+}
+
+fn inventory_entry_for_root<'a>(
+    inventory: &'a [GitWorktreeEntry],
+    root: &Path,
+) -> Option<&'a GitWorktreeEntry> {
+    inventory.iter().find(|entry| {
+        canonical_git_worktree_entry(entry)
+            .is_some_and(|directory| normalize_path(&directory) == normalize_path(root))
+    })
+}
+
+fn git_primary_worktree_directory(
+    inventory: &[GitWorktreeEntry],
+    expected_common: &Path,
+) -> Option<PathBuf> {
+    let listed_primary = inventory
+        .iter()
+        .filter(|entry| !entry.prunable)
+        .filter_map(canonical_git_worktree_entry)
+        .find(|root| {
+            let git_marker_is_directory =
+                std::fs::metadata(root.join(".git")).is_ok_and(|metadata| metadata.is_dir());
+            git_marker_is_directory
+                && git_common_directory(root).is_some_and(|common| {
+                    normalize_path(&common) == normalize_path(expected_common)
+                })
+        });
+    if listed_primary.is_some() {
+        return listed_primary;
+    }
+
+    let common = canonical_directory(&expected_common.to_string_lossy()).ok()?;
+    let root = common.parent()?.canonicalize().ok()?;
+    let git_marker_is_directory =
+        std::fs::metadata(root.join(".git")).is_ok_and(|metadata| metadata.is_dir());
+    (git_marker_is_directory
+        && git_common_directory(&root)
+            .is_some_and(|actual| normalize_path(&actual) == normalize_path(&common)))
+    .then_some(root)
+}
+
+fn git_worktree_root(directory: &Path) -> Option<PathBuf> {
+    let mut command = Command::new("git");
+    command
+        .arg("-C")
+        .arg(directory.to_str()?)
+        .args(["rev-parse", "--show-toplevel"]);
+    super::configure_hidden_console(&mut command);
+    let output = command.output().ok()?;
+    if !output.status.success() {
+        return None;
+    }
+    let root = String::from_utf8(output.stdout).ok()?.trim().to_string();
+    canonical_directory(&root).ok()
+}
+
+fn path_is_within_or_equal(candidate: &Path, root: &Path) -> bool {
+    let candidate = normalize_path(candidate);
+    let root = normalize_path(root);
+    candidate == root
+        || candidate
+            .strip_prefix(&root)
+            .is_some_and(|relative| relative.starts_with('\\'))
+}
+
+fn registered_worktree_status(
+    worktree: &ProjectWorktreeRef,
+    common_directory: &Path,
+    inventory: &[GitWorktreeEntry],
+    project_identity_matches: bool,
+) -> Option<ProjectRepositoryWorktreeStatus> {
+    let directory = Path::new(&worktree.directory);
+    let stored_common_matches = worktree
+        .git_common_directory
+        .as_deref()
+        .is_some_and(|stored| {
+            normalize_path(Path::new(stored)) == normalize_path(common_directory)
+        });
+    if worktree.git_common_directory.is_some() && !stored_common_matches {
+        return None;
+    }
+
+    if let Some(entry) = inventory
+        .iter()
+        .find(|entry| path_is_within_or_equal(directory, &entry.directory))
+    {
+        if entry.prunable && (stored_common_matches || project_identity_matches) {
+            return Some(ProjectRepositoryWorktreeStatus::Prunable);
+        }
+    }
+
+    if let Ok(canonical) = canonical_directory(&worktree.directory) {
+        let actual_common = git_common_directory(&canonical)?;
+        if normalize_path(&actual_common) != normalize_path(common_directory) {
+            return None;
+        }
+        let actual_root = git_worktree_root(&canonical)?;
+        let inventory_entry = inventory_entry_for_root(inventory, &actual_root);
+        if inventory_entry.is_some_and(|entry| entry.prunable) {
+            return Some(ProjectRepositoryWorktreeStatus::Prunable);
+        }
+        let actual_main_worktree =
+            std::fs::metadata(actual_root.join(".git")).is_ok_and(|metadata| metadata.is_dir());
+        return Some(if inventory_entry.is_some() || actual_main_worktree {
+            ProjectRepositoryWorktreeStatus::Active
+        } else {
+            ProjectRepositoryWorktreeStatus::Historical
+        });
+    }
+
+    (stored_common_matches || project_identity_matches)
+        .then_some(ProjectRepositoryWorktreeStatus::Historical)
 }
 
 fn validate_registry(file: &RegistryFile) -> Result<(), String> {
@@ -887,54 +1181,249 @@ impl ProjectRegistryService {
     }
 }
 
-fn project_repository_groups(file: &RegistryFile) -> Vec<ProjectRepositoryGroup> {
-    let mut groups = Vec::<(String, Vec<usize>, Option<usize>)>::new();
-    for (index, project) in file.projects.iter().enumerate() {
-        let live_directory = canonical_directory(&project.directory).ok();
-        let live_common = live_directory.as_deref().and_then(git_common_directory);
-        let stored_common = project
-            .worktrees
-            .iter()
-            .find(|tree| {
-                normalize_path(Path::new(&tree.directory))
-                    == normalize_path(Path::new(&project.directory))
-            })
-            .and_then(|tree| tree.git_common_directory.as_deref());
-        let common = live_common
-            .as_deref()
-            .map(normalize_path)
-            .or_else(|| stored_common.map(|path| normalize_path(Path::new(path))));
-        let Some(common) = common else {
-            groups.push((format!("project:{}", project.id), vec![index], Some(index)));
-            continue;
-        };
-        let is_principal = live_directory
-            .as_deref()
-            .is_some_and(|directory| normalize_path(&directory.join(".git")) == common);
-        if let Some((_, project_indices, principal_index)) =
-            groups.iter_mut().find(|(key, _, _)| key == &common)
-        {
-            project_indices.push(index);
-            if is_principal && principal_index.is_none() {
-                *principal_index = Some(index);
-            }
-        } else {
-            groups.push((common, vec![index], is_principal.then_some(index)));
+fn standalone_project_repository_group(
+    project: &ProjectRecord,
+    git_common_directory: Option<String>,
+    is_git_repository: bool,
+    selectable: bool,
+    mut worktrees: Vec<ProjectRepositoryWorktree>,
+) -> ProjectRepositoryGroup {
+    let principal_worktree = project
+        .worktrees
+        .iter()
+        .find(|worktree| {
+            normalize_path(Path::new(&worktree.directory))
+                == normalize_path(Path::new(&project.directory))
+        })
+        .or_else(|| {
+            project
+                .worktrees
+                .iter()
+                .find(|worktree| worktree.id == project.selected_worktree_id)
+        });
+    let principal_worktree = principal_worktree.or_else(|| project.worktrees.first());
+    if let Some(principal_worktree) = principal_worktree {
+        if !worktrees.iter().any(|worktree| {
+            worktree.project_id == project.id && worktree.worktree_id == principal_worktree.id
+        }) {
+            worktrees.push(ProjectRepositoryWorktree {
+                project_id: project.id.clone(),
+                worktree_id: principal_worktree.id.clone(),
+                status: if selectable {
+                    ProjectRepositoryWorktreeStatus::Active
+                } else {
+                    ProjectRepositoryWorktreeStatus::Historical
+                },
+            });
         }
     }
-    groups
-        .into_iter()
-        .map(|(_, indices, principal_index)| {
-            let principal = principal_index.unwrap_or(indices[0]);
-            ProjectRepositoryGroup {
-                principal_project_id: file.projects[principal].id.clone(),
-                project_ids: indices
-                    .into_iter()
-                    .map(|index| file.projects[index].id.clone())
-                    .collect(),
+    ProjectRepositoryGroup {
+        principal_project_id: project.id.clone(),
+        principal_worktree_id: principal_worktree
+            .map(|worktree| worktree.id.clone())
+            .unwrap_or_default(),
+        principal_directory: principal_worktree
+            .map(|worktree| worktree.directory.clone())
+            .unwrap_or_else(|| project.directory.clone()),
+        principal_name: project.name.clone(),
+        git_common_directory,
+        is_git_repository,
+        selectable,
+        project_ids: vec![project.id.clone()],
+        worktrees,
+    }
+}
+
+fn project_repository_groups(file: &RegistryFile) -> Vec<ProjectRepositoryGroup> {
+    let mut repository_records = Vec::<(String, PathBuf, Vec<usize>)>::new();
+    let mut unresolved_indices = Vec::new();
+    for (index, project) in file.projects.iter().enumerate() {
+        let common = project_git_common_directory(project);
+        let Some(common) = common else {
+            unresolved_indices.push(index);
+            continue;
+        };
+        let common_key = normalize_path(&common);
+        if let Some((_, _, indices)) = repository_records
+            .iter_mut()
+            .find(|(key, _, _)| key == &common_key)
+        {
+            if !indices.contains(&index) {
+                indices.push(index);
             }
-        })
-        .collect()
+        } else {
+            repository_records.push((common_key, common, vec![index]));
+        }
+    }
+
+    let mut groups = Vec::new();
+    for (_, common, indices) in repository_records {
+        let Some(source) = indices
+            .iter()
+            .flat_map(|index| {
+                std::iter::once(file.projects[*index].directory.as_str()).chain(
+                    file.projects[*index]
+                        .worktrees
+                        .iter()
+                        .map(|worktree| worktree.directory.as_str()),
+                )
+            })
+            .find_map(|directory| canonical_directory(directory).ok())
+        else {
+            unresolved_indices.extend(indices);
+            continue;
+        };
+        let Some(inventory) = git_worktree_inventory(&source) else {
+            unresolved_indices.extend(indices);
+            continue;
+        };
+        let Some(primary_directory) = git_primary_worktree_directory(&inventory, &common) else {
+            unresolved_indices.extend(indices);
+            continue;
+        };
+
+        let mut primary_owner = None::<(usize, String, String)>;
+        let mut worktrees = Vec::new();
+        let mut seen_directories = HashSet::new();
+        let mut ambiguous_primary = false;
+        for index in &indices {
+            let project = &file.projects[*index];
+            let project_identity_matches =
+                project_git_common_directory(project).is_some_and(|project_common| {
+                    normalize_path(&project_common) == normalize_path(&common)
+                });
+            for worktree in &project.worktrees {
+                let Some(mut status) = registered_worktree_status(
+                    worktree,
+                    &common,
+                    &inventory,
+                    project_identity_matches,
+                ) else {
+                    continue;
+                };
+                let directory_key = normalize_path(Path::new(&worktree.directory));
+                if !seen_directories.insert(directory_key.clone()) {
+                    continue;
+                }
+                let worktree_root = canonical_directory(&worktree.directory)
+                    .ok()
+                    .and_then(|directory| git_worktree_root(&directory));
+                if worktree_root
+                    .as_ref()
+                    .is_some_and(|root| normalize_path(root) == normalize_path(&primary_directory))
+                {
+                    status = ProjectRepositoryWorktreeStatus::Active;
+                }
+                if status == ProjectRepositoryWorktreeStatus::Active
+                    && worktree_root.as_ref().is_some_and(|root| {
+                        normalize_path(root) == normalize_path(&primary_directory)
+                    })
+                {
+                    if primary_owner.is_some() {
+                        ambiguous_primary = true;
+                    } else {
+                        primary_owner =
+                            Some((*index, worktree.id.clone(), worktree.directory.clone()));
+                    }
+                }
+                worktrees.push(ProjectRepositoryWorktree {
+                    project_id: project.id.clone(),
+                    worktree_id: worktree.id.clone(),
+                    status,
+                });
+            }
+        }
+
+        let Some((principal_index, principal_worktree_id, principal_directory)) =
+            primary_owner.filter(|_| !ambiguous_primary)
+        else {
+            unresolved_indices.extend(indices);
+            continue;
+        };
+        let principal_project = &file.projects[principal_index];
+        let project_directory_is_primary = canonical_directory(&principal_project.directory)
+            .ok()
+            .and_then(|directory| git_worktree_root(&directory))
+            .is_some_and(|root| normalize_path(&root) == normalize_path(&primary_directory));
+        let principal_name = if project_directory_is_primary {
+            principal_project.name.clone()
+        } else {
+            humanized_repository_name(&primary_directory)
+        };
+        let mut project_ids = indices
+            .iter()
+            .map(|index| file.projects[*index].id.clone())
+            .collect::<Vec<_>>();
+        project_ids.sort();
+        worktrees.sort_by_key(|worktree| {
+            (
+                worktree.worktree_id != principal_worktree_id,
+                match worktree.status {
+                    ProjectRepositoryWorktreeStatus::Active => 0,
+                    ProjectRepositoryWorktreeStatus::Historical => 1,
+                    ProjectRepositoryWorktreeStatus::Prunable => 2,
+                },
+                worktree.project_id != principal_project.id,
+                worktree.worktree_id.clone(),
+            )
+        });
+        groups.push(ProjectRepositoryGroup {
+            principal_project_id: principal_project.id.clone(),
+            principal_worktree_id,
+            principal_directory,
+            principal_name,
+            git_common_directory: Some(catalog_directory(&common)),
+            is_git_repository: true,
+            selectable: true,
+            project_ids,
+            worktrees,
+        });
+    }
+
+    for index in unresolved_indices {
+        let project = &file.projects[index];
+        let live_common_directory = project_git_common_directory(project);
+        let stored_common_directory = stored_git_common_directory(project);
+        let is_git_repository = live_common_directory.is_some()
+            || project
+                .worktrees
+                .iter()
+                .any(|worktree| worktree.git_common_directory.is_some());
+        let selectable = !is_git_repository
+            && canonical_directory(&project.directory)
+                .ok()
+                .is_some_and(|directory| !has_git_marker(&directory));
+        let worktrees = project
+            .worktrees
+            .iter()
+            .filter(|worktree| {
+                canonical_directory(&worktree.directory)
+                    .ok()
+                    .is_some_and(|directory| {
+                        normalize_path(&directory) == normalize_path(Path::new(&project.directory))
+                    })
+            })
+            .map(|worktree| ProjectRepositoryWorktree {
+                project_id: project.id.clone(),
+                worktree_id: worktree.id.clone(),
+                status: if selectable {
+                    ProjectRepositoryWorktreeStatus::Active
+                } else {
+                    ProjectRepositoryWorktreeStatus::Historical
+                },
+            })
+            .collect();
+        groups.push(standalone_project_repository_group(
+            project,
+            live_common_directory
+                .or(stored_common_directory)
+                .map(|directory| catalog_directory(&directory)),
+            is_git_repository,
+            selectable,
+            worktrees,
+        ));
+    }
+    groups
 }
 
 #[tauri::command]
@@ -2036,15 +2525,26 @@ mod tests {
     }
 
     #[test]
-    fn repository_groups_use_live_git_common_directory_and_keep_independent_roots() {
+    fn repository_groups_find_the_real_main_worktree_inside_a_secondary_named_record() {
         let root =
             std::env::temp_dir().join(format!("normandy-repository-groups-{}", uuid_v4().unwrap()));
-        let main = root.join("repository");
-        let linked = root.join("linked worktree");
+        let normandy_main = root.join("normandy-desktop");
+        let mobile_bridge = root.join("Normandy-Mobile-Bridge");
+        let desktop_3d = root.join("normandy-desktop-3d");
+        let desktop_mirror = root.join("normandy-desktop-espelho");
+        let mobile_android = root.join("Normandy-Mobile-Android");
+        let visual_qa = root.join("Normandy-Visual-QA");
+        let release_snapshot = root.join("normandy-desktop-release-snapshot");
+        let prunable = root.join("normandy-main-prunable");
+        let openrp_main = root.join("openrp-original");
+        let openrp_qa = root.join("openrp-qa");
         let independent = root.join("independent clone");
+        let second_independent = root.join("second independent clone");
         let plain = root.join("plain folder");
-        std::fs::create_dir_all(&main).unwrap();
+        std::fs::create_dir_all(&normandy_main).unwrap();
+        std::fs::create_dir_all(&openrp_main).unwrap();
         std::fs::create_dir_all(&independent).unwrap();
+        std::fs::create_dir_all(&second_independent).unwrap();
         std::fs::create_dir_all(&plain).unwrap();
         let run = |args: &[&str]| {
             let output = Command::new("git")
@@ -2057,10 +2557,16 @@ mod tests {
                 String::from_utf8_lossy(&output.stderr)
             );
         };
-        run(&["-C", main.to_str().unwrap(), "init", "--quiet"]);
         run(&[
             "-C",
-            main.to_str().unwrap(),
+            normandy_main.to_str().unwrap(),
+            "init",
+            "--quiet",
+            "--initial-branch=main",
+        ]);
+        run(&[
+            "-C",
+            normandy_main.to_str().unwrap(),
             "-c",
             "user.name=Normandy Test",
             "-c",
@@ -2073,80 +2579,288 @@ mod tests {
         ]);
         run(&[
             "-C",
-            main.to_str().unwrap(),
+            normandy_main.to_str().unwrap(),
             "worktree",
             "add",
             "--quiet",
             "-b",
-            "feature",
-            linked.to_str().unwrap(),
+            "feature/visual-qa",
+            visual_qa.to_str().unwrap(),
+        ]);
+        for (branch, directory) in [
+            ("dev/3d", &desktop_3d),
+            ("dev/espelho", &desktop_mirror),
+            ("feature/mobile-android", &mobile_android),
+            ("release/snapshot", &release_snapshot),
+            ("qa/prunable", &prunable),
+        ] {
+            run(&[
+                "-C",
+                normandy_main.to_str().unwrap(),
+                "worktree",
+                "add",
+                "--quiet",
+                "-b",
+                branch,
+                directory.to_str().unwrap(),
+            ]);
+        }
+        std::fs::remove_dir_all(&prunable).unwrap();
+        run(&[
+            "-C",
+            openrp_main.to_str().unwrap(),
+            "init",
+            "--quiet",
+            "--initial-branch=main",
+        ]);
+        run(&[
+            "-C",
+            openrp_main.to_str().unwrap(),
+            "-c",
+            "user.name=Normandy Test",
+            "-c",
+            "user.email=test@example.invalid",
+            "commit",
+            "--allow-empty",
+            "--quiet",
+            "-m",
+            "openrp fixture",
+        ]);
+        run(&[
+            "-C",
+            openrp_main.to_str().unwrap(),
+            "worktree",
+            "add",
+            "--quiet",
+            "-b",
+            "feature/openrp-qa",
+            openrp_qa.to_str().unwrap(),
         ]);
         run(&["-C", independent.to_str().unwrap(), "init", "--quiet"]);
+        run(&[
+            "-C",
+            second_independent.to_str().unwrap(),
+            "init",
+            "--quiet",
+        ]);
 
-        let main = main.canonicalize().unwrap();
-        let linked = linked.canonicalize().unwrap();
+        let normandy_main = normandy_main.canonicalize().unwrap();
+        let desktop_3d = desktop_3d.canonicalize().unwrap();
+        let desktop_mirror = desktop_mirror.canonicalize().unwrap();
+        let mobile_android = mobile_android.canonicalize().unwrap();
+        let visual_qa = visual_qa.canonicalize().unwrap();
+        let release_snapshot = release_snapshot.canonicalize().unwrap();
+        let prunable_directory = prunable.clone();
+        let openrp_main = openrp_main.canonicalize().unwrap();
+        let openrp_qa = openrp_qa.canonicalize().unwrap();
         let independent = independent.canonicalize().unwrap();
+        let second_independent = second_independent.canonicalize().unwrap();
         let plain = plain.canonicalize().unwrap();
-        let linked_common = git_common_directory(&linked).unwrap();
+        let normandy_common = git_common_directory(&normandy_main).unwrap();
+        let openrp_common = git_common_directory(&openrp_main).unwrap();
         let independent_common = git_common_directory(&independent).unwrap();
-        let mut linked_record = record(
-            "00000000-0000-4000-8000-000000000081",
-            &catalog_directory(&linked),
-        );
-        linked_record.name = "Normandy-Visual-QA".into();
-        linked_record.worktrees[0].git_common_directory = Some(catalog_directory(&linked_common));
-        linked_record.worktrees[0].selected_session_id = Some("ses_visual_qa".into());
-        let mut main_record = record(
-            "00000000-0000-4000-8000-000000000082",
-            &catalog_directory(&main),
-        );
-        main_record.name = "Normandy Desktop".into();
-        main_record.worktrees[0].git_common_directory = None;
-        let independent_record = record(
+        let second_independent_common = git_common_directory(&second_independent).unwrap();
+        let normandy_id = "00000000-0000-4000-8000-000000000081";
+        let normandy_main_id = "00000000-0000-4000-8000-000000000091";
+        let mobile_id = "00000000-0000-4000-8000-000000000092";
+        let visual_id = "00000000-0000-4000-8000-000000000093";
+        let desktop_3d_id = "00000000-0000-4000-8000-000000000096";
+        let desktop_mirror_id = "00000000-0000-4000-8000-000000000097";
+        let mobile_android_id = "00000000-0000-4000-8000-000000000098";
+        let release_snapshot_id = "00000000-0000-4000-8000-000000000099";
+        let prunable_id = "00000000-0000-4000-8000-000000000100";
+        let mut normandy_record = record(normandy_id, &catalog_directory(&mobile_bridge));
+        normandy_record.name = "Normandy-Mobile-Bridge".into();
+        normandy_record.worktrees[0].id = mobile_id.into();
+        normandy_record.worktrees[0].directory = catalog_directory(&mobile_bridge);
+        normandy_record.worktrees[0].git_common_directory =
+            Some(catalog_directory(&normandy_common));
+        normandy_record.worktrees[0].selected_session_id = Some("ses_mobile_preserved".into());
+        normandy_record.selected_worktree_id = mobile_id.into();
+        normandy_record.worktrees.push(ProjectWorktreeRef {
+            id: normandy_main_id.into(),
+            directory: catalog_directory(&normandy_main),
+            git_common_directory: Some(catalog_directory(&normandy_common)),
+            selected_session_id: Some("ses_main_preserved".into()),
+        });
+        normandy_record.worktrees.push(ProjectWorktreeRef {
+            id: visual_id.into(),
+            directory: catalog_directory(&visual_qa),
+            git_common_directory: Some(catalog_directory(&normandy_common)),
+            selected_session_id: Some("ses_visual_preserved".into()),
+        });
+        for (id, directory, session) in [
+            (desktop_3d_id, &desktop_3d, "ses_3d_preserved"),
+            (desktop_mirror_id, &desktop_mirror, "ses_mirror_preserved"),
+            (
+                mobile_android_id,
+                &mobile_android,
+                "ses_mobile_android_preserved",
+            ),
+            (
+                release_snapshot_id,
+                &release_snapshot,
+                "ses_release_preserved",
+            ),
+        ] {
+            normandy_record.worktrees.push(ProjectWorktreeRef {
+                id: id.into(),
+                directory: catalog_directory(directory),
+                git_common_directory: Some(catalog_directory(&normandy_common)),
+                selected_session_id: Some(session.into()),
+            });
+        }
+        normandy_record.worktrees.push(ProjectWorktreeRef {
+            id: prunable_id.into(),
+            directory: catalog_directory(&prunable_directory),
+            git_common_directory: Some(catalog_directory(&normandy_common)),
+            selected_session_id: Some("ses_prunable_preserved".into()),
+        });
+        let openrp_id = "00000000-0000-4000-8000-000000000082";
+        let openrp_main_id = "00000000-0000-4000-8000-000000000094";
+        let openrp_qa_id = "00000000-0000-4000-8000-000000000095";
+        let mut openrp_record = record(openrp_id, &catalog_directory(&openrp_main));
+        openrp_record.name = "openrp-original".into();
+        openrp_record.worktrees[0].id = openrp_main_id.into();
+        openrp_record.worktrees[0].git_common_directory = Some(catalog_directory(&openrp_common));
+        openrp_record.worktrees[0].selected_session_id = Some("ses_openrp_main".into());
+        openrp_record.selected_worktree_id = openrp_main_id.into();
+        let mut openrp_qa_record = record(
             "00000000-0000-4000-8000-000000000083",
+            &catalog_directory(&openrp_qa),
+        );
+        openrp_qa_record.name = "openrp-qa".into();
+        openrp_qa_record.worktrees[0].id = openrp_qa_id.into();
+        openrp_qa_record.worktrees[0].git_common_directory = None;
+        let independent_record = record(
+            "00000000-0000-4000-8000-000000000084",
             &catalog_directory(&independent),
         );
+        let second_independent_record = record(
+            "00000000-0000-4000-8000-000000000085",
+            &catalog_directory(&second_independent),
+        );
         let plain_record = record(
-            "00000000-0000-4000-8000-000000000084",
+            "00000000-0000-4000-8000-000000000086",
             &catalog_directory(&plain),
         );
         let file = RegistryFile {
             schema_version: SCHEMA_VERSION,
-            projects: vec![linked_record, main_record, independent_record, plain_record],
+            projects: vec![
+                normandy_record,
+                openrp_record,
+                openrp_qa_record,
+                independent_record,
+                second_independent_record,
+                plain_record,
+            ],
             open_project_ids: Vec::new(),
             open_project_tabs: Vec::new(),
             selected_project_id: None,
         };
 
         let groups = project_repository_groups(&file);
-        assert_eq!(groups.len(), 3);
+        assert_eq!(groups.len(), 5);
+        assert_eq!(groups[0].principal_project_id, normandy_id);
+        assert_eq!(groups[0].principal_worktree_id, normandy_main_id);
         assert_eq!(
-            groups[0].principal_project_id,
-            "00000000-0000-4000-8000-000000000082"
+            groups[0].principal_directory,
+            catalog_directory(&normandy_main)
+        );
+        assert_eq!(groups[0].principal_name, "Normandy Desktop");
+        assert!(groups[0].is_git_repository);
+        assert!(groups[0].selectable);
+        assert_eq!(groups[0].project_ids, vec![normandy_id]);
+        assert_eq!(groups[0].worktrees.len(), 8);
+        let status_for = |worktree_id: &str| {
+            groups[0]
+                .worktrees
+                .iter()
+                .find(|worktree| worktree.worktree_id == worktree_id)
+                .map(|worktree| worktree.status.clone())
+                .expect("the registered worktree should remain visible in the group")
+        };
+        assert_eq!(
+            status_for(normandy_main_id),
+            ProjectRepositoryWorktreeStatus::Active
         );
         assert_eq!(
-            groups[0].project_ids,
-            vec![
-                "00000000-0000-4000-8000-000000000081",
-                "00000000-0000-4000-8000-000000000082",
-            ]
+            status_for(desktop_3d_id),
+            ProjectRepositoryWorktreeStatus::Active
         );
         assert_eq!(
-            groups[1].principal_project_id,
-            "00000000-0000-4000-8000-000000000083"
+            status_for(desktop_mirror_id),
+            ProjectRepositoryWorktreeStatus::Active
         );
-        assert_eq!(groups[1].project_ids.len(), 1);
+        assert_eq!(
+            status_for(mobile_android_id),
+            ProjectRepositoryWorktreeStatus::Active
+        );
+        assert_eq!(
+            status_for(visual_id),
+            ProjectRepositoryWorktreeStatus::Active
+        );
+        assert_eq!(
+            status_for(release_snapshot_id),
+            ProjectRepositoryWorktreeStatus::Active
+        );
+        assert_eq!(
+            status_for(mobile_id),
+            ProjectRepositoryWorktreeStatus::Historical
+        );
+        assert_eq!(
+            status_for(prunable_id),
+            ProjectRepositoryWorktreeStatus::Prunable
+        );
+        assert!(
+            !mobile_bridge.exists(),
+            "A ausente não deve virar raiz Git independente."
+        );
+        assert!(
+            !prunable_directory.exists(),
+            "A fixture prunable permanece ausente; não foi executado prune."
+        );
+        assert_eq!(groups[1].principal_project_id, openrp_id);
+        assert_eq!(groups[1].principal_worktree_id, openrp_main_id);
+        assert_eq!(groups[1].principal_name, "openrp-original");
+        assert!(groups[1].selectable);
+        assert_eq!(
+            groups[1].project_ids,
+            vec![openrp_id, "00000000-0000-4000-8000-000000000083"]
+        );
+        assert_eq!(groups[1].worktrees.len(), 2);
+        assert!(groups[1]
+            .worktrees
+            .iter()
+            .all(|worktree| worktree.status == ProjectRepositoryWorktreeStatus::Active));
         assert_eq!(
             groups[2].principal_project_id,
             "00000000-0000-4000-8000-000000000084"
         );
-        assert_ne!(
-            normalize_path(&linked_common),
-            normalize_path(&independent_common)
+        assert_eq!(
+            groups[3].principal_project_id,
+            "00000000-0000-4000-8000-000000000085"
         );
         assert_eq!(
-            file.projects[0].worktrees[0].selected_session_id.as_deref(),
-            Some("ses_visual_qa")
+            groups[4].principal_project_id,
+            "00000000-0000-4000-8000-000000000086"
+        );
+        assert!(!groups[4].is_git_repository);
+        assert_ne!(
+            normalize_path(&normandy_common),
+            normalize_path(&independent_common)
+        );
+        assert_ne!(
+            normalize_path(&independent_common),
+            normalize_path(&second_independent_common)
+        );
+        assert_eq!(
+            file.projects[0].worktrees[1].selected_session_id.as_deref(),
+            Some("ses_main_preserved")
+        );
+        assert_eq!(
+            file.projects[0].directory,
+            catalog_directory(&mobile_bridge)
         );
         std::fs::remove_dir_all(root).unwrap();
     }
