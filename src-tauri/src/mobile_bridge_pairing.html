@@ -5,6 +5,9 @@
   <meta name="viewport" content="width=device-width,initial-scale=1,viewport-fit=cover,interactive-widget=resizes-content">
   <meta name="referrer" content="no-referrer">
   <meta name="theme-color" content="#07111e">
+  <meta name="apple-mobile-web-app-capable" content="yes">
+  <link rel="manifest" href="/manifest.webmanifest">
+  <link rel="icon" href="/normandy-app-icon.png" type="image/png">
   <title>Parear com a Normandy</title>
   <style nonce="__CSP_NONCE__">
     :root {
@@ -76,6 +79,8 @@
     .panel { min-width: 0; padding: clamp(16px, 3vw, 22px); border: 1px solid var(--border); border-radius: 13px; background: linear-gradient(155deg, #0b1b2b, #081522); box-shadow: 0 12px 32px #0004; }
     .panel h1 { margin-bottom: 6px; font-size: 19px; }
     .panel-intro { margin-bottom: 18px; color: var(--text-muted); font-size: 12px; }
+    .approval-arrival { border-color: var(--cyan); box-shadow: 0 0 0 2px #58d5ec33, 0 12px 32px #0006; }
+    @media (prefers-reduced-motion: no-preference) { .approval-arrival { animation: approval-arrival 1s ease-in-out 2; } @keyframes approval-arrival { 50% { box-shadow: 0 0 0 5px #58d5ec44, 0 12px 32px #0006; } } }
     .auth-line { display: flex; align-items: center; gap: 8px; margin: 12px 0 0; color: var(--green); font-size: 12px; }
     .auth-line[data-state="expired"] { color: var(--red); }
     .auth-line[data-state="checking"] { color: var(--amber); }
@@ -149,7 +154,7 @@
     <h1>Parear celular</h1>
     <p class="pairing-copy">Este convite vale apenas para esta Normandy e requer o dispositivo autorizado no Tailscale.</p>
     <p id="pairing-status" class="pairing-status" role="status" aria-live="polite">Validando convite temporário…</p>
-    <footer>A credencial não será exibida nem gravada no armazenamento do navegador. Ela permanece apenas na memória desta aba.</footer>
+    <footer>A autenticação fica em cookie seguro e protegido por 24 horas; convites QR continuam de uso único e expiram em 60 segundos.</footer>
   </main>
 
   <section id="mobile-workspace" class="mobile-workspace" aria-label="Normandy Mobile Bridge" hidden>
@@ -159,6 +164,7 @@
         <span class="connection-dot" aria-hidden="true"></span><span id="connection-label">Verificando conexão…</span>
       </div>
     </header>
+    <div id="push-link-status" class="notice" role="status" aria-live="assertive" hidden></div>
 
     <main class="workspace-main">
       <section class="panel context-panel" aria-labelledby="context-title">
@@ -213,8 +219,29 @@
           <p>Sessão expirada ou revogada. O rascunho continua nesta aba; gere um novo QR na Normandy Desktop para parear novamente.</p>
         </div>
       </section>
+      <section class="panel" aria-labelledby="orchestrator-notifications-title">
+        <p class="eyebrow">AI ORCHESTRATOR</p>
+        <h2 id="orchestrator-notifications-title">Alertas de aprovação</h2>
+        <p class="panel-intro">Ative Web Push para receber uma notificação mesmo com esta página fechada. O toque abre a solicitação correlacionada; nenhuma decisão é automática.</p>
+        <button id="orchestrator-notifications" class="retry-button" type="button">Ativar alerta mesmo com a página fechada</button>
+        <p id="orchestrator-push-status" class="send-note" role="status" aria-live="polite"></p>
+      </section>
+      <section id="orchestrator-approvals" class="panel" aria-labelledby="orchestrator-approvals-title" hidden>
+        <p class="eyebrow">AI ORCHESTRATOR</p>
+        <h2 id="orchestrator-approvals-title">Aprovação pendente</h2>
+        <p id="orchestrator-approval-stage" class="panel-intro"></p>
+        <p id="orchestrator-approval-summary" class="notice"></p>
+        <label id="orchestrator-revision-field" class="field" hidden><span>Instrução de revisão</span><textarea id="orchestrator-revision" maxlength="2000" placeholder="Explique o que revisar…"></textarea></label>
+        <div class="send-row">
+          <button id="orchestrator-approve" class="send-button" type="button">Aprovar etapa</button>
+          <button id="orchestrator-revise" class="retry-button" type="button">Revisar</button>
+          <button id="orchestrator-continue" class="send-button" type="button" hidden>Continuar (+5 chamadas)</button>
+          <button id="orchestrator-pause" class="retry-button" type="button">Pausar</button>
+        </div>
+        <p id="orchestrator-approval-status" class="send-note" role="status" aria-live="polite"></p>
+      </section>
     </main>
-    <p class="workspace-footer">A credencial e o rascunho ficam apenas nesta aba. O Desktop recebe o prompt e reutiliza as validações e proteções normais de envio.</p>
+    <p class="workspace-footer">A autenticação permanece neste navegador por até 24 horas; rascunhos ficam apenas nesta aba. O Desktop recebe o prompt e reutiliza as validações e proteções normais de envio.</p>
   </section>
 
   <script nonce="__CSP_NONCE__">
@@ -246,16 +273,39 @@
       const openCodeRequestIdLabel = document.getElementById('send-opencode-id');
       const sendNote = document.getElementById('send-note');
       const sendStatus = document.getElementById('send-status');
-      let bearer = '';
+      const approvalsPanel = document.getElementById('orchestrator-approvals');
+      const approvalStage = document.getElementById('orchestrator-approval-stage');
+      const approvalSummary = document.getElementById('orchestrator-approval-summary');
+      const approvalStatus = document.getElementById('orchestrator-approval-status');
+      const revisionField = document.getElementById('orchestrator-revision-field');
+      const revisionInput = document.getElementById('orchestrator-revision');
+      const approveStageButton = document.getElementById('orchestrator-approve');
+      const reviseStageButton = document.getElementById('orchestrator-revise');
+      const continueStageButton = document.getElementById('orchestrator-continue');
+      const pauseStageButton = document.getElementById('orchestrator-pause');
+      const pushLinkStatus = document.getElementById('push-link-status');
+      let authenticated = false;
+      let sessionGeneration = 0;
       let healthTimer = 0;
+      let approvalTimer = 0;
       let healthRequest = null;
+      let approvalRefreshRequest = null;
+      let currentApproval = null;
       let contextSnapshot = null;
+      let contextRefreshPromise = null;
       let pendingRequestId = null;
       let pendingPrompt = null;
       let submissionPending = false;
       let submissionUnconfirmed = false;
       let submissionRetryRequired = false;
-      let bootstrap = new URLSearchParams(window.location.hash.slice(1)).get('bootstrap') ?? '';
+      const initialFragment = new URLSearchParams(window.location.hash.slice(1));
+      let bootstrap = initialFragment.get('bootstrap') ?? '';
+      const approvalUuid = /^[a-f0-9]{8}-[a-f0-9]{4}-4[a-f0-9]{3}-[89ab][a-f0-9]{3}-[a-f0-9]{12}$/i;
+      let approvalDeepLink = (() => {
+        const target = { approvalId: initialFragment.get('approval'), runId: initialFragment.get('runId'), stageId: initialFragment.get('stageId') };
+        return approvalUuid.test(target.approvalId ?? '') && approvalUuid.test(target.runId ?? '')
+          && /^[\w-]{1,64}$/.test(target.stageId ?? '') ? target : null;
+      })();
       history.replaceState(null, '', window.location.pathname);
 
       function showPairingError(message) {
@@ -286,7 +336,7 @@
       function updateSendButton() {
         const prompt = promptInput.value;
         const withinLimit = new TextEncoder().encode(prompt).byteLength <= 12 * 1024;
-        const canSubmit = Boolean(bearer)
+        const canSubmit = authenticated
           && connectionBadge.dataset.state === 'connected'
           && contextSnapshot?.canSubmit === true
           && prompt.trim().length > 0
@@ -297,8 +347,8 @@
         sendButton.disabled = !canSubmit;
         sendButton.setAttribute('aria-disabled', String(!canSubmit));
         promptInput.disabled = submissionPending || submissionUnconfirmed;
-        retrySendButton.hidden = !submissionRetryRequired || !bearer;
-        retrySendButton.disabled = !bearer || !contextSnapshot?.canSubmit || submissionPending;
+        retrySendButton.hidden = !submissionRetryRequired || !authenticated;
+        retrySendButton.disabled = !authenticated || !contextSnapshot?.canSubmit || submissionPending;
         if (!withinLimit) {
           sendNote.textContent = 'O prompt excede o limite de 12 KiB. Reduza o texto antes de enviar.';
         } else if (submissionUnconfirmed) {
@@ -353,30 +403,76 @@
         updateSendButton();
       }
 
-      async function refreshMobileContext(activeBearer) {
-        if (!activeBearer) return false;
-        const response = await fetch('/v1/context', {
-          method: 'GET',
-          credentials: 'omit',
-          cache: 'no-store',
-          headers: { Authorization: `Bearer ${activeBearer}` },
-        });
-        if (response.status === 401) {
-          expireSession();
-          return false;
+      async function refreshMobileContext(activeSession) {
+        if (!authenticated || sessionGeneration !== activeSession) return false;
+        if (contextRefreshPromise) return contextRefreshPromise;
+
+        const controller = new AbortController();
+        const timeout = window.setTimeout(() => controller.abort(), 5_000);
+        refreshContextButton.disabled = true;
+        refreshContextButton.setAttribute('aria-busy', 'true');
+        refreshContextButton.textContent = 'Atualizando…';
+        contextSnapshot = null;
+        projectSelect.options[0].textContent = 'Atualizando contexto do Desktop…';
+        sessionSelect.options[0].textContent = 'Atualizando sessão do Desktop…';
+        modelLine.textContent = 'Modelo: atualizando seleção do Desktop…';
+        contextBlocked.textContent = 'Atualizando o destino ativo da Normandy Desktop…';
+        contextBlocked.hidden = false;
+        updateSendButton();
+
+        const request = (async () => {
+          try {
+            const response = await fetch('/v1/context', {
+              method: 'GET',
+              credentials: 'same-origin',
+              cache: 'no-store',
+              signal: controller.signal,
+            });
+            if (response.status === 401) {
+              expireSession();
+              return false;
+            }
+            if (!authenticated || sessionGeneration !== activeSession) return false;
+            if (response.status === 409) {
+              projectSelect.options[0].textContent = 'Aguardando contexto ativo do Desktop…';
+              sessionSelect.options[0].textContent = 'Aguardando sessão ativa do Desktop…';
+              modelLine.textContent = 'Modelo: aguardando sincronização do Desktop.';
+              contextBlocked.textContent = 'O Desktop ainda não publicou o contexto ativo. Aguarde ou atualize o destino.';
+              contextBlocked.hidden = false;
+              updateSendButton();
+              return false;
+            }
+            if (!response.ok) throw new Error('Não foi possível atualizar o destino ativo da Normandy.');
+            const snapshot = parseContextSnapshot(await response.json());
+            if (!authenticated || sessionGeneration !== activeSession) return false;
+            applyContextSnapshot(snapshot);
+            return true;
+          } catch (reason) {
+            if (!authenticated || sessionGeneration !== activeSession) return false;
+            const timedOut = typeof reason === 'object' && reason !== null
+              && 'name' in reason && reason.name === 'AbortError';
+            projectSelect.options[0].textContent = 'Contexto indisponível';
+            sessionSelect.options[0].textContent = 'Sessão indisponível';
+            modelLine.textContent = 'Modelo: contexto não confirmado.';
+            contextBlocked.textContent = timedOut
+              ? 'A atualização do destino expirou após 5 segundos. Confira o Desktop e tente novamente.'
+              : 'Não foi possível atualizar o destino ativo. Confira o Desktop e tente novamente.';
+            contextBlocked.hidden = false;
+            updateSendButton();
+            return false;
+          } finally {
+            window.clearTimeout(timeout);
+          }
+        })();
+        contextRefreshPromise = request;
+        try {
+          return await request;
+        } finally {
+          if (contextRefreshPromise === request) contextRefreshPromise = null;
+          refreshContextButton.disabled = false;
+          refreshContextButton.setAttribute('aria-busy', 'false');
+          refreshContextButton.textContent = 'Atualizar destino';
         }
-        if (response.status === 409) {
-          contextSnapshot = null;
-          contextBlocked.textContent = 'O contexto ativo ainda não foi sincronizado pelo Desktop. Aguarde ou atualize o destino.';
-          contextBlocked.hidden = false;
-          updateSendButton();
-          return false;
-        }
-        if (!response.ok) throw new Error('Não foi possível atualizar o destino ativo da Normandy.');
-        const snapshot = parseContextSnapshot(await response.json());
-        if (bearer !== activeBearer) return false;
-        applyContextSnapshot(snapshot);
-        return true;
       }
 
       function showSendStatus(message, state) {
@@ -424,22 +520,21 @@
         if (pendingRequestId !== requestId) return;
         submissionPending = false;
         submissionUnconfirmed = true;
-        checkReceiptButton.hidden = !bearer;
-        checkReceiptButton.disabled = !bearer;
+        checkReceiptButton.hidden = !authenticated;
+        checkReceiptButton.disabled = !authenticated;
         showSendStatus(message, 'error');
         updateSendButton();
       }
 
       async function pollRequestStatus(requestId, submittedText, timeoutMs = 60_000) {
+        const activeSession = sessionGeneration;
         const deadline = Date.now() + timeoutMs;
-        while (bearer && pendingRequestId === requestId && Date.now() < deadline) {
+        while (authenticated && sessionGeneration === activeSession && pendingRequestId === requestId && Date.now() < deadline) {
           try {
-            const activeBearer = bearer;
             const response = await fetch(`/v1/requests/${encodeURIComponent(requestId)}`, {
               method: 'GET',
-              credentials: 'omit',
+              credentials: 'same-origin',
               cache: 'no-store',
-              headers: { Authorization: `Bearer ${activeBearer}` },
             });
             if (response.status === 401) {
               expireSession();
@@ -488,7 +583,7 @@
       }
 
       async function sendPrompt() {
-        if (!bearer || !contextSnapshot?.canSubmit || submissionPending || submissionUnconfirmed || submissionRetryRequired) return;
+        if (!authenticated || !contextSnapshot?.canSubmit || submissionPending || submissionUnconfirmed || submissionRetryRequired) return;
         const text = promptInput.value;
         const textBytes = new TextEncoder().encode(text).byteLength;
         if (!text.trim()) return;
@@ -511,15 +606,15 @@
         checkReceiptButton.hidden = true;
         updateSendButton();
         showSendStatus('Enviando uma única solicitação à Normandy Desktop…', 'pending');
-        const activeBearer = bearer;
+        const activeSession = sessionGeneration;
         const controller = new AbortController();
         const timeout = window.setTimeout(() => controller.abort(), 8_000);
         try {
           const response = await fetch('/v1/messages', {
             method: 'POST',
-            credentials: 'omit',
+            credentials: 'same-origin',
             cache: 'no-store',
-            headers: { Authorization: `Bearer ${activeBearer}`, 'Content-Type': 'application/json' },
+            headers: { 'Content-Type': 'application/json' },
             body: JSON.stringify({ requestId, contextRevision: contextSnapshot.contextRevision, text }),
             signal: controller.signal,
           });
@@ -529,7 +624,7 @@
             return;
           }
           if (response.status === 409) {
-            await refreshMobileContext(activeBearer).catch(() => false);
+            await refreshMobileContext(activeSession).catch(() => false);
             failKnownRequest(requestId, 'O destino mudou ou está ocupado. Confira projeto, sessão e operação ativa no Desktop antes de reenviar.');
             return;
           }
@@ -587,7 +682,7 @@
       }
 
       async function checkPendingReceipt() {
-        if (!pendingRequestId || !bearer) return;
+        if (!pendingRequestId || !authenticated) return;
         const requestId = pendingRequestId;
         const text = pendingPrompt ?? promptInput.value;
         submissionPending = true;
@@ -609,9 +704,14 @@
       }
 
       function expireSession() {
-        bearer = '';
+        authenticated = false;
+        sessionGeneration += 1;
         if (healthTimer) window.clearInterval(healthTimer);
         healthTimer = 0;
+        if (approvalTimer) window.clearInterval(approvalTimer);
+        approvalTimer = 0;
+        currentApproval = null;
+        approvalsPanel.hidden = true;
         setConnection('connected', 'Conectado');
         setAuthentication('expired', 'Sessão expirada');
         connectionAlert.hidden = true;
@@ -628,23 +728,132 @@
       function startHealthChecks() {
         if (healthTimer) window.clearInterval(healthTimer);
         healthTimer = window.setInterval(() => {
-          if (bearer && navigator.onLine && document.visibilityState === 'visible') {
+          if (authenticated && navigator.onLine && document.visibilityState === 'visible') {
             void checkAuthentication();
           }
         }, 30_000);
+        if (approvalTimer) window.clearInterval(approvalTimer);
+        approvalTimer = window.setInterval(() => {
+          if (authenticated && navigator.onLine && document.visibilityState === 'visible') void refreshApprovals();
+        }, 5_000);
+        void refreshApprovals();
       }
 
+      function validApproval(value) {
+        const uuid = /^[a-f0-9]{8}-[a-f0-9]{4}-4[a-f0-9]{3}-[89ab][a-f0-9]{3}-[a-f0-9]{12}$/i;
+        return value && typeof value === 'object' && uuid.test(value.approvalId) && uuid.test(value.runId)
+          && typeof value.stageId === 'string' && /^[\w-]{1,64}$/.test(value.stageId)
+          && typeof value.stageTitle === 'string' && value.stageTitle.length <= 160
+          && ['stageReview', 'callLimit'].includes(value.kind) && typeof value.summary === 'string'
+          && new TextEncoder().encode(value.summary).byteLength <= 8192
+          && Number.isSafeInteger(value.callsUsed) && value.callsUsed >= 0 && value.callsUsed <= 100
+          && Number.isSafeInteger(value.elapsedMs) && value.elapsedMs >= 0;
+      }
+
+      async function refreshApprovals() {
+        if (!authenticated || !navigator.onLine) return;
+        if (approvalRefreshRequest) return approvalRefreshRequest;
+        const activeSession = sessionGeneration;
+        const controller = new AbortController();
+        const timeout = window.setTimeout(() => controller.abort(), 5_000);
+        let request;
+        request = (async () => {
+        try {
+          const response = await fetch('/v1/orchestrator/approvals', { method: 'GET', credentials: 'same-origin', cache: 'no-store', signal: controller.signal });
+          if (response.status === 401) { expireSession(); return; }
+          if (!response.ok) throw new Error('Central de aprovações indisponível.');
+          const value = await response.json();
+          if (value !== null && !validApproval(value)) throw new Error('Cartão de aprovação inválido.');
+          if (!authenticated || sessionGeneration !== activeSession) return;
+          if (approvalDeepLink && (!value || value.approvalId !== approvalDeepLink.approvalId
+            || value.runId !== approvalDeepLink.runId || value.stageId !== approvalDeepLink.stageId)) {
+            approvalsPanel.hidden = true;
+            currentApproval = null;
+            pushLinkStatus.hidden = false;
+            pushLinkStatus.textContent = 'Essa notificação não corresponde a uma aprovação ainda pendente neste Desktop.';
+            return;
+          }
+          pushLinkStatus.hidden = true;
+          const changed = value?.approvalId !== currentApproval?.approvalId;
+          currentApproval = value;
+          approvalsPanel.hidden = !value;
+          if (!value) return;
+          approvalStage.textContent = `${value.stageTitle} · ${value.callsUsed} chamadas · ${Math.ceil(value.elapsedMs / 60_000)} min`;
+          approvalSummary.textContent = value.summary;
+          const isLimit = value.kind === 'callLimit';
+          approveStageButton.hidden = isLimit;
+          reviseStageButton.hidden = false;
+          reviseStageButton.textContent = isLimit ? 'Revisar' : revisionField.hidden ? 'Revisar' : 'Enviar revisão';
+          continueStageButton.hidden = !isLimit;
+          if (changed || approvalDeepLink) {
+            approvalsPanel.classList.remove('approval-arrival');
+            void approvalsPanel.offsetWidth;
+            approvalsPanel.classList.add('approval-arrival');
+            approvalsPanel.scrollIntoView({ behavior: 'smooth', block: 'center' });
+            if (changed && !approvalDeepLink) window.dispatchEvent(new CustomEvent('normandy:approval-arrival', { detail: {
+              approvalId: value.approvalId, runId: value.runId, stageId: value.stageId,
+            } }));
+            if (approvalDeepLink) {
+              approvalStatus.textContent = 'Aprovação correlacionada aberta; confira a etapa antes de responder.';
+              (isLimit ? continueStageButton : approveStageButton).focus({ preventScroll: true });
+              approvalDeepLink = null;
+            }
+          }
+        } catch (error) { if (authenticated && sessionGeneration === activeSession) approvalStatus.textContent = error instanceof Error ? error.message : 'Falha ao atualizar aprovações.'; }
+        finally { window.clearTimeout(timeout); }
+        })().finally(() => { if (approvalRefreshRequest === request) approvalRefreshRequest = null; });
+        approvalRefreshRequest = request;
+        return request;
+      }
+
+      window.addEventListener('normandy:push-approval-target', (event) => {
+        const target = event.detail;
+        if (!target || !approvalUuid.test(target.approvalId ?? '') || !approvalUuid.test(target.runId ?? '')
+          || !/^[\w-]{1,64}$/.test(target.stageId ?? '')) return;
+        approvalDeepLink = { approvalId: target.approvalId, runId: target.runId, stageId: target.stageId };
+        if (authenticated) void refreshApprovals();
+      });
+
+      async function respondToApproval(action) {
+        const card = currentApproval;
+        if (!authenticated || !card) return;
+        const instruction = action === 'revise' ? revisionInput.value.trim() : '';
+        if (action === 'revise' && card.kind === 'stageReview' && !instruction) {
+          revisionField.hidden = false;
+          reviseStageButton.textContent = 'Enviar revisão';
+          revisionInput.focus();
+          approvalStatus.textContent = 'Escreva a instrução de revisão vinculada a esta etapa.';
+          return;
+        }
+        const activeSession = sessionGeneration;
+        for (const button of [approveStageButton, reviseStageButton, continueStageButton, pauseStageButton]) button.disabled = true;
+        try {
+          const response = await fetch('/v1/orchestrator/approvals/respond', { method: 'POST', credentials: 'same-origin', cache: 'no-store', headers: { 'Content-Type': 'application/json' }, body: JSON.stringify({ approvalId: card.approvalId, action, instruction: instruction || null }) });
+          if (response.status === 401) { expireSession(); return; }
+          if (response.status === 409) throw new Error('Aprovação expirada ou já respondida. Atualize a central.');
+          if (!response.ok) throw new Error('Decisão não confirmada pelo Desktop.');
+          approvalStatus.textContent = 'Decisão enviada; aguardando Desktop…';
+          revisionInput.value = '';
+          revisionField.hidden = true;
+          await refreshApprovals();
+        } catch (error) { approvalStatus.textContent = error instanceof Error ? error.message : 'A decisão não foi enviada.'; }
+        finally { for (const button of [approveStageButton, reviseStageButton, continueStageButton, pauseStageButton]) button.disabled = false; }
+      }
+
+      approveStageButton.addEventListener('click', () => void respondToApproval('approve'));
+      reviseStageButton.addEventListener('click', () => void respondToApproval('revise'));
+      continueStageButton.addEventListener('click', () => void respondToApproval('continue'));
+      pauseStageButton.addEventListener('click', () => void respondToApproval('pause'));
       async function checkAuthentication() {
-        if (!bearer) return false;
+        if (!authenticated) return false;
         if (healthRequest) return healthRequest;
-        const activeBearer = bearer;
+        const activeSession = sessionGeneration;
         const controller = new AbortController();
         const timeout = window.setTimeout(() => controller.abort(), 5_000);
         healthRequest = fetch('/v1/health', {
           method: 'GET',
-          credentials: 'omit',
+          credentials: 'same-origin',
           cache: 'no-store',
-          headers: { Authorization: `Bearer ${activeBearer}` },
           signal: controller.signal,
         }).then(async (response) => {
           if (response.status === 401) {
@@ -662,18 +871,20 @@
             showDisconnected('A resposta de conexão da Normandy não pôde ser validada.');
             return false;
           }
-          if (health?.healthy !== true || health?.apiVersion !== 1 || bearer !== activeBearer) {
-            if (bearer === activeBearer) showDisconnected('A resposta de conexão da Normandy não passou na validação.');
+          if (health?.healthy !== true || health?.apiVersion !== 1 || !authenticated || sessionGeneration !== activeSession) {
+            if (authenticated && sessionGeneration === activeSession) showDisconnected('A resposta de conexão da Normandy não passou na validação.');
             return false;
           }
           setConnection('connected', 'Conectado');
           setAuthentication('authenticated', 'Autenticação confirmada');
+          window.dispatchEvent(new Event('normandy:mobile-authenticated'));
           connectionAlert.hidden = true;
           sessionExpired.hidden = true;
-          await refreshMobileContext(activeBearer);
-          return bearer === activeBearer;
+          await refreshMobileContext(activeSession);
+          await refreshApprovals();
+          return authenticated && sessionGeneration === activeSession;
         }).catch(() => {
-          if (bearer === activeBearer) showDisconnected('Sem resposta da Normandy. Confira a conexão Tailscale e tente novamente.');
+          if (authenticated && sessionGeneration === activeSession) showDisconnected('Sem resposta da Normandy. Confira a conexão Tailscale e tente novamente.');
           return false;
         }).finally(() => {
           window.clearTimeout(timeout);
@@ -682,28 +893,67 @@
         return healthRequest;
       }
 
+      let restoreSessionRequest = null;
+      function restoreSession() {
+        if (restoreSessionRequest) return restoreSessionRequest;
+        restoreSessionRequest = restoreSessionOnce().finally(() => { restoreSessionRequest = null; });
+        return restoreSessionRequest;
+      }
+
+      async function restoreSessionOnce() {
+        pairingStatus.textContent = 'Verificando a sessão móvel salva neste navegador…';
+        const controller = new AbortController();
+        const timeout = window.setTimeout(() => controller.abort(), 5_000);
+        try {
+          const response = await fetch('/v1/health', {
+            method: 'GET',
+            credentials: 'same-origin',
+            cache: 'no-store',
+            signal: controller.signal,
+          });
+          if (response.status === 401) {
+            showPairingError('A sessão móvel expirou ou foi revogada. Gere um novo QR na Normandy Desktop.');
+            return;
+          }
+          if (!response.ok) throw new Error('O Desktop não confirmou a sessão móvel.');
+          const health = await response.json();
+          if (health?.healthy !== true || health?.apiVersion !== 1) {
+            throw new Error('A resposta da sessão móvel não passou na validação.');
+          }
+          authenticated = true;
+          sessionGeneration += 1;
+          setAuthentication('checking', 'Restaurando a autenticação…');
+          showWorkspace();
+          startHealthChecks();
+          await checkAuthentication();
+        } catch {
+          showPairingError('Não foi possível restaurar a sessão. Confira a conexão Tailscale e tente novamente.');
+        } finally {
+          window.clearTimeout(timeout);
+        }
+      }
+
       retryButton.addEventListener('click', () => {
         retryButton.disabled = true;
         void checkAuthentication().finally(() => { retryButton.disabled = false; });
       });
       refreshContextButton.addEventListener('click', () => {
-        refreshContextButton.disabled = true;
-        void refreshMobileContext(bearer)
+        void refreshMobileContext(sessionGeneration)
           .catch(() => {
             contextBlocked.textContent = 'Não foi possível atualizar o contexto. Confira o Desktop e tente novamente.';
             contextBlocked.hidden = false;
-          })
-          .finally(() => { refreshContextButton.disabled = false; });
+            updateSendButton();
+          });
       });
       promptInput.addEventListener('input', updateSendButton);
       sendButton.addEventListener('click', () => { void sendPrompt(); });
       checkReceiptButton.addEventListener('click', () => { void checkPendingReceipt(); });
       retrySendButton.addEventListener('click', () => {
-        if (!submissionRetryRequired || !bearer || submissionPending || submissionUnconfirmed) return;
+        if (!submissionRetryRequired || !authenticated || submissionPending || submissionUnconfirmed) return;
         retrySendButton.disabled = true;
-        const activeBearer = bearer;
-        void refreshMobileContext(activeBearer).then((refreshed) => {
-          if (!refreshed || bearer !== activeBearer || contextSnapshot?.canSubmit !== true) return;
+        const activeSession = sessionGeneration;
+        void refreshMobileContext(activeSession).then((refreshed) => {
+          if (!refreshed || !authenticated || sessionGeneration !== activeSession || contextSnapshot?.canSubmit !== true) return;
           submissionRetryRequired = false;
           sendStatus.hidden = true;
           updateSendButton();
@@ -717,20 +967,30 @@
       });
 
       window.addEventListener('offline', () => {
-        if (bearer) showDisconnected('Sem conexão de rede. Seu rascunho foi preservado nesta aba.');
+        if (authenticated) showDisconnected('Sem conexão de rede. Seu rascunho foi preservado nesta aba.');
       });
-      window.addEventListener('online', () => { void checkAuthentication(); });
+      window.addEventListener('online', () => {
+        if (authenticated) void checkAuthentication();
+        else if (!bootstrap) void restoreSession();
+      });
       document.addEventListener('visibilitychange', () => {
-        if (document.visibilityState === 'visible') void checkAuthentication();
+        if (document.visibilityState !== 'visible') return;
+        if (authenticated) void checkAuthentication();
+        else if (!bootstrap) void restoreSession();
+      });
+      window.addEventListener('pageshow', (event) => {
+        if (event.persisted && !authenticated && !bootstrap) void restoreSession();
       });
       window.addEventListener('pagehide', () => {
-        bearer = '';
+        authenticated = false;
+        sessionGeneration += 1;
         bootstrap = '';
         if (healthTimer) window.clearInterval(healthTimer);
+        if (approvalTimer) window.clearInterval(approvalTimer);
       }, { once: true });
 
       if (!bootstrap) {
-        showPairingError('O convite não está presente. Gere um novo QR na Normandy Desktop.');
+        void restoreSession();
         return;
       }
 
@@ -740,7 +1000,7 @@
       const pairTimeout = window.setTimeout(() => pairController.abort(), 8_000);
       fetch('/v1/pair/complete', {
         method: 'POST',
-        credentials: 'omit',
+        credentials: 'same-origin',
         cache: 'no-store',
         headers: { 'Content-Type': 'application/json' },
         body: JSON.stringify({ bootstrap: invitation }),
@@ -757,9 +1017,7 @@
         } catch {
           return showPairingError('A resposta de pareamento não pôde ser validada. Gere outro QR.');
         }
-        if (typeof paired?.token !== 'string'
-          || !/^[A-Za-z0-9_-]{43}$/.test(paired.token)
-          || typeof paired.deviceId !== 'string'
+        if (typeof paired?.deviceId !== 'string'
           || !/^[A-Za-z0-9_-]{22}$/.test(paired.deviceId)
           || typeof paired.expiresAtUnixMs !== 'number'
           || !Number.isFinite(paired.expiresAtUnixMs)
@@ -767,7 +1025,8 @@
           return showPairingError('A resposta de pareamento não passou na validação. Gere outro QR.');
         }
 
-        bearer = paired.token;
+        authenticated = true;
+        sessionGeneration += 1;
         setAuthentication('checking', 'Confirmando autenticação…');
         showWorkspace();
         startHealthChecks();
@@ -777,5 +1036,6 @@
       }).finally(() => { window.clearTimeout(pairTimeout); });
     })();
   </script>
+  <script src="/mobile-bridge-push-client.js" nonce="__CSP_NONCE__" defer></script>
 </body>
 </html>

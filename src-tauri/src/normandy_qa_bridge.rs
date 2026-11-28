@@ -1432,6 +1432,7 @@ mod tests {
             model_id: Some("model".into()),
             variant: None,
             agent_id: None,
+            orchestrator_context: None,
             status: OperationStatus::Running,
             monitoring_ready: true,
             progress: Some(json!({"steps":[{"content":"never forward this prompt"}]})),

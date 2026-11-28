@@ -177,8 +177,10 @@ export const openCode = {
   sessionIsActive: (directory: string, sessionId: string) =>
     invoke<boolean>('opencode_auto_session_is_active', { directory, sessionId }),
   providerCatalog: (directory: string | null) => invoke<ProviderCatalogSnapshot>('opencode_auto_provider_catalog', { directory }),
-  send: (directory: string, sessionId: string | null, text: string, model?: ModelSelection | null, attachments: ChatAttachment[] = [], visualAnalysisId: string | null = null, assetDirectory = directory, operationId: string | null = null, operationInstanceId: string | null = null) =>
-    invoke<unknown>('opencode_auto_send', { directory, assetDirectory, sessionId, text, providerId: model?.providerID ?? null, modelId: model?.modelID ?? null, variant: model?.variant ?? null, attachments, visualAnalysisId, operationId, operationInstanceId }),
+  send: (directory: string, sessionId: string | null, text: string, model?: ModelSelection | null, attachments: ChatAttachment[] = [], visualAnalysisId: string | null = null, assetDirectory = directory, operationId: string | null = null, operationInstanceId: string | null = null, agentOverride: string | null = null) =>
+    invoke<unknown>('opencode_auto_send', { directory, assetDirectory, sessionId, text, providerId: model?.providerID ?? null, modelId: model?.modelID ?? null, variant: model?.variant ?? null, attachments, visualAnalysisId, operationId, operationInstanceId, agentOverride }),
+  restoreProjectSessionSelection: (directory: string, sessionId: string, model: ModelSelection, agentId: string) =>
+    invoke<void>('opencode_auto_session_model_restore', { directory, sessionId, providerId: model.providerID, modelId: model.modelID, variant: model.variant ?? null, agentId }),
   visualPreviewGenerate: (directory: string, contextSessionId: string, text: string, model?: ModelSelection | null, attachments: ChatAttachment[] = [], sourceSessionId: string | null = null, visualAnalysisId: string | null = null, submissionId = `visual-submit-${crypto.randomUUID()}`, assetDirectory = directory, projectAssetFiles: ProjectVisualAssetSelection[] = []) =>
     invoke<VisualPreviewRecord>('visual_preview_generate', { directory, assetDirectory, contextSessionId, sourceSessionId, submissionId, text, providerId: model?.providerID ?? null, modelId: model?.modelID ?? null, variant: model?.variant ?? null, attachments, visualAnalysisId, projectAssetFiles }),
   visualPreviewApply: (directory: string, previewId: string) =>

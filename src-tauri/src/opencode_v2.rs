@@ -185,15 +185,16 @@ pub(super) async fn set_session_model(
     .await
 }
 
-async fn set_session_agent(
+pub(super) async fn set_session_agent(
     base_url: &str,
     session_id: &str,
     version: &str,
     agent: &str,
     credentials: &BasicCredentials,
 ) -> Result<(), String> {
-    if version != "2.2.7" {
-        return Ok(());
+    // OpenCode 2.2.5 exposes session.switchAgent; confirm the persisted session state before prompt submission.
+    if !matches!(version, "2.2.5" | "2.2.7") {
+        return Err("A troca de agente de sessão não foi validada nesta versão OpenCode.".into());
     }
     validate_identifier(session_id)?;
     if agent.is_empty()
@@ -211,7 +212,29 @@ async fn set_session_agent(
         credentials,
         Duration::from_secs(15),
     )
-    .await
+    .await?;
+    let session = get_session_with_timeout(base_url, session_id, credentials, Duration::from_secs(12)).await?;
+    if session.agent.as_deref() != Some(agent) {
+        return Err(format!(
+            "O OpenCode não confirmou agent={agent} como agente efetivo da sessão."
+        ));
+    }
+    if !session_permission_overrides_are_deny_only(session.permissions.as_ref()) {
+        return Err("A sessão Supervisor contém regras de permissão que podem ampliar o deny-all; nenhum prompt foi enviado.".into());
+    }
+    Ok(())
+}
+
+fn session_permission_overrides_are_deny_only(permissions: Option<&Value>) -> bool {
+    match permissions {
+        None => true,
+        Some(Value::Array(rules)) => rules.iter().all(|rule| {
+            rule["action"].as_str().is_some()
+                && rule["resource"].as_str().is_some()
+                && rule["effect"].as_str() == Some("deny")
+        }),
+        Some(_) => false,
+    }
 }
 
 fn select_development_agent(response: &Value, version: &str) -> Result<String, String> {
@@ -223,13 +246,8 @@ fn select_development_agent(response: &Value, version: &str) -> Result<String, S
         .iter()
         .filter(|agent| agent.get("mode").and_then(Value::as_str) == Some("primary"))
         .collect();
-    let usable = |agent: &&Value| {
-        let name = agent
-            .get(if version == "2.2.7" { "id" } else { "name" })
-            .or_else(|| agent.get("name"))
-            .or_else(|| agent.get("id"))
-            .and_then(Value::as_str)
-            .unwrap_or_default();
+    let usable = |agent: &Value| {
+        let name = agent_request_identifier(agent, version).unwrap_or_default();
         if name.is_empty() {
             return false;
         }
@@ -241,30 +259,34 @@ fn select_development_agent(response: &Value, version: &str) -> Result<String, S
                 == Some(false)
         })
     };
-    if let Some(build) = primary.iter().find(|agent| {
-        usable(agent)
-            && agent
-                .get(if version == "2.2.7" { "id" } else { "name" })
-                .or_else(|| agent.get("id"))
-                .and_then(Value::as_str)
-                == Some("build")
-    }) {
-        return Ok(build
-            .get(if version == "2.2.7" { "id" } else { "name" })
-            .or_else(|| build.get("id"))
-            .and_then(Value::as_str)
-            .unwrap_or_default()
-            .to_string());
+    if let Some(build) = primary
+        .iter()
+        .copied()
+        .find(|agent| usable(agent) && agent_matches(agent, "build"))
+    {
+        return agent_request_identifier(build, version)
+            .map(str::to_string)
+            .ok_or_else(|| "O agente de desenvolvimento não possui um identificador válido.".into());
     }
-    primary.iter().find(|agent| usable(agent))
-        .and_then(|agent| {
-            agent
-                .get(if version == "2.2.7" { "id" } else { "name" })
-                .or_else(|| agent.get("id"))
-                .and_then(Value::as_str)
-        })
+    primary
+        .iter()
+        .copied()
+        .find(|agent| usable(agent))
+        .and_then(|agent| agent_request_identifier(agent, version))
         .map(str::to_string)
         .ok_or_else(|| "Não há agente principal com ferramentas de desenvolvimento habilitadas nesta localização OpenCode.".into())
+}
+
+fn agent_request_identifier<'a>(agent: &'a Value, _version: &str) -> Option<&'a str> {
+    // Keep selection tied to the catalog's stable ID; the display name is not identity.
+    agent["id"].as_str().or_else(|| agent["name"].as_str())
+}
+
+fn agent_matches(agent: &Value, requested_id: &str) -> bool {
+    [agent["id"].as_str(), agent["name"].as_str()]
+        .into_iter()
+        .flatten()
+        .any(|candidate| candidate.eq_ignore_ascii_case(requested_id))
 }
 
 async fn development_agent(
@@ -279,6 +301,60 @@ async fn development_agent(
     // OpenCode's built-in build agent is canonical; custom setups are resolved
     // against the effective agent list for the selected project directory.
     select_development_agent(&response, version)
+}
+
+#[cfg(test)]
+fn deny_all_tools_for_agent(
+    response: &Value,
+    agent_id: &str,
+    version: &str,
+) -> Result<Map<String, Value>, String> {
+    supervisor_agent_tool_policy(response, agent_id, version).map(|(_, tools)| tools)
+}
+
+fn supervisor_agent_tool_policy(
+    response: &Value,
+    agent_id: &str,
+    version: &str,
+) -> Result<(String, Map<String, Value>), String> {
+    let agents = response.as_array().or_else(|| response.get("data").and_then(Value::as_array))
+        .ok_or("O OpenCode não retornou o catálogo de agentes para restringir o Supervisor.")?;
+    let agent = agents
+        .iter()
+        .find(|agent| agent_matches(agent, agent_id))
+        .ok_or("O agente Supervisor não está disponível nesta localização OpenCode.")?;
+    if agent["mode"].as_str() != Some("primary") {
+        return Err("O agente Supervisor não está habilitado como principal; turno bloqueado.".into());
+    }
+    let request_name = agent_request_identifier(agent, version)
+        .filter(|name| !name.trim().is_empty())
+        .ok_or("O agente Supervisor não possui um identificador de requisição válido.")?
+        .to_string();
+    let tools = agent["tools"].as_object();
+    if tools.is_none() && !agent_permissions_deny_all_tools(agent) {
+        return Err("O catálogo não informa as ferramentas efetivas do Supervisor; turno bloqueado.".into());
+    }
+    let denied_tools = tools
+        .into_iter()
+        .flat_map(|tools| tools.keys())
+        .map(|name| (name.clone(), Value::Bool(false)))
+        .collect();
+    Ok((request_name, denied_tools))
+}
+
+async fn supervisor_tool_overrides(
+    base_url: &str,
+    version: &str,
+    directory: &str,
+    credentials: &BasicCredentials,
+) -> Result<(String, Map<String, Value>), String> {
+    if version != "2.2.5" {
+        return Err("A negação de ferramentas por turno do Supervisor ainda não foi validada nesta versão OpenCode.".into());
+    }
+    let mut url = local_url(base_url, "/api/agent")?;
+    append_location_query(&mut url, directory);
+    let agents: Value = get_json(url, Duration::from_secs(12), credentials).await?;
+    supervisor_agent_tool_policy(&agents, "plan", version)
 }
 
 #[cfg(test)]
@@ -814,6 +890,107 @@ fn image_generator(model: &Value, nvidia: &Value) -> Option<MirrorImageGenerator
 fn append_location_query(url: &mut url::Url, directory: &str) {
     url.query_pairs_mut()
         .append_pair("location[directory]", directory);
+}
+
+fn agent_permissions_deny_all_tools(agent: &Value) -> bool {
+    let Some(permissions) = agent["permissions"].as_array() else {
+        return false;
+    };
+    let mut has_global_deny = false;
+    for permission in permissions {
+        let effect = permission["effect"].as_str();
+        if permission["action"].as_str() == Some("*")
+            && permission["resource"].as_str() == Some("*")
+        {
+            has_global_deny = effect == Some("deny");
+        } else if has_global_deny && effect != Some("deny") {
+            return false;
+        }
+    }
+    has_global_deny
+}
+
+fn summarize_agent(agent: &Value, requested_id: &str, version: &str) -> Value {
+    let effective_tools = agent["tools"].as_object();
+    let tools = effective_tools
+        .map(|tools| {
+            let mut tools = tools
+                .iter()
+                .map(|(name, enabled)| {
+                    json!({
+                        "name": name,
+                        "enabled": enabled.as_bool(),
+                    })
+                })
+                .collect::<Vec<_>>();
+            tools.sort_by(|left, right| left["name"].as_str().cmp(&right["name"].as_str()));
+            tools
+        })
+        .unwrap_or_default();
+    let permissions = agent["permissions"].as_array();
+    let effective_permissions = permissions
+        .map(|rules| {
+            rules
+                .iter()
+                .filter_map(|rule| {
+                    let action = rule["action"].as_str()?;
+                    let resource = rule["resource"].as_str()?;
+                    let effect = rule["effect"].as_str()?;
+                    Some(json!({ "action": action, "resource": resource, "effect": effect }))
+                })
+                .collect::<Vec<_>>()
+        })
+        .unwrap_or_default();
+    let effective_permissions_complete = permissions
+        .is_some_and(|rules| effective_permissions.len() == rules.len());
+    let permissions_deny_all = agent_permissions_deny_all_tools(agent);
+    let tools_deny_all = effective_tools
+        .is_none_or(|tools| tools.values().all(|enabled| enabled.as_bool() == Some(false)));
+    json!({
+        "id": requested_id,
+        "requestName": agent_request_identifier(agent, version),
+        "mode": agent["mode"].as_str(),
+        "hidden": agent["hidden"].as_bool().unwrap_or(false),
+        "effectiveToolsProvided": effective_tools.is_some(),
+        "effectiveTools": tools,
+        "effectivePermissionsProvided": permissions.is_some(),
+        "effectivePermissions": effective_permissions,
+        "effectivePermissionsComplete": effective_permissions_complete,
+        "permissionsDenyAll": permissions_deny_all,
+        "effectiveDenyAllVerified": permissions_deny_all && tools_deny_all,
+    })
+}
+
+fn summarize_agent_catalog(response: &Value, version: &str) -> Result<Value, String> {
+    let agents = response
+        .as_array()
+        .or_else(|| response.get("data").and_then(Value::as_array))
+        .ok_or("O OpenCode não retornou um catálogo de agentes válido.")?;
+    let agent_ids = agents
+        .iter()
+        .filter_map(|agent| agent["id"].as_str().or_else(|| agent["name"].as_str()))
+        .collect::<Vec<_>>();
+    let executor = agents
+        .iter()
+        .find(|agent| agent_matches(agent, "build"))
+        .map(|agent| summarize_agent(agent, "build", version));
+    let supervisor = agents
+        .iter()
+        .find(|agent| agent_matches(agent, "plan"))
+        .map(|agent| summarize_agent(agent, "plan", version));
+    Ok(json!({ "agentIds": agent_ids, "executor": executor, "supervisor": supervisor }))
+}
+
+pub(super) async fn agent_catalog_summary(
+    base_url: &str,
+    version: &str,
+    directory: &str,
+    credentials: &BasicCredentials,
+) -> Result<Value, String> {
+    let mut url = local_url(base_url, "/api/agent")?;
+    append_location_query(&mut url, directory);
+    let response: Value = get_json(url, Duration::from_secs(12), credentials).await?;
+    summarize_agent_catalog(&response, version)
 }
 
 fn capability_object(value: &Value) -> Value {
@@ -1388,9 +1565,18 @@ pub(super) async fn send(
     } else if provider_id.is_some() || model_id.is_some() || variant.is_some() {
         return Err("A seleção de provedor/modelo está incompleta.".into());
     }
-    let agent = match agent_override {
-        Some(agent) => agent.to_string(),
-        None => development_agent(base_url, version, directory, credentials).await?,
+    let (agent, tool_overrides) = if agent_override
+        .is_some_and(|agent| agent.eq_ignore_ascii_case("plan"))
+    {
+        let (request_name, tools) =
+            supervisor_tool_overrides(base_url, version, directory, credentials).await?;
+        (request_name, Some(tools))
+    } else {
+        let agent = match agent_override {
+            Some(agent) => agent.to_string(),
+            None => development_agent(base_url, version, directory, credentials).await?,
+        };
+        (agent, None)
     };
     set_session_agent(base_url, &session_id, version, &agent, credentials).await?;
     let mut prompt_text = if forms_supported || version == "2.2.7" {
@@ -1496,9 +1682,9 @@ pub(super) async fn send(
         Some(&managed_prompt_payload(
             version,
             forms_supported,
-            &agent,
             &prompt_text,
             files,
+            tool_overrides,
         )),
         credentials,
         Duration::from_secs(20),
@@ -1598,18 +1784,21 @@ pub(super) async fn send(
 fn managed_prompt_payload(
     version: &str,
     forms_supported: bool,
-    agent: &str,
     text: &str,
     files: Vec<Value>,
+    tool_overrides: Option<Map<String, Value>>,
 ) -> Value {
     if version == "2.2.7" && forms_supported {
         json!({ "text": text, "files": files })
     } else {
+        let mut tools = json!({ "question": false }).as_object().cloned().unwrap_or_default();
+        if let Some(overrides) = tool_overrides {
+            tools.extend(overrides);
+        }
         json!({
-            "agent": agent,
             "text": text,
             "files": files,
-            "tools": { "question": false }
+            "tools": tools,
         })
     }
 }
@@ -2021,6 +2210,8 @@ pub(super) fn sessions(value: &Value) -> Result<Vec<Session>, String> {
             Ok(Session {
                 id: id.to_string(),
                 title: item["title"].as_str().unwrap_or("Conversa").to_string(),
+                agent: item["agent"].as_str().map(str::to_string),
+                permissions: item.get("permissions").cloned(),
                 active: None,
                 directory: Some(directory.to_string()),
                 time: item.get("time").cloned(),
@@ -2038,6 +2229,8 @@ pub(super) fn session(value: &Value) -> Result<Session, String> {
     Ok(Session {
         id: id.to_string(),
         title: item["title"].as_str().unwrap_or("Conversa").to_string(),
+        agent: item["agent"].as_str().map(str::to_string),
+        permissions: item.get("permissions").cloned(),
         active: item.get("active").and_then(Value::as_bool),
         directory: item["location"]["directory"].as_str().map(str::to_string),
         time: item.get("time").cloned(),
@@ -2521,9 +2714,10 @@ mod tests {
     use super::{
         accepted_prompt_event_payload, active_session_ids_from_response,
         assistant_response_for_user, cancel_oauth, create_session_with_title,
-        get_session_with_timeout, history, image_generator, managed_prompt_payload,
-        messages_for_directory, normalized_runtime_event, question_forms_supported,
+        deny_all_tools_for_agent, get_session_with_timeout, history, image_generator, managed_prompt_payload,
+        messages_for_directory, normalized_runtime_event, question_forms_supported, set_session_agent,
         qwen_diagnostic, select_development_agent, send, sessions, sort_image_generators,
+        summarize_agent_catalog, supervisor_agent_tool_policy,
         start_oauth,
     };
     use base64::Engine;
@@ -2538,18 +2732,174 @@ mod tests {
         let legacy = managed_prompt_payload(
             "2.2.5",
             false,
-            "build",
             "task; não use question",
             Vec::new(),
+            None,
         );
-        assert_eq!(legacy["agent"], "build");
+        assert!(legacy.get("agent").is_none());
         assert_eq!(legacy["tools"]["question"], false);
         assert!(legacy["text"].as_str().unwrap().contains("question"));
 
-        let forms = managed_prompt_payload("2.2.7", true, "build", "task", Vec::new());
+        let forms = managed_prompt_payload("2.2.7", true, "task", Vec::new(), None);
         assert!(forms.get("agent").is_none());
         assert!(forms.get("tools").is_none());
         assert_eq!(forms["text"], "task");
+    }
+
+    #[test]
+    fn supervisor_tool_deny_map_disables_every_effective_agent_tool() {
+        let agents = json!({"data":[{"id":"plan","name":"plan","mode":"primary","tools":{
+            "read":true,"glob":true,"grep":true,"edit":true,"write":true,"bash":true,"task":true
+        }}]});
+        let denied = deny_all_tools_for_agent(&agents, "plan", "2.2.5").expect("read effective plan tools");
+        assert_eq!(denied.len(), 7);
+        assert!(denied.values().all(|value| value.as_bool() == Some(false)));
+        let payload = managed_prompt_payload("2.2.5", false, "analyze only this report", Vec::new(), Some(denied));
+        assert_eq!(payload["tools"]["question"], false);
+        assert!(payload.get("agent").is_none());
+
+        for tool in ["read", "glob", "grep", "edit", "write", "bash", "task"] {
+            assert_eq!(payload["tools"][tool], false);
+        }
+        assert!(deny_all_tools_for_agent(&json!({"data":[{"name":"plan","mode":"primary"}]}), "plan", "2.2.5").is_err());
+        assert!(deny_all_tools_for_agent(&json!({"data":[{"name":"plan","mode":"subagent","tools":{"read":true}}]}), "plan", "2.2.5").is_err());
+    }
+
+    #[test]
+    fn supervisor_agent_tool_overrides_disable_every_tool_and_fail_closed_without_catalog() {
+        let agents = json!({"data":[{"id":"plan","name":"plan","mode":"primary","tools":{
+            "read":true,"glob":true,"grep":true,"edit":true,"write":true,"bash":true,"task":true
+        }}]});
+        let overrides = deny_all_tools_for_agent(&agents, "plan", "2.2.5").expect("derive full deny map from effective tools");
+        assert!(overrides.values().all(|value| value.as_bool() == Some(false)));
+        assert_eq!(overrides.len(), 7);
+        assert!(deny_all_tools_for_agent(&json!({"data":[{"name":"plan","mode":"primary"}]}), "plan", "2.2.5").is_err());
+        assert!(deny_all_tools_for_agent(&json!({"data":[{"name":"plan","mode":"subagent","tools":{"read":true}}]}), "plan", "2.2.5").is_err());
+
+        let payload = managed_prompt_payload("2.2.5", false, "review only this report", Vec::new(), Some(overrides));
+        assert_eq!(payload["tools"]["read"], false);
+        assert_eq!(payload["tools"]["edit"], false);
+        assert_eq!(payload["tools"]["bash"], false);
+        assert_eq!(payload["tools"]["question"], false);
+    }
+
+    #[test]
+    fn v225_supervisor_sends_stable_id_and_deny_all_tools() {
+        let actual_catalog = json!({"data":[{"id":"plan","name":"Plan","mode":"primary","tools":{
+            "read":true,"glob":true,"grep":true,"edit":true,"write":true,"bash":true,"task":true
+        }}]});
+        let (request_name, tools) = supervisor_agent_tool_policy(&actual_catalog, "plan", "2.2.5")
+            .expect("match v2.2.5 stable agent id");
+
+        assert_eq!(request_name, "plan");
+        assert_eq!(tools.len(), 7);
+        assert!(tools.values().all(|value| value.as_bool() == Some(false)));
+        let payload = managed_prompt_payload(
+            "2.2.5",
+            false,
+            "review only this report",
+            Vec::new(),
+            Some(tools),
+        );
+        assert!(payload.get("agent").is_none());
+        assert_eq!(payload["tools"]["read"], false);
+        assert_eq!(payload["tools"]["edit"], false);
+        assert_eq!(payload["tools"]["bash"], false);
+
+        let no_effective_tools = json!({"data":[{"id":"plan","name":"Plan","mode":"primary","tools":{}}]});
+        let (request_name, tools) = supervisor_agent_tool_policy(&no_effective_tools, "plan", "2.2.5")
+            .expect("an explicitly empty effective tools map confirms read-only isolation");
+        assert_eq!(request_name, "plan");
+        assert!(tools.is_empty());
+        let payload = managed_prompt_payload(
+            "2.2.5",
+            false,
+            "review only this report",
+            Vec::new(),
+            Some(tools),
+        );
+        assert!(payload.get("agent").is_none());
+        assert_eq!(payload["tools"], json!({"question": false}));
+
+        let permission_only_catalog = json!({"data":[{"id":"plan","name":"Plan","mode":"primary","permissions":[
+            {"action":"*","resource":"*","effect":"allow"},
+            {"action":"*","resource":"*","effect":"deny"}
+        ]}]});
+        let (request_name, tools) = supervisor_agent_tool_policy(&permission_only_catalog, "plan", "2.2.5")
+            .expect("effective wildcard deny proves this agent has no tools");
+        assert_eq!(request_name, "plan");
+        assert!(tools.is_empty());
+        let payload = managed_prompt_payload(
+            "2.2.5",
+            false,
+            "review only this report",
+            Vec::new(),
+            Some(tools),
+        );
+        assert!(payload.get("agent").is_none());
+        assert_eq!(payload["tools"], json!({"question": false}));
+
+        let later_allow = json!({"data":[{"id":"plan","name":"Plan","mode":"primary","permissions":[
+            {"action":"*","resource":"*","effect":"deny"},
+            {"action":"read","resource":"*","effect":"allow"}
+        ]}]});
+        assert!(supervisor_agent_tool_policy(&later_allow, "plan", "2.2.5").is_err());
+    }
+
+    #[test]
+    fn agent_catalog_summary_reports_effective_executor_and_deny_all_supervisor_metadata() {
+        let summary = summarize_agent_catalog(
+            &json!({"data":[
+                {"id":"build","name":"Build","mode":"primary","tools":{"read":true,"edit":true,"bash":true},"permissions":[{"action":"read","resource":"*","effect":"allow"},{"action":"edit","resource":"*","effect":"ask"}]},
+                {"id":"plan","name":"Plan","mode":"primary","hidden":false,"tools":{"read":false,"edit":false,"bash":false},"permissions":[{"action":"*","resource":"*","effect":"deny"}]}
+            ]}),
+            "2.2.5",
+        )
+        .expect("valid v2.2.5 catalog");
+
+        assert_eq!(summary["agentIds"], json!(["build", "plan"]));
+        assert_eq!(summary["executor"]["id"], "build");
+        assert_eq!(summary["executor"]["requestName"], "build");
+        assert_eq!(summary["executor"]["mode"], "primary");
+        assert_eq!(summary["executor"]["effectiveToolsProvided"], true);
+        assert_eq!(summary["executor"]["permissionsDenyAll"], false);
+        assert_eq!(summary["executor"]["effectiveTools"].as_array().unwrap().len(), 3);
+        assert!(summary["executor"]["effectiveTools"].as_array().unwrap().iter()
+            .any(|tool| tool["name"] == "bash" && tool["enabled"] == true));
+        assert_eq!(summary["executor"]["effectivePermissionsProvided"], true);
+        assert_eq!(summary["executor"]["effectivePermissionsComplete"], true);
+        assert_eq!(summary["executor"]["effectiveDenyAllVerified"], false);
+        assert_eq!(summary["executor"]["effectivePermissions"], json!([
+            {"action":"read","resource":"*","effect":"allow"},
+            {"action":"edit","resource":"*","effect":"ask"}
+        ]));
+        assert_eq!(summary["supervisor"]["id"], "plan");
+        assert_eq!(summary["supervisor"]["requestName"], "plan");
+        assert_eq!(summary["supervisor"]["mode"], "primary");
+        assert_eq!(summary["supervisor"]["hidden"], false);
+        assert_eq!(summary["supervisor"]["effectiveToolsProvided"], true);
+        assert_eq!(summary["supervisor"]["permissionsDenyAll"], true);
+        assert_eq!(summary["supervisor"]["effectiveDenyAllVerified"], true);
+        assert_eq!(summary["supervisor"]["effectiveTools"].as_array().unwrap().len(), 3);
+        assert!(summary["supervisor"]["effectiveTools"].as_array().unwrap().iter()
+            .all(|tool| tool["enabled"] == false));
+
+        let missing = summarize_agent_catalog(&json!([{"name":"build","mode":"primary"}]), "2.2.5")
+            .expect("catalog without plan is still diagnostic data");
+        assert!(missing["supervisor"].is_null());
+
+        let permission_only = summarize_agent_catalog(
+            &json!([{"id":"plan","name":"Plan","mode":"primary","permissions":[
+                {"action":"*","resource":"*","effect":"allow"},
+                {"action":"*","resource":"*","effect":"deny"}
+            ]}]),
+            "2.2.5",
+        )
+        .expect("catalog without effective tools remains inspectable");
+        assert_eq!(permission_only["supervisor"]["effectiveToolsProvided"], false);
+        assert_eq!(permission_only["supervisor"]["effectivePermissionsProvided"], true);
+        assert_eq!(permission_only["supervisor"]["effectivePermissionsComplete"], true);
+        assert_eq!(permission_only["supervisor"]["permissionsDenyAll"], true);
     }
 
     #[tokio::test]
@@ -2568,9 +2918,9 @@ mod tests {
     #[test]
     fn development_agent_prefers_primary_build_and_never_selects_read_only_subagents() {
         let agents = json!({"data":[
-            {"name":"plan","mode":"primary","tools":{"edit":false,"write":false,"bash":false}},
+            {"id":"plan","name":"Plan","mode":"primary","tools":{"edit":false,"write":false,"bash":false}},
             {"name":"review","mode":"subagent","tools":{"edit":false,"write":false,"bash":false}},
-            {"name":"build","mode":"primary","tools":{"edit":true,"write":true,"bash":true}}
+            {"id":"build","name":"Build","mode":"primary","tools":{"edit":true,"write":true,"bash":true}}
         ]});
         assert_eq!(
             select_development_agent(&agents, "2.2.5").expect("build primary"),
@@ -2647,12 +2997,229 @@ mod tests {
 
     #[test]
     fn v2_session_responses_normalize_without_losing_location() {
-        let response = json!({"data":[{"id":"ses_v2_fixture","title":"Projeto","location":{"directory":"C:/work/project"},"time":{"created":1},"outcome":"interrupted"}],"cursor":{}});
+        let response = json!({"data":[{"id":"ses_v2_fixture","title":"Projeto","agent":"plan","location":{"directory":"C:/work/project"},"time":{"created":1},"outcome":"interrupted"}],"cursor":{}});
         let sessions = sessions(&response).expect("valid v2 session response");
         assert_eq!(sessions.len(), 1);
         assert_eq!(sessions[0].id, "ses_v2_fixture");
+        assert_eq!(sessions[0].agent.as_deref(), Some("plan"));
         assert_eq!(sessions[0].directory.as_deref(), Some("C:/work/project"));
         assert_eq!(sessions[0].outcome.as_deref(), Some("interrupted"));
+    }
+
+    #[tokio::test]
+    async fn v225_switches_session_agent_and_confirms_effective_agent_before_prompt() {
+        let listener = TcpListener::bind("127.0.0.1:0").expect("bind session-agent fixture");
+        let address = listener.local_addr().expect("session-agent fixture address");
+        let server = thread::spawn(move || {
+            let (mut switch_stream, _) = listener.accept().expect("accept session agent switch");
+            let switch_request = read_request(&mut switch_stream);
+            assert!(switch_request.starts_with("POST /api/session/ses_supervisor_fixture/agent "));
+            let switch_body: serde_json::Value = serde_json::from_str(
+                switch_request.split_once("\r\n\r\n").unwrap().1,
+            ).expect("session agent switch body");
+            assert_eq!(switch_body, json!({"agent":"plan"}));
+            respond(&mut switch_stream, "204 No Content", "");
+
+            let (mut session_stream, _) = listener.accept().expect("confirm effective session agent");
+            let session_request = read_request(&mut session_stream);
+            assert!(session_request.starts_with("GET /api/session/ses_supervisor_fixture "));
+            respond(&mut session_stream, "200 OK", &json!({"data":{
+                "id":"ses_supervisor_fixture","title":"Supervisor","agent":"plan",
+                "location":{"directory":"C:/work/project"}
+            }}).to_string());
+        });
+        let credentials = super::super::BasicCredentials {
+            username: "fixture".into(),
+            password: "test-only".into(),
+        };
+
+        set_session_agent(
+            &format!("http://{address}"),
+            "ses_supervisor_fixture",
+            "2.2.5",
+            "plan",
+            &credentials,
+        ).await.expect("2.2.5 session.switchAgent route confirms plan");
+        server.join().expect("session agent switch fixture completed");
+    }
+
+    #[tokio::test]
+    async fn session_agent_switch_fails_before_prompt_if_effective_agent_does_not_match() {
+        let listener = TcpListener::bind("127.0.0.1:0").expect("bind mismatch fixture");
+        let address = listener.local_addr().expect("mismatch fixture address");
+        let server = thread::spawn(move || {
+            let (mut switch_stream, _) = listener.accept().expect("accept session agent switch");
+            let request = read_request(&mut switch_stream);
+            assert!(request.starts_with("POST /api/session/ses_supervisor_fixture/agent "));
+            respond(&mut switch_stream, "204 No Content", "");
+            let (mut session_stream, _) = listener.accept().expect("read effective session agent");
+            let request = read_request(&mut session_stream);
+            assert!(request.starts_with("GET /api/session/ses_supervisor_fixture "));
+            respond(&mut session_stream, "200 OK", &json!({"data":{
+                "id":"ses_supervisor_fixture","title":"Supervisor","agent":"build",
+                "location":{"directory":"C:/work/project"}
+            }}).to_string());
+        });
+        let credentials = super::super::BasicCredentials {
+            username: "fixture".into(),
+            password: "test-only".into(),
+        };
+
+        let error = set_session_agent(
+            &format!("http://{address}"),
+            "ses_supervisor_fixture",
+            "2.2.5",
+            "plan",
+            &credentials,
+        ).await.expect_err("mismatched effective agent blocks before prompt");
+        assert!(error.contains("não confirmou agent=plan"));
+        server.join().expect("mismatch fixture completed without a prompt route");
+    }
+
+    #[tokio::test]
+    async fn session_agent_switch_fails_closed_for_unvalidated_version() {
+        let credentials = super::super::BasicCredentials {
+            username: "fixture".into(),
+            password: "test-only".into(),
+        };
+        let error = set_session_agent(
+            "not-a-url", "ses_supervisor_fixture", "2.2.6", "plan", &credentials,
+        ).await.expect_err("unsupported session agent contract fails before network access");
+        assert!(error.contains("não foi validada nesta versão"));
+    }
+
+    #[tokio::test]
+    async fn session_agent_switch_rejects_session_permission_allow_overrides() {
+        let listener = TcpListener::bind("127.0.0.1:0").expect("bind session permission fixture");
+        let address = listener.local_addr().expect("session permission fixture address");
+        let server = thread::spawn(move || {
+            let (mut switch_stream, _) = listener.accept().expect("accept session agent switch");
+            let request = read_request(&mut switch_stream);
+            assert!(request.starts_with("POST /api/session/ses_supervisor_fixture/agent "));
+            respond(&mut switch_stream, "204 No Content", "");
+            let (mut session_stream, _) = listener.accept().expect("read effective session permissions");
+            let request = read_request(&mut session_stream);
+            assert!(request.starts_with("GET /api/session/ses_supervisor_fixture "));
+            respond(&mut session_stream, "200 OK", &json!({"data":{
+                "id":"ses_supervisor_fixture","title":"Supervisor","agent":"plan",
+                "permissions":[{"action":"*","resource":"*","effect":"allow"}],
+                "location":{"directory":"C:/work/project"}
+            }}).to_string());
+        });
+        let credentials = super::super::BasicCredentials {
+            username: "fixture".into(),
+            password: "test-only".into(),
+        };
+
+        let error = set_session_agent(
+            &format!("http://{address}"),
+            "ses_supervisor_fixture",
+            "2.2.5",
+            "plan",
+            &credentials,
+        ).await.expect_err("session-level allow override blocks Supervisor turn");
+        assert!(error.contains("podem ampliar o deny-all"));
+        server.join().expect("permission override fixture completed");
+    }
+
+    #[tokio::test]
+    async fn supervisor_send_switches_and_confirms_plan_before_prompt_with_deny_all() {
+        let listener = TcpListener::bind("127.0.0.1:0").expect("bind supervisor-send fixture");
+        let address = listener.local_addr().expect("supervisor-send fixture address");
+        let server = thread::spawn(move || {
+            let agent_catalog = json!({"data":[{"id":"plan","name":"Plan","mode":"primary",
+                "tools":{"read":true,"edit":true,"bash":true},
+                "permissions":[{"action":"*","resource":"*","effect":"deny"}]
+            }]});
+            let mut prompt_body = None;
+            for index in 0..7 {
+                let (mut stream, _) = listener.accept().expect("accept supervisor request");
+                let request = read_request(&mut stream);
+                match index {
+                    0 => {
+                        assert!(request.starts_with("GET /api/session/active "));
+                        respond(&mut stream, "200 OK", r#"{"data":{}}"#);
+                    }
+                    1 => {
+                        assert!(request.starts_with("GET /api/agent?location%5Bdirectory%5D="));
+                        respond(&mut stream, "200 OK", &agent_catalog.to_string());
+                    }
+                    2 => {
+                        assert!(request.starts_with("POST /api/session/ses_supervisor_fixture/agent "));
+                        let body: serde_json::Value = serde_json::from_str(
+                            request.split_once("\r\n\r\n").unwrap().1,
+                        ).expect("session.switchAgent payload");
+                        assert_eq!(body, json!({"agent":"plan"}));
+                        respond(&mut stream, "204 No Content", "");
+                    }
+                    3 => {
+                        assert!(request.starts_with("GET /api/session/ses_supervisor_fixture "));
+                        respond(&mut stream, "200 OK", &json!({"data":{
+                            "id":"ses_supervisor_fixture","title":"Supervisor","agent":"plan",
+                            "location":{"directory":"C:/work/project"}
+                        }}).to_string());
+                    }
+                    4 => {
+                        assert!(request.starts_with("POST /api/session/ses_supervisor_fixture/prompt "));
+                        let body: serde_json::Value = serde_json::from_str(
+                            request.split_once("\r\n\r\n").unwrap().1,
+                        ).expect("supervisor prompt payload");
+                        assert!(body.get("agent").is_none(), "session.switchAgent selects the agent before prompt submission");
+                        assert_eq!(body["tools"]["read"], false);
+                        assert_eq!(body["tools"]["edit"], false);
+                        assert_eq!(body["tools"]["bash"], false);
+                        assert_eq!(body["tools"]["question"], false);
+                        prompt_body = Some(body);
+                        respond(&mut stream, "200 OK", r#"{"data":{"id":"msg_user_plan"}}"#);
+                    }
+                    5 => {
+                        assert!(request.starts_with("POST /api/experimental/session/ses_supervisor_fixture/wait "));
+                        respond(&mut stream, "204 No Content", "");
+                    }
+                    _ => {
+                        assert!(request.starts_with("GET /api/session/ses_supervisor_fixture/message?"));
+                        respond(&mut stream, "200 OK", r#"{"data":[
+                            {"id":"msg_user_plan","type":"user","text":"Planeje.","files":[]},
+                            {"id":"msg_assistant_plan","type":"assistant","parentID":"msg_user_plan","agent":"plan","model":{"providerID":"openai","id":"gpt-6-luna"},"content":[{"type":"text","text":"{\"status\":\"clarifying\",\"response\":\"Plano validado.\"}"}]},
+                            {"id":"msg_idle_plan","type":"idle","outcome":"succeeded","requestIDs":["msg_user_plan"]}
+                        ],"cursor":{}}"#);
+                    }
+                }
+            }
+            prompt_body.expect("the prompt followed a verified session agent switch")
+        });
+        let credentials = super::super::BasicCredentials {
+            username: "fixture".into(),
+            password: "test-only".into(),
+        };
+
+        let response = super::send(
+            &format!("http://{address}"),
+            "2.2.5",
+            true,
+            false,
+            Some("plan"),
+            "C:/work/project",
+            Some("ses_supervisor_fixture"),
+            "Planeje.",
+            None,
+            None,
+            None,
+            &[],
+            &credentials,
+            None,
+            None,
+            None,
+            None,
+            None,
+            None,
+        ).await.expect("fixture response came from the selected and verified plan agent");
+
+        assert_eq!(response["info"]["agent"], "plan");
+        assert_eq!(response["parts"][0]["text"], "{\"status\":\"clarifying\",\"response\":\"Plano validado.\"}");
+        let payload = server.join().expect("supervisor fixture completed without inference");
+        assert!(payload.get("agent").is_none());
+        assert_eq!(payload["tools"]["read"], false);
     }
 
     #[tokio::test]
@@ -3122,7 +3689,7 @@ mod tests {
         let address = listener.local_addr().expect("fixture server address");
         let server = thread::spawn(move || {
             let mut requests = Vec::new();
-            for index in 0..5 {
+            for index in 0..7 {
                 let (mut stream, _) = listener.accept().expect("accept OpenCode request");
                 let request = read_request(&mut stream);
                 if index == 0 {
@@ -3136,17 +3703,23 @@ mod tests {
                         r#"{"data":[{"name":"plan","mode":"primary","tools":{"edit":false}},{"name":"build","mode":"primary","tools":{"edit":true,"write":true,"bash":true}},{"name":"research","mode":"subagent"}]}"#,
                     );
                 } else if index == 2 {
+                    assert!(request.starts_with("POST /api/session/ses_fixture/agent "));
+                    respond(&mut stream, "204 No Content", "");
+                } else if index == 3 {
+                    assert!(request.starts_with("GET /api/session/ses_fixture "));
+                    respond(&mut stream, "200 OK", r#"{"data":{"id":"ses_fixture","agent":"build"}}"#);
+                } else if index == 4 {
                     assert!(request.starts_with("POST /api/session/ses_fixture/prompt "));
                     assert!(request
                         .split_once("\r\n\r\n")
-                        .map(|(_, body)| body.contains("\"agent\":\"build\""))
+                        .map(|(_, body)| !body.contains("\"agent\""))
                         .unwrap_or(false));
                     respond(
                         &mut stream,
                         "200 OK",
                         r#"{"data":{"id":"msg_user_fixture"}}"#,
                     );
-                } else if index == 3 {
+                } else if index == 5 {
                     assert!(request.starts_with("POST /api/experimental/session/ses_fixture/wait "));
                     std::fs::write(
                         server_project.join("tracked-preexisting.ts"),
@@ -3162,7 +3735,7 @@ mod tests {
                     respond(
                         &mut stream,
                         "200 OK",
-                        r#"{"data":[{"id":"msg_user_fixture","type":"user","text":"continue","files":[]},{"id":"msg_assistant_fixture","type":"assistant","content":[{"type":"text","text":"continuação recebida"}]}],"cursor":{}}"#,
+                        r#"{"data":[{"id":"msg_user_fixture","type":"user","text":"continue","files":[]},{"id":"msg_assistant_fixture","type":"assistant","parentID":"msg_user_fixture","content":[{"type":"text","text":"continuação recebida"}]},{"id":"msg_idle_fixture","type":"idle","outcome":"succeeded","requestIDs":["msg_user_fixture"]}],"cursor":{}}"#,
                     );
                 }
                 requests.push(request);
@@ -3311,7 +3884,7 @@ mod tests {
         let server = thread::spawn(move || {
             let mut captured_prompt = None;
             let model_catalog = r#"{"data":[{"id":"vision-test-model","providerID":"test-provider","name":"Vision Test","type":"chat","enabled":true,"capabilities":{"input":{"text":true,"image":true},"output":{"text":true}},"variants":[],"cost":{"input":0,"output":0}}]}"#;
-            for index in 0..11 {
+            for index in 0..13 {
                 let (mut stream, _) = listener.accept().expect("accept local OpenCode request");
                 let request = read_request(&mut stream);
                 if index == 0 {
@@ -3367,6 +3940,19 @@ mod tests {
                         r#"{"data":[{"name":"build","mode":"primary","tools":{"edit":true,"write":true,"bash":true}}]}"#,
                     );
                 } else if index == 8 {
+                    assert!(request.starts_with("POST /api/session/ses_wire_fixture/agent "));
+                    let body: serde_json::Value = serde_json::from_str(
+                        request.split_once("\r\n\r\n").unwrap().1,
+                    ).expect("session.switchAgent payload");
+                    assert_eq!(body["agent"], "build");
+                    respond(&mut stream, "204 No Content", "");
+                } else if index == 9 {
+                    assert!(request.starts_with("GET /api/session/ses_wire_fixture "));
+                    respond(&mut stream, "200 OK", &json!({"data":{
+                        "id":"ses_wire_fixture","title":"Conversa Normandy Desktop","agent":"build",
+                        "location":{"directory":project_directory}
+                    }}).to_string());
+                } else if index == 10 {
                     assert!(request.starts_with("POST /api/session/ses_wire_fixture/prompt "));
                     captured_prompt = Some(request);
                     respond(
@@ -3374,7 +3960,7 @@ mod tests {
                         "200 OK",
                         r#"{"data":{"id":"msg_user_visual_wire"}}"#,
                     );
-                } else if index == 9 {
+                } else if index == 11 {
                     assert!(request
                         .starts_with("POST /api/experimental/session/ses_wire_fixture/wait "));
                     respond(&mut stream, "204 No Content", "");
@@ -3383,7 +3969,7 @@ mod tests {
                     respond(
                         &mut stream,
                         "200 OK",
-                        r#"{"data":[{"id":"msg_user_visual_wire","type":"user","text":"Qwen report","files":[]},{"id":"msg_assistant_visual_wire","type":"assistant","parentID":"msg_user_visual_wire","content":[{"type":"text","text":"Usei a análise visual visual-wire-test e confirmei o cartão azul."}]}],"cursor":{}}"#,
+                        r#"{"data":[{"id":"msg_user_visual_wire","type":"user","text":"Qwen report","files":[]},{"id":"msg_assistant_visual_wire","type":"assistant","parentID":"msg_user_visual_wire","content":[{"type":"text","text":"Usei a análise visual visual-wire-test e confirmei o cartão azul."}]},{"id":"msg_idle_visual_wire","type":"idle","outcome":"succeeded","requestIDs":["msg_user_visual_wire"]}],"cursor":{}}"#,
                     );
                 }
             }
@@ -3438,7 +4024,7 @@ mod tests {
             .expect("prompt HTTP body");
         let payload: serde_json::Value =
             serde_json::from_str(body).expect("valid OpenCode prompt JSON");
-        assert_eq!(payload["agent"], "build");
+        assert!(payload.get("agent").is_none());
         assert_eq!(payload["tools"]["question"], false);
         assert!(payload["text"]
             .as_str()
@@ -3587,7 +4173,7 @@ mod tests {
         let listener = TcpListener::bind("127.0.0.1:0").expect("bind local fixture server");
         let address = listener.local_addr().expect("fixture server address");
         let server = thread::spawn(move || {
-            for index in 0..6 {
+            for index in 0..8 {
                 let (mut stream, _) = listener.accept().expect("accept request");
                 let request = read_request(&mut stream);
                 match index {
@@ -3604,6 +4190,14 @@ mod tests {
                         );
                     }
                     2 => {
+                        assert!(request.starts_with("POST /api/session/ses_fixture/agent "));
+                        respond(&mut stream, "204 No Content", "");
+                    }
+                    3 => {
+                        assert!(request.starts_with("GET /api/session/ses_fixture "));
+                        respond(&mut stream, "200 OK", r#"{"data":{"id":"ses_fixture","agent":"build"}}"#);
+                    }
+                    4 => {
                         assert!(request.starts_with("POST /api/session/ses_fixture/prompt "));
                         respond(
                             &mut stream,
@@ -3611,7 +4205,7 @@ mod tests {
                             r#"{"data":{"id":"msg_interrupted"}}"#,
                         );
                     }
-                    3 => {
+                    5 => {
                         assert!(
                             request.starts_with("POST /api/experimental/session/ses_fixture/wait ")
                         );
@@ -3619,7 +4213,7 @@ mod tests {
                             .expect("write partial change");
                         respond(&mut stream, "500 Internal Server Error", "{}");
                     }
-                    4 => {
+                    6 => {
                         assert!(request.starts_with("GET /api/session/active "));
                         respond(&mut stream, "200 OK", r#"{"data":{}}"#);
                     }
@@ -3628,7 +4222,7 @@ mod tests {
                         respond(
                             &mut stream,
                             "200 OK",
-                            r#"{"data":[{"id":"msg_interrupted","type":"user","text":"interrupted prompt","files":[]},{"id":"msg_assistant_interrupted","type":"assistant","parentID":"msg_interrupted","content":[{"type":"text","text":"Resposta preservada pelo histórico oficial."}]}],"cursor":{}}"#,
+                            r#"{"data":[{"id":"msg_interrupted","type":"user","text":"interrupted prompt","files":[]},{"id":"msg_assistant_interrupted","type":"assistant","parentID":"msg_interrupted","content":[{"type":"text","text":"Resposta preservada pelo histórico oficial."}]},{"id":"msg_idle_interrupted","type":"idle","outcome":"succeeded","requestIDs":["msg_interrupted"]}],"cursor":{}}"#,
                         );
                     }
                 }
@@ -3701,7 +4295,7 @@ mod tests {
         let listener = TcpListener::bind("127.0.0.1:0").expect("bind local fixture server");
         let address = listener.local_addr().expect("fixture server address");
         let server = thread::spawn(move || {
-            for index in 0..5 {
+            for index in 0..7 {
                 let (mut stream, _) = listener.accept().expect("accept request");
                 let request = read_request(&mut stream);
                 match index {
@@ -3718,10 +4312,18 @@ mod tests {
                         );
                     }
                     2 => {
+                        assert!(request.starts_with("POST /api/session/ses_fixture/agent "));
+                        respond(&mut stream, "204 No Content", "");
+                    }
+                    3 => {
+                        assert!(request.starts_with("GET /api/session/ses_fixture "));
+                        respond(&mut stream, "200 OK", r#"{"data":{"id":"ses_fixture","agent":"build"}}"#);
+                    }
+                    4 => {
                         assert!(request.starts_with("POST /api/session/ses_fixture/prompt "));
                         respond(&mut stream, "200 OK", r#"{"data":{"id":"msg_active"}}"#);
                     }
-                    3 => {
+                    5 => {
                         assert!(
                             request.starts_with("POST /api/experimental/session/ses_fixture/wait ")
                         );

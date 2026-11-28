@@ -11,6 +11,300 @@ const MAX_REQUEST_RECORDS: usize = 16;
 const REQUEST_RECORD_TTL: Duration = Duration::from_secs(10 * 60);
 const MAX_MOBILE_MESSAGES_PER_MINUTE: usize = 60;
 const MOBILE_MESSAGE_RATE_WINDOW: Duration = Duration::from_secs(60);
+const MAX_MOBILE_CATALOG_TARGETS: usize = 2_000;
+const ORCHESTRATOR_APPROVAL_TTL: Duration = Duration::from_secs(30 * 60);
+const MAX_APPROVAL_SUMMARY_BYTES: usize = 8 * 1024;
+
+#[derive(Clone, Copy, Debug, Deserialize, Serialize, PartialEq, Eq)]
+#[serde(rename_all = "camelCase")]
+pub(crate) enum OrchestratorApprovalKind {
+    StageReview,
+    CallLimit,
+}
+
+#[derive(Clone, Copy, Debug, Deserialize, Serialize, PartialEq, Eq)]
+#[serde(rename_all = "camelCase")]
+pub(crate) enum OrchestratorApprovalAction {
+    Approve,
+    Revise,
+    Pause,
+    Continue,
+}
+
+#[derive(Clone, Debug, Deserialize, Serialize, PartialEq, Eq)]
+#[serde(rename_all = "camelCase", deny_unknown_fields)]
+pub(crate) struct OrchestratorApprovalCard {
+    pub approval_id: String,
+    pub run_id: String,
+    pub stage_id: String,
+    pub stage_title: String,
+    pub kind: OrchestratorApprovalKind,
+    pub summary: String,
+    pub calls_used: u8,
+    pub elapsed_ms: u64,
+}
+
+#[derive(Clone, Debug, Deserialize, Serialize, PartialEq, Eq)]
+#[serde(rename_all = "camelCase", deny_unknown_fields)]
+pub(crate) struct OrchestratorApprovalResponse {
+    pub approval_id: String,
+    pub action: OrchestratorApprovalAction,
+    pub instruction: Option<String>,
+}
+
+#[derive(Clone, Debug, Deserialize, Serialize, PartialEq, Eq)]
+#[serde(rename_all = "camelCase")]
+pub(crate) struct OrchestratorApprovalDecision {
+    pub approval_id: String,
+    pub run_id: String,
+    pub stage_id: String,
+    pub action: OrchestratorApprovalAction,
+    pub instruction: Option<String>,
+}
+
+struct PendingOrchestratorApproval {
+    card: OrchestratorApprovalCard,
+    decision: Option<OrchestratorApprovalDecision>,
+    created_at: Instant,
+}
+
+#[derive(Default)]
+pub(super) struct OrchestratorApprovalStore {
+    pending: Option<PendingOrchestratorApproval>,
+}
+
+impl OrchestratorApprovalStore {
+    pub(super) fn clear(&mut self) {
+        self.pending = None;
+    }
+
+    pub(super) fn publish(&mut self, card: OrchestratorApprovalCard) -> Result<bool, String> {
+        self.prune();
+        if !valid_request_id(&card.approval_id) || !valid_request_id(&card.run_id)
+            || !valid_stage_id(&card.stage_id) || !valid_label(&card.stage_title)
+            || card.summary.trim().is_empty() || card.summary.len() > MAX_APPROVAL_SUMMARY_BYTES
+            || card.summary.chars().any(|character| character.is_control() && !matches!(character, '\n' | '\t'))
+            || card.calls_used > 100
+        {
+            return Err("O cartão de aprovação do Orchestrator não passou na validação.".into());
+        }
+        if let Some(pending) = self.pending.as_ref() {
+            if pending.decision.is_none() && pending.card == card {
+                return Ok(false);
+            }
+            return Err("Já existe uma solicitação ou decisão móvel pendente para o Orchestrator.".into());
+        }
+        self.pending = Some(PendingOrchestratorApproval { card, decision: None, created_at: Instant::now() });
+        Ok(true)
+    }
+
+    pub(super) fn current(&mut self) -> Option<OrchestratorApprovalCard> {
+        self.prune();
+        self.pending.as_ref().filter(|pending| pending.decision.is_none()).map(|pending| pending.card.clone())
+    }
+
+    pub(super) fn respond(&mut self, response: OrchestratorApprovalResponse) -> Result<(), String> {
+        self.prune();
+        let pending = self.pending.as_mut().ok_or("Não há uma aprovação pendente.")?;
+        if pending.decision.is_some() || pending.card.approval_id != response.approval_id {
+            return Err("A aprovação expirou ou já foi respondida.".into());
+        }
+        let action_allowed = match pending.card.kind {
+            OrchestratorApprovalKind::StageReview => matches!(response.action,
+                OrchestratorApprovalAction::Approve | OrchestratorApprovalAction::Revise | OrchestratorApprovalAction::Pause),
+            OrchestratorApprovalKind::CallLimit => matches!(response.action,
+                OrchestratorApprovalAction::Continue | OrchestratorApprovalAction::Revise | OrchestratorApprovalAction::Pause),
+        };
+        let instruction = response.instruction.map(|value| value.trim().to_string()).filter(|value| !value.is_empty());
+        if !action_allowed || (response.action == OrchestratorApprovalAction::Revise
+            && pending.card.kind == OrchestratorApprovalKind::StageReview && instruction.is_none())
+            || instruction.as_ref().is_some_and(|value| value.len() > 2_000 || value.chars().any(char::is_control))
+        {
+            return Err("A resposta móvel não é válida para esta aprovação.".into());
+        }
+        pending.decision = Some(OrchestratorApprovalDecision {
+            approval_id: response.approval_id,
+            run_id: pending.card.run_id.clone(),
+            stage_id: pending.card.stage_id.clone(),
+            action: response.action,
+            instruction,
+        });
+        Ok(())
+    }
+
+    pub(super) fn take_decision(&mut self, approval_id: &str, run_id: &str, stage_id: &str) -> Option<OrchestratorApprovalDecision> {
+        self.prune();
+        let pending = self.pending.as_ref()?;
+        if pending.card.approval_id != approval_id || pending.card.run_id != run_id || pending.card.stage_id != stage_id {
+            return None;
+        }
+        let decision = pending.decision.clone()?;
+        self.pending = None;
+        Some(decision)
+    }
+
+    pub(super) fn cancel(&mut self, approval_id: &str, run_id: &str, stage_id: &str) -> bool {
+        self.prune();
+        if self.pending.as_ref().is_some_and(|pending| pending.card.approval_id == approval_id
+            && pending.card.run_id == run_id && pending.card.stage_id == stage_id) {
+            self.pending = None;
+            true
+        } else {
+            false
+        }
+    }
+
+    fn prune(&mut self) {
+        if self.pending.as_ref().is_some_and(|pending| pending.created_at.elapsed() > ORCHESTRATOR_APPROVAL_TTL) {
+            self.pending = None;
+        }
+    }
+}
+
+fn valid_stage_id(value: &str) -> bool {
+    !value.is_empty() && value.len() <= 64
+        && value.bytes().all(|byte| byte.is_ascii_alphanumeric() || byte == b'_' || byte == b'-')
+}
+
+#[derive(Clone, Debug, Deserialize, Serialize, PartialEq, Eq)]
+#[serde(rename_all = "camelCase", deny_unknown_fields)]
+pub(crate) struct MobileCatalogTarget {
+    pub instance: String,
+    pub project_id: Option<String>,
+    pub worktree_id: Option<String>,
+    pub session_id: String,
+    pub project_label: String,
+    pub worktree_label: Option<String>,
+    pub session_title: String,
+    pub model_provider_id: Option<String>,
+    pub model_id: Option<String>,
+    pub model_variant: Option<String>,
+    pub model_label: Option<String>,
+    pub directory: String,
+    pub provider_ready: bool,
+}
+
+#[derive(Clone, Debug, Serialize, PartialEq, Eq)]
+#[serde(rename_all = "camelCase")]
+pub(crate) struct MobileCatalogEntry {
+    pub project_id: String,
+    pub worktree_id: String,
+    pub session_id: String,
+    pub project_label: String,
+    pub worktree_label: Option<String>,
+    pub session_title: String,
+    pub model_label: Option<String>,
+}
+
+#[derive(Deserialize)]
+#[serde(rename_all = "camelCase", deny_unknown_fields)]
+pub(super) struct MobileSelectionPayload {
+    pub project_id: String,
+    pub worktree_id: String,
+    pub session_id: String,
+}
+
+impl MobileCatalogTarget {
+    pub(super) fn validate(&self) -> Result<(), String> {
+        if self.instance != "project"
+            || self.project_id.as_deref().is_none_or(|id| !valid_identifier(id))
+            || self.worktree_id.as_deref().is_none_or(|id| !valid_identifier(id))
+            || !valid_identifier(&self.session_id)
+            || !valid_label(&self.project_label)
+            || !valid_optional_label(self.worktree_label.as_deref())
+            || !valid_label(&self.session_title)
+            || !valid_optional_model(self.model_provider_id.as_deref())
+            || !valid_optional_model(self.model_id.as_deref())
+            || !valid_optional_model(self.model_variant.as_deref())
+            || !valid_optional_label(self.model_label.as_deref())
+            || self.directory.trim().is_empty()
+            || self.directory.len() > 32 * 1024
+            || self.directory.chars().any(char::is_control)
+        {
+            return Err("O catálogo móvel contém um destino inválido.".into());
+        }
+        Ok(())
+    }
+
+    pub(super) fn public_snapshot(&self, revision: u64) -> MobileConversationContextSnapshot {
+        let has_model = self.model_provider_id.is_some() && self.model_id.is_some();
+        let can_submit = self.provider_ready && has_model;
+        MobileConversationContextSnapshot {
+            context_revision: revision,
+            directory: self.directory.clone(),
+            instance: self.instance.clone(),
+            project_id: self.project_id.clone(),
+            worktree_id: self.worktree_id.clone(),
+            session_id: Some(self.session_id.clone()),
+            project_label: self.project_label.clone(),
+            worktree_label: self.worktree_label.clone(),
+            session_title: Some(self.session_title.clone()),
+            model_provider_id: self.model_provider_id.clone(),
+            model_id: self.model_id.clone(),
+            model_variant: self.model_variant.clone(),
+            model_label: self.model_label.clone(),
+            can_submit,
+            blocked_reason: (!can_submit).then(|| "Selecione um modelo explicitamente disponível no Desktop.".into()),
+        }
+    }
+}
+
+#[derive(Default)]
+pub(super) struct MobileCatalogStore {
+    revision: u64,
+    targets: Vec<MobileCatalogTarget>,
+    selections: HashMap<String, (u64, String, String, String)>,
+}
+
+impl MobileCatalogStore {
+    pub(super) fn replace(&mut self, targets: Vec<MobileCatalogTarget>) -> Result<u64, String> {
+        if targets.len() > MAX_MOBILE_CATALOG_TARGETS {
+            return Err("O catálogo móvel excede o limite permitido.".into());
+        }
+        for target in &targets { target.validate()?; }
+        let mut seen = std::collections::HashSet::new();
+        if targets.iter().any(|target| !seen.insert((target.project_id.clone(), target.worktree_id.clone(), target.session_id.clone()))) {
+            return Err("O catálogo móvel contém destinos duplicados.".into());
+        }
+        if self.targets != targets {
+            self.revision = self.revision.checked_add(1).ok_or("A revisão do catálogo excedeu o limite local.")?;
+            self.targets = targets;
+        }
+        Ok(self.revision)
+    }
+
+    pub(super) fn public_targets(&self) -> Vec<MobileCatalogEntry> {
+        self.targets.iter().map(|target| MobileCatalogEntry {
+            project_id: target.project_id.clone().unwrap_or_default(),
+            worktree_id: target.worktree_id.clone().unwrap_or_default(),
+            session_id: target.session_id.clone(), project_label: target.project_label.clone(),
+            worktree_label: target.worktree_label.clone(), session_title: target.session_title.clone(),
+            model_label: target.model_label.clone(),
+        }).collect()
+    }
+
+    pub(super) fn select(&mut self, device_id: &str, project_id: &str, worktree_id: &str, session_id: &str) -> Result<MobileConversationContextSnapshot, String> {
+        let target = self.resolve(project_id, worktree_id, session_id).cloned().ok_or("O projeto, worktree ou sessão não existe mais no catálogo validado.")?;
+        let ids = (project_id.to_string(), worktree_id.to_string(), session_id.to_string());
+        let current = self.selections.get(device_id);
+        if current.is_none_or(|(_, project, worktree, session)| (project, worktree, session) != (&ids.0, &ids.1, &ids.2)) {
+            self.revision = self.revision.checked_add(1).ok_or("A revisão do destino móvel excedeu o limite local.")?;
+            self.selections.insert(device_id.to_string(), (self.revision, ids.0, ids.1, ids.2));
+        }
+        let revision = self.selections.get(device_id).map(|selection| selection.0).unwrap_or(self.revision);
+        Ok(target.public_snapshot(revision))
+    }
+
+    pub(super) fn selected(&self, device_id: &str) -> Option<(&MobileCatalogTarget, u64)> {
+        let (revision, project, worktree, session) = self.selections.get(device_id)?;
+        Some((self.resolve(project, worktree, session)?, *revision))
+    }
+
+    pub(super) fn resolve(&self, project_id: &str, worktree_id: &str, session_id: &str) -> Option<&MobileCatalogTarget> {
+        self.targets.iter().find(|target| target.project_id.as_deref() == Some(project_id)
+            && target.worktree_id.as_deref() == Some(worktree_id) && target.session_id == session_id)
+    }
+}
 
 #[derive(Clone, Debug, Deserialize, PartialEq, Eq)]
 #[serde(rename_all = "camelCase", deny_unknown_fields)]
@@ -79,6 +373,8 @@ impl MobileConversationContextInput {
 #[serde(rename_all = "camelCase")]
 pub(crate) struct MobileConversationContextSnapshot {
     pub context_revision: u64,
+    #[serde(skip_serializing)]
+    pub directory: String,
     pub instance: String,
     pub project_id: Option<String>,
     pub worktree_id: Option<String>,
@@ -144,6 +440,7 @@ impl MobileContextStore {
         };
         Some(MobileConversationContextSnapshot {
             context_revision: self.revision,
+            directory: input.directory.clone(),
             instance: input.instance.clone(),
             project_id: input.project_id.clone(),
             worktree_id: input.worktree_id.clone(),
@@ -290,6 +587,7 @@ pub(crate) struct MobileMessageDispatch {
     pub context_revision: u64,
     pub text: String,
     pub target: MobileConversationContextSnapshot,
+    pub directory: String,
 }
 
 impl Drop for MobileMessageDispatch {
@@ -445,6 +743,7 @@ impl MobileRequestStore {
             context_revision: record.context_revision,
             text,
             target: record.target.clone(),
+            directory: record.target.directory.clone(),
         })
     }
 
@@ -672,6 +971,7 @@ mod tests {
     fn ready_context(revision: u64) -> MobileConversationContextSnapshot {
         MobileConversationContextSnapshot {
             context_revision: revision,
+            directory: "C:\\Projects\\mobile-test".into(),
             instance: "project".into(),
             project_id: Some("11111111-1111-4111-8111-111111111111".into()),
             worktree_id: Some("22222222-2222-4222-8222-222222222222".into()),
@@ -694,6 +994,60 @@ mod tests {
             context_revision: revision,
             text: text.into(),
         }
+    }
+
+    fn approval_card(kind: OrchestratorApprovalKind) -> OrchestratorApprovalCard {
+        OrchestratorApprovalCard {
+            approval_id: "b3df25a0-fc30-4f77-a9ad-a19629f0cae2".into(),
+            run_id: "a3df25a0-fc30-4f77-a9ad-a19629f0cae1".into(),
+            stage_id: "stage_1".into(),
+            stage_title: "Implementação inicial".into(),
+            kind,
+            summary: "Progresso e relatório de teste fixture.".into(),
+            calls_used: 5,
+            elapsed_ms: 1_200_000,
+        }
+    }
+
+    #[test]
+    fn orchestrator_approval_is_correlated_single_use_and_action_scoped() {
+        let mut store = OrchestratorApprovalStore::default();
+        let card = approval_card(OrchestratorApprovalKind::StageReview);
+        assert!(store.publish(card.clone()).expect("publish stage approval"));
+        assert!(!store.publish(card.clone()).expect("duplicate publish is idempotent"));
+        assert_eq!(store.current().unwrap().stage_id, "stage_1");
+        assert!(store.respond(OrchestratorApprovalResponse {
+            approval_id: "b3df25a0-fc30-4f77-a9ad-a19629f0cae2".into(),
+            action: OrchestratorApprovalAction::Continue,
+            instruction: None,
+        }).is_err(), "continue is not an action on a completed stage");
+        store.respond(OrchestratorApprovalResponse {
+            approval_id: "b3df25a0-fc30-4f77-a9ad-a19629f0cae2".into(),
+            action: OrchestratorApprovalAction::Approve,
+            instruction: None,
+        }).expect("approve exact stage");
+        assert!(store.publish(card).is_err(), "a response not yet consumed must not be overwritten by duplicate publication");
+        assert!(store.take_decision("b3df25a0-fc30-4f77-a9ad-a19629f0cae2", "a3df25a0-fc30-4f77-a9ad-a19629f0cae9", "stage_1").is_none(),
+            "reusing a stage ID in another RunId must not retrieve this approval");
+        assert!(store.take_decision("b3df25a0-fc30-4f77-a9ad-a19629f0cae2", "a3df25a0-fc30-4f77-a9ad-a19629f0cae1", "stage_other").is_none());
+        assert_eq!(store.take_decision("b3df25a0-fc30-4f77-a9ad-a19629f0cae2", "a3df25a0-fc30-4f77-a9ad-a19629f0cae1", "stage_1").unwrap().action, OrchestratorApprovalAction::Approve);
+        assert!(store.current().is_none());
+    }
+
+    #[test]
+    fn orchestrator_call_limit_requires_explicit_continue_and_revision_text() {
+        let mut store = OrchestratorApprovalStore::default();
+        store.publish(approval_card(OrchestratorApprovalKind::CallLimit)).expect("publish call limit");
+        let approval_id = "b3df25a0-fc30-4f77-a9ad-a19629f0cae2";
+        assert!(store.respond(OrchestratorApprovalResponse { approval_id: approval_id.into(), action: OrchestratorApprovalAction::Approve, instruction: None }).is_err());
+        store.respond(OrchestratorApprovalResponse { approval_id: approval_id.into(), action: OrchestratorApprovalAction::Revise, instruction: None }).expect("manual review is valid without an instruction at call limit");
+        assert_eq!(store.take_decision(approval_id, "a3df25a0-fc30-4f77-a9ad-a19629f0cae1", "stage_1").unwrap().action, OrchestratorApprovalAction::Revise);
+        let mut next_card = approval_card(OrchestratorApprovalKind::CallLimit);
+        next_card.approval_id = "03df25a0-fc30-4f77-a9ad-a19629f0cae7".into();
+        store.publish(next_card).expect("reissue call limit for continue test");
+        let next_approval_id = "03df25a0-fc30-4f77-a9ad-a19629f0cae7";
+        store.respond(OrchestratorApprovalResponse { approval_id: next_approval_id.into(), action: OrchestratorApprovalAction::Continue, instruction: None }).expect("explicitly extend by the existing policy");
+        assert_eq!(store.take_decision(next_approval_id, "a3df25a0-fc30-4f77-a9ad-a19629f0cae1", "stage_1").unwrap().action, OrchestratorApprovalAction::Continue);
     }
 
     #[test]

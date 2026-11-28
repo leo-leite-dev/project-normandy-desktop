@@ -16,7 +16,8 @@
 - O workspace padrão é este repositório. Quando o usuário identificar ou autorizar explicitamente um projeto ou worktree dentro de `C:\Users\Sille\Desktop\Projetos\`, trabalhe diretamente nesse alvo sem exigir troca de workspace. Essa autorização vale somente para o projeto/worktree e as operações indicadas; não autoriza projetos vizinhos ou outras worktrees.
 - Antes de operar em um alvo externo, normalize o caminho, identifique sua raiz e worktree ativa, leia o `AGENTS.md` da raiz e todos os `AGENTS.md` ancestrais e das subpastas que serão alteradas. Respeite as instruções do projeto alvo. Não edite esses arquivos de instrução sem autorização explícita.
 - Use caminhos absolutos do alvo e confirme que cada destino continua dentro da raiz autorizada. Não use `..`, links simbólicos ou caminhos indiretos para acessar outra pasta/projeto.
-- As permissões locais do OpenCode autorizam acesso externo sob `C:\Users\Sille\Desktop\Projetos\` e, como exceção única, em `D:\Projetos\Games\Gta Cassino\openrp-original` e seus descendentes. A exceção não inclui `D:\Projetos\Games`, `Gta Cassino` nem projetos vizinhos, e não significa autorização para modificar todos os projetos acessíveis.
+- O escopo externo habitual do OpenCode abrange `C:\Users\Sille\Desktop\Projetos\` e a exceção específica `D:\Projetos\Games\Gta Cassino\openrp-original` e seus descendentes. Esta última não inclui `D:\Projetos\Games`, `Gta Cassino` nem projetos vizinhos, e não autoriza modificar outros projetos.
+- Esta exceção é uma **autorização de escopo do projeto, não uma alteração técnica das permissões do OpenCode**. Se o mecanismo efetivo de permissões continuar bloqueando o caminho `D:`, parar e solicitar ajuste explícito da configuração, sem contornar o bloqueio.
 - Não faça **commit, push, publicação, deploy, envio à Microsoft Store, criação/instalação de releases, MSIX ou NSIS** sem autorização explícita para a operação correspondente.
 - A autorização para implementar e testar localmente **não** autoriza lançamento, migração, alteração de credenciais ou consumo de inferência paga.
 - Preserve dados, sessões, históricos, projetos vinculados, configurações e mecanismos de autenticação existentes. Nunca apague ou reinicialize dados para “resolver” um bug sem autorização específica.
@@ -98,7 +99,7 @@
 
 - Garanta tratamento de falhas de rede local, perda do servidor, timeout, reconexão com backoff, cancelamento e recuperação de estado.
 - Evite condições de corrida, operações duplicadas, vazamentos de listeners/processos e eventos associados à sessão incorreta.
-- Preserve compatibilidade de dados existentes. Qualquer migração deve ter backup/rollback e validação explícita antes de afetar perfis reais.
+- Preserve compatibilidade de dados existentes. Antes de afetar perfis reais, defina validação e estratégia de recuperação compatíveis com a autorização do usuário; não crie backups quando o usuário os proibir explicitamente.
 - Minimize persistência e retenção de dados sensíveis; não crie histórico paralelo se o OpenCode já fornecer histórico confiável.
 - Mantenha comportamento previsível no Windows; não dependa de pressupostos exclusivos de Linux/macOS.
 - Se surgir suporte a novas plataformas, projete a compatibilidade sem comprometer o ambiente Windows já funcional.

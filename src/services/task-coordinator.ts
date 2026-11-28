@@ -1,8 +1,7 @@
 import { invoke } from '@tauri-apps/api/core';
 import type { OpenCodeRuntimeEvent } from '../types';
-import { workspaceContextKey, workspaceStateStore, type OperationReference, type WorkspaceContext } from './workspace-state';
+import { workspaceContextKey, workspaceStateStore, type OperationReference, type OrchestratorOperationContext, type WorkspaceContext } from './workspace-state';
 import { normalizedDirectory } from './project-environment';
-
 interface NativeTaskOperationSnapshot {
   activeOperation: OperationReference | null;
   activeOperations: OperationReference[];
@@ -44,6 +43,15 @@ function parseNativeOperation(value: unknown): OperationReference {
     || !(value.progress === null || isTaskProgressSnapshot(value.progress))
     || !(value.result === null || (isRecord(value.result) && isNullableString(value.result.assistantMessageId)
       && operationStatuses.has(value.result.outcome as OperationReference['status'])))
+    || !(value.orchestratorContext === undefined || value.orchestratorContext === null
+      || (isRecord(value.orchestratorContext)
+        && typeof value.orchestratorContext.runId === 'string'
+        && /^[A-Za-z0-9_-]{1,128}$/.test(value.orchestratorContext.runId)
+        && typeof value.orchestratorContext.stageId === 'string'
+        && /^[A-Za-z0-9_-]{1,64}$/.test(value.orchestratorContext.stageId)
+        && ['supervisor', 'executor'].includes(String(value.orchestratorContext.role))
+        && ['supervisorPlanning', 'executorExecution', 'supervisorReview', 'executorCorrection'].includes(String(value.orchestratorContext.phase))
+        && value.kind === 'chat' && typeof value.sessionId === 'string'))
     || (value.instance === 'project') !== (typeof value.projectId === 'string' && typeof value.worktreeId === 'string')) {
     throw new Error('O snapshot de operação retornado pelo coordenador nativo é inválido.');
   }
@@ -88,6 +96,7 @@ export interface BeginTaskOperation {
   modelId: string | null;
   variant: string | null;
   agentId: string | null;
+  orchestratorContext?: OrchestratorOperationContext;
 }
 
 export class TaskCoordinator {
@@ -262,6 +271,27 @@ export class TaskCoordinator {
     }
   }
 
+  async reconcileNativeResponse(context: WorkspaceContext, operationId: string, requestId: string): Promise<OperationReference> {
+    const existing = workspaceStateStore.get(context).operations.find((item) => item.operationId === operationId);
+    if (!existing?.sessionId) throw new Error('A operação não está associada a uma sessão para reconciliar sua resposta.');
+    if (existing.requestId !== requestId || existing.instance !== context.instance
+      || existing.projectId !== context.projectId || existing.worktreeId !== context.worktreeId) {
+      throw new Error('A correlação de reconciliação não corresponde à operação, sessão e worktree originais.');
+    }
+    const operation = parseNativeOperation(await invoke<unknown>('opencode_task_operation_reconcile', {
+      operationId, instanceId: existing.instanceId, requestId, sessionId: existing.sessionId,
+    }));
+    if (operation.operationId !== operationId || operation.instanceId !== existing.instanceId
+      || operation.sessionId !== existing.sessionId || operation.requestId !== requestId
+      || operation.projectId !== existing.projectId || operation.worktreeId !== existing.worktreeId
+      || operation.status !== 'completed'
+      || workspaceContextKey({ instance: operation.instance, projectId: operation.projectId, worktreeId: operation.worktreeId, directory: operation.directory }) !== workspaceContextKey(context)) {
+      throw new Error('O resultado reconciliado não corresponde à operação e worktree do Orchestrator.');
+    }
+    workspaceStateStore.upsertOperation(context, operation);
+    return operation;
+  }
+
   markMonitoringReady(context: WorkspaceContext, operationId: string, ready = true): void {
     this.updateOperation(context, operationId, (operation) => ({
       ...operation,
@@ -301,6 +331,35 @@ export class TaskCoordinator {
     const updated = workspaceStateStore.get(context).operations.find((operation) => operation.operationId === operationId);
     if (updated && ['completed', 'failed', 'interrupted', 'cancelled'].includes(status)) this.releaseCapacity(operationId);
     if (updated && status !== 'cancelling') this.persistNativeStatus(updated, ['completed', 'failed', 'interrupted', 'cancelled'].includes(status));
+  }
+
+  async confirmCompletedResponse(context: WorkspaceContext, operationId: string, requestId: string, assistantMessageId: string): Promise<void> {
+    const operation = workspaceStateStore.get(context).operations.find((item) => item.operationId === operationId);
+    if (!operation || operation.requestId !== requestId || operation.sessionId === null
+      || operation.projectId !== context.projectId || operation.worktreeId !== context.worktreeId) {
+      throw new Error('A resposta final não corresponde à operação, RequestId, sessão e worktree registrados.');
+    }
+    this.markStatus(context, operationId, 'completed', null, assistantMessageId);
+    if (typeof window === 'undefined' || !('__TAURI_INTERNALS__' in window)) return;
+    await this.enqueueNativeOperation(operationId, async () => {
+      const nativeOperation = parseNativeOperation(await invoke<unknown>('opencode_task_operation_update', {
+        operationId,
+        instanceId: operation.instanceId,
+        requestId,
+        status: 'completed',
+        error: null,
+        assistantMessageId,
+        confirmedTerminal: true,
+        monitoringReady: true,
+      }));
+      if (nativeOperation.operationId !== operationId || nativeOperation.requestId !== requestId
+        || nativeOperation.sessionId !== operation.sessionId || nativeOperation.status !== 'completed'
+        || nativeOperation.result?.assistantMessageId !== assistantMessageId
+        || nativeOperation.projectId !== context.projectId || nativeOperation.worktreeId !== context.worktreeId) {
+        throw new Error('O processo nativo não confirmou o resultado final da operação correlacionada.');
+      }
+      this.mirrorNativeOperation(nativeOperation);
+    });
   }
 
   requestCancel(context: WorkspaceContext, operationId: string): boolean {

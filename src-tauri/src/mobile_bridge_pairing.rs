@@ -4,25 +4,42 @@ use qrcodegen::{QrCode, QrCodeEcc};
 use serde::{Deserialize, Serialize};
 use sha2::{Digest, Sha256};
 use std::collections::HashMap;
+use std::sync::Arc;
 use std::time::{Duration, Instant, SystemTime, UNIX_EPOCH};
 use subtle::ConstantTimeEq;
 use zeroize::{Zeroize, Zeroizing};
+use super::pairing_store::{ProtectedPairingStore, StoredPairingDevice};
 
 const BOOTSTRAP_TTL: Duration = Duration::from_secs(60);
-const DEVICE_TOKEN_TTL: Duration = Duration::from_secs(12 * 60 * 60);
-const MAX_PAIRED_DEVICES: usize = 2;
+pub(super) const DEVICE_TOKEN_TTL_SECONDS: u64 = 24 * 60 * 60;
+const DEVICE_TOKEN_TTL: Duration = Duration::from_secs(DEVICE_TOKEN_TTL_SECONDS);
+pub(super) const MAX_PAIRED_DEVICES: usize = 2;
 const MAX_PAIRING_FAILURES: usize = 5;
 const PAIRING_FAILURE_WINDOW: Duration = Duration::from_secs(60);
 const MAX_PAIRING_BODY_BYTES: usize = 1024;
 
-#[derive(Default)]
 pub(super) struct PairingState {
     expected_origin: Option<String>,
     pending_bootstrap: Option<PendingBootstrap>,
     devices: HashMap<String, DeviceCredential>,
     failed_attempts: Vec<Instant>,
+    storage: Option<Arc<ProtectedPairingStore>>,
     #[cfg(test)]
     test_bootstrap: Option<String>,
+}
+
+impl Default for PairingState {
+    fn default() -> Self {
+        Self {
+            expected_origin: None,
+            pending_bootstrap: None,
+            devices: HashMap::new(),
+            failed_attempts: Vec::new(),
+            storage: None,
+            #[cfg(test)]
+            test_bootstrap: None,
+        }
+    }
 }
 
 struct PendingBootstrap {
@@ -37,6 +54,12 @@ struct DeviceCredential {
     expires_at_unix_ms: u64,
 }
 
+impl Drop for DeviceCredential {
+    fn drop(&mut self) {
+        self.token_digest.zeroize();
+    }
+}
+
 #[derive(Clone, Debug, Serialize)]
 #[serde(rename_all = "camelCase")]
 pub(crate) struct PairedDeviceSummary {
@@ -47,6 +70,7 @@ pub(crate) struct PairedDeviceSummary {
 pub(super) struct PairingCompletion {
     pub device: PairedDeviceSummary,
     pub response_body: Zeroizing<Vec<u8>>,
+    pub session_token: Zeroizing<String>,
 }
 
 #[derive(Debug, Serialize)]
@@ -66,7 +90,6 @@ struct PairCompletionRequest {
 #[serde(rename_all = "camelCase")]
 struct PairCompletionResponse<'a> {
     device_id: &'a str,
-    token: &'a str,
     expires_at_unix_ms: u64,
 }
 
@@ -77,9 +100,49 @@ pub(super) enum PairingError {
     Forbidden,
     TooManyRequests,
     DeviceLimitReached,
+    StorageFailure,
 }
 
 impl PairingState {
+    pub(super) fn load(storage: Option<Arc<ProtectedPairingStore>>) -> Result<Self, String> {
+        let mut state = Self {
+            storage: storage.clone(),
+            ..Self::default()
+        };
+        if let Some(storage) = storage {
+            let persisted = storage.load()?;
+            let now_unix_ms = unix_time_millis(SystemTime::now())?;
+            let maximum_expiry = now_unix_ms.saturating_add(DEVICE_TOKEN_TTL_SECONDS * 1_000);
+            let mut seen = std::collections::HashSet::new();
+            let mut discarded_expired = false;
+            for device in persisted {
+                if !valid_device_id(&device.device_id)
+                    || !seen.insert(device.device_id.clone())
+                    || device.expires_at_unix_ms > maximum_expiry
+                {
+                    return Err("O estado protegido do pareamento contém um dispositivo inválido.".into());
+                }
+                if device.expires_at_unix_ms <= now_unix_ms {
+                    discarded_expired = true;
+                    continue;
+                }
+                let remaining = device.expires_at_unix_ms - now_unix_ms;
+                state.devices.insert(
+                    device.device_id.clone(),
+                    DeviceCredential {
+                        token_digest: device.token_digest,
+                        expires_at: Instant::now() + Duration::from_millis(remaining),
+                        expires_at_unix_ms: device.expires_at_unix_ms,
+                    },
+                );
+            }
+            if discarded_expired {
+                state.persist_devices()?;
+            }
+        }
+        Ok(state)
+    }
+
     pub(super) fn create_invitation(
         &mut self,
         https_origin: &str,
@@ -130,6 +193,18 @@ impl PairingState {
         ))
     }
 
+    pub(super) fn create_invitation_if_available(
+        &mut self,
+        https_origin: &str,
+    ) -> Result<Option<(PairingInvitation, Zeroizing<String>)>, String> {
+        self.prune_expired();
+        self.expected_origin = Some(https_origin.trim_end_matches('/').to_string());
+        if self.devices.len() >= MAX_PAIRED_DEVICES {
+            return Ok(None);
+        }
+        self.create_invitation(https_origin).map(Some)
+    }
+
     pub(super) fn pairing_expiry(&mut self) -> Option<u64> {
         self.prune_expired();
         self.pending_bootstrap
@@ -151,8 +226,15 @@ impl PairingState {
         devices
     }
 
-    pub(super) fn revoke(&mut self, device_id: &str) -> bool {
-        self.devices.remove(device_id).is_some()
+    pub(super) fn revoke(&mut self, device_id: &str) -> Result<bool, String> {
+        let Some(device) = self.devices.remove(device_id) else {
+            return Ok(false);
+        };
+        if self.persist_devices().is_err() {
+            self.devices.insert(device_id.to_string(), device);
+            return Err("Não foi possível persistir a revogação no armazenamento protegido.".into());
+        }
+        Ok(true)
     }
 
     pub(super) fn cancel_invitation(&mut self) -> bool {
@@ -162,6 +244,7 @@ impl PairingState {
     pub(super) fn authenticate(
         &mut self,
         authorization: Option<&str>,
+        session_cookie: Option<&str>,
     ) -> Result<String, PairingError> {
         self.prune_expired();
         self.failed_attempts
@@ -170,15 +253,19 @@ impl PairingState {
             return Err(PairingError::TooManyRequests);
         }
 
-        let authenticated_device = authorization
-            .and_then(|value| value.strip_prefix("Bearer "))
-            .and_then(|token| {
-                let digest: [u8; 32] = Sha256::digest(token.as_bytes()).into();
-                self.devices.iter().find_map(|(device_id, device)| {
-                    bool::from(digest.ct_eq(&device.token_digest)).then(|| device_id.clone())
-                })
-            });
+        let authenticated_device = session_cookie
+            .and_then(|token| self.device_for_token(token))
+            .or_else(|| authorization
+                .and_then(|value| value.strip_prefix("Bearer "))
+                .and_then(|token| self.device_for_token(token)));
         authenticated_device.ok_or_else(|| self.record_failure_result(PairingError::Unauthorized))
+    }
+
+    fn device_for_token(&self, token: &str) -> Option<String> {
+        let digest: [u8; 32] = Sha256::digest(token.as_bytes()).into();
+        self.devices.iter().find_map(|(device_id, device)| {
+            bool::from(digest.ct_eq(&device.token_digest)).then(|| device_id.clone())
+        })
     }
 
     pub(super) fn origin_matches(&self, origin: Option<&str>) -> bool {
@@ -255,10 +342,13 @@ impl PairingState {
                 expires_at_unix_ms,
             },
         );
+        if self.persist_devices().is_err() {
+            self.devices.remove(&device_id);
+            return Err(PairingError::StorageFailure);
+        }
 
         let response = PairCompletionResponse {
             device_id: &device_id,
-            token: token.as_str(),
             expires_at_unix_ms,
         };
         let body = serde_json::to_vec(&response)
@@ -270,6 +360,7 @@ impl PairingState {
                 expires_at_unix_ms,
             },
             response_body: body,
+            session_token: token,
         })
     }
 
@@ -284,6 +375,23 @@ impl PairingState {
         } else {
             initial
         }
+    }
+
+    fn persist_devices(&self) -> Result<(), String> {
+        let Some(storage) = self.storage.as_ref() else {
+            return Ok(());
+        };
+        let mut devices = self
+            .devices
+            .iter()
+            .map(|(device_id, credential)| StoredPairingDevice {
+                device_id: device_id.clone(),
+                token_digest: credential.token_digest,
+                expires_at_unix_ms: credential.expires_at_unix_ms,
+            })
+            .collect::<Vec<_>>();
+        devices.sort_by(|left, right| left.device_id.cmp(&right.device_id));
+        storage.save(&devices)
     }
 
     fn prune_expired(&mut self) {
@@ -312,6 +420,13 @@ impl PairingState {
             device.expires_at_unix_ms = 0;
         }
     }
+}
+
+fn valid_device_id(device_id: &str) -> bool {
+    device_id.len() == 22
+        && device_id
+            .bytes()
+            .all(|byte| byte.is_ascii_alphanumeric() || byte == b'_' || byte == b'-')
 }
 
 pub(super) fn qr_png_data_url(payload: &str) -> Result<String, String> {

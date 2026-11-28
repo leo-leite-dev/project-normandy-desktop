@@ -3335,7 +3335,7 @@ mod tests {
         let fixture_updated_html = updated_html.to_string();
         let server = thread::spawn(move || {
             let mut request_paths = Vec::new();
-            for _ in 0..10 {
+            for _ in 0..12 {
                 let (mut stream, _) = listener.accept().expect("accept fixture OpenCode request");
                 let (request_line, body) = read_http_fixture_request(&mut stream);
                 if request_line.starts_with("GET /api/agent?") {
@@ -3372,6 +3372,14 @@ mod tests {
                     respond_http_fixture(&mut stream, "200 OK", r#"{"data":{}}"#);
                 } else if request_line.starts_with("POST /api/session/ses_fixture/model ") {
                     respond_http_fixture(&mut stream, "204 No Content", "");
+                } else if request_line.starts_with("POST /api/session/ses_fixture/agent ") {
+                    respond_http_fixture(&mut stream, "204 No Content", "");
+                } else if request_line.starts_with("GET /api/session/ses_fixture ") {
+                    respond_http_fixture(
+                        &mut stream,
+                        "200 OK",
+                        r#"{"data":{"id":"ses_fixture","agent":"build"}}"#,
+                    );
                 } else if request_line.starts_with("POST /api/session/ses_fixture/prompt ") {
                     let prompt: Value = serde_json::from_str(&body).expect("OpenCode prompt JSON");
                     assert!(prompt["text"]
@@ -3433,7 +3441,7 @@ mod tests {
                     respond_http_fixture(
                         &mut stream,
                         "200 OK",
-                        r#"{"data":[{"id":"msg_user_fixture","type":"user","text":"Substitua o sol","files":[{"data":"aGVsbG8=","mime":"image/png","name":"sol-anexado.png","description":""}]},{"id":"msg_assistant_fixture","type":"assistant","parentID":"msg_user_fixture","content":[{"type":"text","text":"Agente fixture usou o anexo original."}]}],"cursor":{}}"#,
+                        r#"{"data":[{"id":"msg_user_fixture","type":"user","text":"Substitua o sol","files":[{"data":"aGVsbG8=","mime":"image/png","name":"sol-anexado.png","description":""}]},{"id":"msg_assistant_fixture","type":"assistant","parentID":"msg_user_fixture","content":[{"type":"text","text":"Agente fixture usou o anexo original."}]},{"id":"msg_idle_fixture","type":"idle","outcome":"succeeded","requestIDs":["msg_user_fixture"]}],"cursor":{}}"#,
                     );
                 } else {
                     panic!("unexpected OpenCode fixture request: {request_line}");

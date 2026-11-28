@@ -125,14 +125,31 @@ describe('MobileBridgeControl', () => {
     mobileBridge.setContext.mockResolvedValue(1);
     mobileBridge.claimPendingMessage.mockResolvedValue(null);
     mobileBridge.status.mockResolvedValue({ running: false, endpoint: null, pairingExpiresAtUnixMs: null, pairedDevices: [] });
-    mobileBridge.start.mockRejectedValue(new Error('Não foi possível iniciar o gateway local.'));
+    const startupError = 'O Tailscale recusou a operação solicitada: serve: failed to configure HTTPS\nPermission denied while updating the local Serve configuration.';
+    mobileBridge.start.mockRejectedValue(new Error(startupError));
     const user = userEvent.setup();
 
     renderControl();
     await user.click(await screen.findByRole('button', { name: 'Iniciar pareamento do gateway móvel' }));
 
-    expect((await screen.findByRole('alert')).textContent).toContain('Não foi possível iniciar o gateway local.');
+    const alert = await screen.findByRole('alert');
+    expect(alert.querySelector('pre')?.textContent).toBe(startupError);
+    expect(alert.querySelector('pre')?.getAttribute('title')).toBeNull();
     expect(screen.getByRole('button', { name: 'Iniciar pareamento do gateway móvel' })).toBeTruthy();
+  });
+
+  it('starts the gateway even when OpenCode context synchronization fails', async () => {
+    mobileBridge.setContext.mockRejectedValue(new Error('context unavailable'));
+    mobileBridge.claimPendingMessage.mockResolvedValue(null);
+    mobileBridge.status.mockResolvedValue({ running: false, endpoint: null, pairingExpiresAtUnixMs: null, pairedDevices: [] });
+    mobileBridge.start.mockResolvedValue({ running: true, endpoint: 'http://127.0.0.1:41731', pairingQrDataUrl: 'data:image/png;base64,aGVsbG8=', pairingExpiresAtUnixMs: Date.now() + 60_000, pairedDevices: [] });
+    const user = userEvent.setup();
+
+    renderControl();
+    await user.click(await screen.findByRole('button', { name: 'Iniciar pareamento do gateway móvel' }));
+
+    expect(mobileBridge.start).toHaveBeenCalledTimes(1);
+    expect(await screen.findByRole('dialog', { name: 'Parear celular' })).toBeTruthy();
   });
 
   it('invalidates the pending bootstrap when the user closes the QR', async () => {
@@ -209,6 +226,56 @@ describe('MobileBridgeControl', () => {
 
     expect(await screen.findByRole('img', { name: 'QR Code de pareamento temporário' })).toBeTruthy();
     expect(mobileBridge.refreshPairing).toHaveBeenCalledTimes(1);
+  });
+
+  it('generates another QR while keeping the already paired device connected', async () => {
+    mobileBridge.claimPendingMessage.mockResolvedValue(null);
+    const deviceId = 'C'.repeat(22);
+    const pairedDevices = [{ deviceId, expiresAtUnixMs: Date.now() + 60_000 }];
+    mobileBridge.status.mockResolvedValue({ running: true, endpoint: 'http://127.0.0.1:41731', pairingExpiresAtUnixMs: null, pairedDevices });
+    mobileBridge.refreshPairing.mockResolvedValue({ pairingQrDataUrl: 'data:image/png;base64,bmV3', pairingExpiresAtUnixMs: Date.now() + 60_000 });
+    mobileBridge.cancelPairing.mockResolvedValue(true);
+    const user = userEvent.setup();
+
+    renderControl();
+    await user.click(await screen.findByRole('button', { name: 'Abrir pareamento do gateway móvel' }));
+    expect(await screen.findByText('Celular pareado')).toBeTruthy();
+
+    await user.click(screen.getByRole('button', { name: /Gerar QR temporário/ }));
+
+    expect(await screen.findByRole('img', { name: 'QR Code de pareamento temporário' })).toBeTruthy();
+    expect(screen.getByText('Celular pareado')).toBeTruthy();
+    expect(mobileBridge.refreshPairing).toHaveBeenCalledTimes(1);
+    expect(mobileBridge.revokeDevice).not.toHaveBeenCalled();
+
+    await user.click(screen.getByRole('button', { name: 'Fechar QR de pareamento' }));
+    await waitFor(() => expect(mobileBridge.cancelPairing).toHaveBeenCalledTimes(1));
+    expect(mobileBridge.revokeDevice).not.toHaveBeenCalled();
+  });
+
+  it('opens a restored gateway with two devices and explains why no new QR is available', async () => {
+    mobileBridge.claimPendingMessage.mockResolvedValue(null);
+    const pairedDevices = [
+      { deviceId: 'D'.repeat(22), expiresAtUnixMs: Date.now() + 60_000 },
+      { deviceId: 'E'.repeat(22), expiresAtUnixMs: Date.now() + 60_000 },
+    ];
+    mobileBridge.status.mockResolvedValue({ running: false, endpoint: null, pairingExpiresAtUnixMs: null, pairedDevices });
+    mobileBridge.start.mockResolvedValue({
+      running: true,
+      endpoint: 'http://127.0.0.1:41731',
+      pairingQrDataUrl: null,
+      pairingExpiresAtUnixMs: null,
+      pairedDevices,
+    });
+    const user = userEvent.setup();
+
+    renderControl();
+    await user.click(await screen.findByRole('button', { name: 'Iniciar pareamento do gateway móvel' }));
+
+    expect(await screen.findByRole('dialog', { name: 'Parear celular' })).toBeTruthy();
+    expect(screen.getAllByText(/Celular pareado/)).toHaveLength(2);
+    expect(screen.getByText(/Limite de celulares pareados atingido/)).toBeTruthy();
+    expect(screen.queryByRole('img', { name: 'QR Code de pareamento temporário' })).toBeNull();
   });
 
   it('dispatches one claimed mobile prompt through the active Desktop callback and acknowledges acceptance', async () => {

@@ -11,6 +11,13 @@ export interface WorkspaceContext {
   directory: string;
 }
 
+export interface OrchestratorOperationContext {
+  runId: string;
+  stageId: string;
+  role: 'supervisor' | 'executor';
+  phase: 'supervisorPlanning' | 'executorExecution' | 'supervisorReview' | 'executorCorrection';
+}
+
 export interface OperationReference {
   operationId: string;
   instanceId: string;
@@ -25,6 +32,7 @@ export interface OperationReference {
   modelId: string | null;
   variant: string | null;
   agentId: string | null;
+  orchestratorContext?: OrchestratorOperationContext | null;
   status: 'preparing' | 'running' | 'unconfirmed' | 'cancelling' | 'completed' | 'failed' | 'interrupted' | 'cancelled';
   monitoringReady: boolean;
   progress: TaskProgressSnapshot | null;

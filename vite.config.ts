@@ -1,4 +1,4 @@
-import { defineConfig } from 'vite';
+﻿import { defineConfig } from 'vite';
 import react from '@vitejs/plugin-react';
 
 export default defineConfig(({ mode }) => ({
@@ -7,7 +7,7 @@ export default defineConfig(({ mode }) => ({
   clearScreen: false,
   server: {
     host: '127.0.0.1',
-    port: 1423,
+    port: 1425,
     strictPort: true,
     watch: { ignored: ['**/src-tauri/**', '**/.opencode-v2.2.5/**'] },
   },

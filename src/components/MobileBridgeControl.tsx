@@ -304,6 +304,12 @@ export function MobileBridgeControl({ nativeAvailable, activeContext, onSendProm
     return () => window.clearInterval(timer);
   }, [pairingOpen, pairingExpiresAt]);
 
+  useEffect(() => {
+    if (!error) return;
+    const timeout = window.setTimeout(() => setError(null), 10_000);
+    return () => window.clearTimeout(timeout);
+  }, [error]);
+
   if (!nativeAvailable) return null;
 
   const toggleBridge = async () => {
@@ -315,7 +321,6 @@ export function MobileBridgeControl({ nativeAvailable, activeContext, onSendProm
     setBusy(true);
     setError(null);
     try {
-      await syncLatestContext();
       const status = await mobileBridge.start();
       setRunning(status.running);
       setPairingQrDataUrl(status.pairingQrDataUrl);
@@ -356,7 +361,6 @@ export function MobileBridgeControl({ nativeAvailable, activeContext, onSendProm
       setRunning(status.running);
       setPairedDevices(status.pairedDevices);
       setPairingExpiresAt(status.pairingExpiresAtUnixMs);
-      if (status.pairedDevices.length > 0) setPairingQrDataUrl(null);
     } catch (reason) {
       setError(mobileBridgeErrorMessage(reason));
     } finally {
@@ -382,9 +386,10 @@ export function MobileBridgeControl({ nativeAvailable, activeContext, onSendProm
   };
 
   const closePairing = async () => {
+    const hasPendingInvitation = pairingQrDataUrl !== null;
     setPairingOpen(false);
     setPairingQrDataUrl(null);
-    if (!running || pairedDevices.length > 0) return;
+    if (!running || !hasPendingInvitation) return;
     await mobileBridge.cancelPairing().catch((reason: unknown) => {
       setError(mobileBridgeErrorMessage(reason));
     });
@@ -434,13 +439,16 @@ export function MobileBridgeControl({ nativeAvailable, activeContext, onSendProm
         <span className="mobile-bridge-control__dot" aria-hidden="true" />
       </button>
       {error && (
-        <div className="mobile-bridge-control__error" role="alert">
-          <AlertCircle size={15} aria-hidden="true" />
-          <span>{error}</span>
-          <button type="button" aria-label="Dispensar erro do gateway móvel" onClick={() => setError(null)}>
-            <X size={14} aria-hidden="true" />
-          </button>
-        </div>
+        <section className="mobile-bridge-error-toast" role="alert" aria-labelledby="mobile-bridge-error-title" aria-live="assertive">
+          <div className="mobile-bridge-error-toast__heading">
+            <AlertCircle size={15} aria-hidden="true" />
+            <strong id="mobile-bridge-error-title">Falha no Mobile Bridge</strong>
+            <button type="button" aria-label="Dispensar erro do gateway móvel" onClick={() => setError(null)}>
+              <X size={14} aria-hidden="true" />
+            </button>
+          </div>
+          <pre>{error}</pre>
+        </section>
       )}
       <span className="sr-only" role="status" aria-live="polite">{label}</span>
     </div>
@@ -456,9 +464,8 @@ export function MobileBridgeControl({ nativeAvailable, activeContext, onSendProm
                 <X size={16} />
               </button>
             </header>
-            <p className="mobile-bridge-pairing__notice"><ShieldCheck size={15} /> Gateway local em 127.0.0.1; rotas de prompts não estão disponíveis.</p>
-            {error && <p className="mobile-bridge-pairing__error" role="alert">{error}</p>}
-            {pairedDevices.length > 0 ? (
+            <p className="mobile-bridge-pairing__notice"><ShieldCheck size={15} /> Gateway restrito: mensagens e aprovações do Orchestrator autenticadas. OpenCode permanece em loopback.</p>
+            {pairedDevices.length > 0 && (
               <div className="mobile-bridge-pairing__devices" aria-live="polite">
                 {pairedDevices.map((device, index) => (
                   <div className="mobile-bridge-pairing__device" key={device.deviceId}>
@@ -467,14 +474,17 @@ export function MobileBridgeControl({ nativeAvailable, activeContext, onSendProm
                   </div>
                 ))}
               </div>
-            ) : pairingQrDataUrl && secondsRemaining > 0 ? (
+            )}
+            {pairingQrDataUrl && secondsRemaining > 0 ? (
               <div className="mobile-bridge-pairing__invitation">
                 <img src={pairingQrDataUrl} alt="QR Code de pareamento temporário" />
                 <p>Escaneie somente no celular autorizado. Este convite expira em <strong>{secondsRemaining}s</strong> e só pode ser usado uma vez.</p>
               </div>
-            ) : (
+            ) : pairedDevices.length >= 2 ? (
+              <p className="mobile-bridge-pairing__expired" role="status">Limite de celulares pareados atingido. Revogue um dispositivo para gerar outro QR.</p>
+            ) : pairedDevices.length === 0 ? (
               <p className="mobile-bridge-pairing__expired" role="status">O QR expirou ou ainda não foi gerado.</p>
-            )}
+            ) : null}
             {lastReceipt
               && lastReceipt.target.instance === activeContext.instance
               && lastReceipt.target.projectId === activeContext.projectId

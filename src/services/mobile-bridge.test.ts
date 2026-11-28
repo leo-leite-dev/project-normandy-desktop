@@ -15,10 +15,22 @@ import {
   parseMobileBridgeContext,
   parseMobileBridgeDesktopMessage,
   parseMobileBridgeMessageEvent,
+  parseOrchestratorApprovalCard,
 } from './mobile-bridge';
 
 describe('mobileBridge service', () => {
   beforeEach(() => invoke.mockReset());
+
+  it('validates an orchestrator approval card before displaying its decision controls', () => {
+    const card = parseOrchestratorApprovalCard({
+      approvalId: '11111111-1111-4111-8111-111111111111',
+      runId: '22222222-2222-4222-8222-222222222222',
+      stageId: 'stage_1', stageTitle: 'Etapa 1', kind: 'callLimit', summary: 'Progresso fixture.',
+      callsUsed: 5, elapsedMs: 5000,
+    });
+    expect(card.kind).toBe('callLimit');
+    expect(() => parseOrchestratorApprovalCard({ ...card, runId: 'invalid' })).toThrow(/não passou na validação/);
+  });
 
   it('accepts only a loopback endpoint when the gateway is active', async () => {
     invoke.mockResolvedValueOnce({
@@ -47,6 +59,7 @@ describe('mobileBridge service', () => {
       endpoint: 'http://127.0.0.1:41731',
       pairingQrDataUrl: 'data:image/png;base64,aGVsbG8=',
       pairingExpiresAtUnixMs: 1_900_000_000_000,
+      pairedDevices: [],
     });
 
     await expect(mobileBridge.start()).resolves.toEqual({
@@ -57,6 +70,27 @@ describe('mobileBridge service', () => {
       pairedDevices: [],
     });
     expect(invoke).toHaveBeenCalledWith('mobile_bridge_start');
+  });
+
+  it('starts the gateway without an invitation when both persisted device slots are occupied', async () => {
+    const pairedDevices = [
+      { deviceId: 'A'.repeat(22), expiresAtUnixMs: 1_900_000_000_000 },
+      { deviceId: 'B'.repeat(22), expiresAtUnixMs: 1_900_000_000_000 },
+    ];
+    invoke.mockResolvedValueOnce({
+      endpoint: 'http://127.0.0.1:41731',
+      pairingQrDataUrl: null,
+      pairingExpiresAtUnixMs: null,
+      pairedDevices,
+    });
+
+    await expect(mobileBridge.start()).resolves.toEqual({
+      running: true,
+      endpoint: 'http://127.0.0.1:41731',
+      pairingQrDataUrl: null,
+      pairingExpiresAtUnixMs: null,
+      pairedDevices,
+    });
   });
 
   it('accepts regenerated invitations using the native refresh contract', async () => {

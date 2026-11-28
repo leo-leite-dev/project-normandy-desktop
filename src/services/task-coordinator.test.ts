@@ -1,7 +1,10 @@
-import { beforeEach, describe, expect, it } from 'vitest';
+import { beforeEach, describe, expect, it, vi } from 'vitest';
 import { TaskCoordinator } from './task-coordinator';
 import { workspaceStateStore, type WorkspaceContext } from './workspace-state';
 import type { OpenCodeRuntimeEvent } from '../types';
+
+const { invoke } = vi.hoisted(() => ({ invoke: vi.fn() }));
+vi.mock('@tauri-apps/api/core', () => ({ invoke }));
 
 const workspaceA: WorkspaceContext = { instance: 'project', projectId: 'project-a', worktreeId: 'tree-a', directory: 'C:\\Projects\\A' };
 const workspaceB: WorkspaceContext = { instance: 'project', projectId: 'project-b', worktreeId: 'tree-b', directory: 'C:\\Projects\\B' };
@@ -20,7 +23,7 @@ function idleEvent(overrides: Partial<OpenCodeRuntimeEvent> = {}): OpenCodeRunti
   };
 }
 
-beforeEach(() => workspaceStateStore.reset());
+beforeEach(() => { workspaceStateStore.reset(); vi.clearAllMocks(); });
 
 describe('TaskCoordinator', () => {
   it('honors a configured limit of one without changing the default six-slot limit', () => {
@@ -243,6 +246,46 @@ describe('TaskCoordinator', () => {
       operationId: 'operation-a', status: 'completed', error: null,
       result: { assistantMessageId: 'assistant-a', outcome: 'completed' },
     });
+  });
+
+  it('reconciles a persisted native operation using its original InstanceId after a WebView reload', async () => {
+    const coordinator = new TaskCoordinator();
+    const persisted = {
+      operationId: 'operation-a', instanceId: 'original-tauri-instance', kind: 'chat', requestId: 'request-a',
+      projectId: 'project-a', worktreeId: 'tree-a', sessionId: 'session-a', instance: 'project',
+      directory: workspaceA.directory, providerId: 'provider-fixture', modelId: 'model-fixture', variant: null,
+      agentId: 'plan', status: 'failed', monitoringReady: false, progress: null, lastEventTimestamp: null,
+      startedAt: 1, finishedAt: 2, error: 'history recovery failed',
+      result: { assistantMessageId: null, outcome: 'failed' },
+    };
+    coordinator.mirrorNativeOperation(persisted);
+    invoke.mockResolvedValue({
+      ...persisted, status: 'completed', finishedAt: 3, error: null,
+      result: { assistantMessageId: 'assistant-a', outcome: 'completed' },
+    });
+
+    const recovered = await coordinator.reconcileNativeResponse(workspaceA, 'operation-a', 'request-a');
+
+    expect(invoke).toHaveBeenCalledWith('opencode_task_operation_reconcile', {
+      operationId: 'operation-a', instanceId: 'original-tauri-instance', requestId: 'request-a', sessionId: 'session-a',
+    });
+    expect(recovered).toMatchObject({ status: 'completed', result: { assistantMessageId: 'assistant-a' } });
+  });
+
+  it('does not reconcile a native operation using a different RequestId', async () => {
+    const coordinator = new TaskCoordinator();
+    coordinator.mirrorNativeOperation({
+      operationId: 'operation-a', instanceId: 'original-tauri-instance', kind: 'chat', requestId: 'request-a',
+      projectId: 'project-a', worktreeId: 'tree-a', sessionId: 'session-a', instance: 'project',
+      directory: workspaceA.directory, providerId: 'provider-fixture', modelId: 'model-fixture', variant: null,
+      agentId: 'plan', status: 'failed', monitoringReady: false, progress: null, lastEventTimestamp: null,
+      startedAt: 1, finishedAt: 2, error: 'history recovery failed',
+      result: { assistantMessageId: null, outcome: 'failed' },
+    });
+
+    await expect(coordinator.reconcileNativeResponse(workspaceA, 'operation-a', 'request-other'))
+      .rejects.toThrow(/não corresponde à operação, sessão e worktree/);
+    expect(invoke).not.toHaveBeenCalled();
   });
 
   it('separates simultaneous sessions in one ProjectId by WorktreeId', () => {

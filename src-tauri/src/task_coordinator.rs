@@ -1,7 +1,9 @@
 use serde::{Deserialize, Serialize};
-use std::collections::HashMap;
+use std::collections::{HashMap, HashSet};
+use std::path::PathBuf;
 use std::sync::{Arc, Mutex};
 use std::time::{SystemTime, UNIX_EPOCH};
+use zeroize::Zeroizing;
 
 const DEFAULT_MAX_CONCURRENT_OPERATIONS: usize = 6;
 const MAX_SUPPORTED_CONCURRENT_OPERATIONS: usize = 6;
@@ -51,6 +53,8 @@ pub(crate) struct TaskOperation {
     pub model_id: Option<String>,
     pub variant: Option<String>,
     pub agent_id: Option<String>,
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub orchestrator_context: Option<OrchestratorOperationContext>,
     pub status: OperationStatus,
     pub monitoring_ready: bool,
     pub progress: Option<serde_json::Value>,
@@ -93,12 +97,23 @@ pub(crate) struct BeginOperationInput {
     pub model_id: Option<String>,
     pub variant: Option<String>,
     pub agent_id: Option<String>,
+    #[serde(default)]
+    pub orchestrator_context: Option<OrchestratorOperationContext>,
 }
 
 #[derive(Clone)]
 pub(crate) struct TaskCoordinator {
     operations: Arc<Mutex<HashMap<String, TaskOperation>>>,
     max_concurrent_operations: usize,
+    orchestrator_storage: Arc<Mutex<Option<OrchestratorStorageConfig>>>,
+    orchestrator_store_lock: Arc<Mutex<()>>,
+    active_orchestrator_runs: Arc<Mutex<HashSet<String>>>,
+}
+
+#[derive(Clone)]
+struct OrchestratorStorageConfig {
+    root: PathBuf,
+    entropy: Arc<Zeroizing<Vec<u8>>>,
 }
 
 impl Default for TaskCoordinator {
@@ -111,6 +126,9 @@ impl Default for TaskCoordinator {
         Self {
             operations: Arc::new(Mutex::new(HashMap::new())),
             max_concurrent_operations,
+            orchestrator_storage: Arc::new(Mutex::new(None)),
+            orchestrator_store_lock: Arc::new(Mutex::new(())),
+            active_orchestrator_runs: Arc::new(Mutex::new(HashSet::new())),
         }
     }
 }
@@ -131,9 +149,26 @@ fn valid_token(value: &str, max: usize) -> bool {
 }
 
 fn same_directory(left: &str, right: &str) -> bool {
-    left.replace('/', "\\")
-        .trim_end_matches('\\')
-        .eq_ignore_ascii_case(right.replace('/', "\\").trim_end_matches('\\'))
+    fn normalized(value: &str) -> String {
+        let value = value.replace('/', "\\");
+        let value = value
+            .strip_prefix("\\\\?\\UNC\\")
+            .map(|rest| format!("\\\\{rest}"))
+            .or_else(|| value.strip_prefix("\\\\?\\").map(str::to_string))
+            .unwrap_or(value);
+        value.trim_end_matches('\\').to_lowercase()
+    }
+
+    normalized(left) == normalized(right)
+}
+
+#[derive(Debug, Clone, Serialize, Deserialize, PartialEq, Eq)]
+#[serde(rename_all = "camelCase")]
+pub(crate) struct OrchestratorOperationContext {
+    pub run_id: String,
+    pub stage_id: String,
+    pub role: String,
+    pub phase: String,
 }
 
 impl TaskCoordinator {
@@ -143,7 +178,147 @@ impl TaskCoordinator {
         Self {
             operations: Arc::new(Mutex::new(HashMap::new())),
             max_concurrent_operations,
+            orchestrator_storage: Arc::new(Mutex::new(None)),
+            orchestrator_store_lock: Arc::new(Mutex::new(())),
+            active_orchestrator_runs: Arc::new(Mutex::new(HashSet::new())),
         }
+    }
+
+    pub(crate) fn configure_orchestrator_storage(&self, root: PathBuf, app_identifier: &str) -> Result<(), String> {
+        if app_identifier.trim().is_empty() || app_identifier.len() > 256 {
+            return Err("O identificador do perfil do Orchestrator é inválido.".into());
+        }
+        std::fs::create_dir_all(&root)
+            .map_err(|_| "Não foi possível preparar o armazenamento do Orchestrator.".to_string())?;
+        let metadata = std::fs::symlink_metadata(&root)
+            .map_err(|_| "Não foi possível validar o armazenamento do Orchestrator.".to_string())?;
+        if !metadata.is_dir() || metadata.file_type().is_symlink() {
+            return Err("O armazenamento do Orchestrator precisa ser uma pasta regular.".into());
+        }
+        let canonical = root.canonicalize()
+            .map_err(|_| "Não foi possível normalizar o armazenamento do Orchestrator.".to_string())?;
+        let entropy = format!("Normandy.AIOrchestrator.Runs.v1::{app_identifier}").into_bytes();
+        *self.orchestrator_storage.lock()
+            .map_err(|_| "O caminho do armazenamento do Orchestrator está indisponível.".to_string())? =
+            Some(OrchestratorStorageConfig { root: canonical, entropy: Arc::new(Zeroizing::new(entropy)) });
+        Ok(())
+    }
+
+    fn orchestrator_storage_config(&self) -> Result<OrchestratorStorageConfig, String> {
+        self.orchestrator_storage.lock()
+            .map_err(|_| "O armazenamento persistente do Orchestrator está indisponível.".to_string())?
+            .clone()
+            .ok_or_else(|| "O armazenamento persistente do Orchestrator não foi configurado.".into())
+    }
+
+    fn persist_orchestrator_operation(&self, operation: &TaskOperation) -> Result<(), String> {
+        if operation.orchestrator_context.is_none() { return Ok(()); }
+        let config = self.orchestrator_storage_config()?;
+        let _guard = self.orchestrator_store_lock.lock()
+            .map_err(|_| "A gravação do estado Orchestrator está indisponível.".to_string())?;
+        super::orchestrator_run_store::record_operation(&config.root, &config.entropy, operation)
+    }
+
+    pub(crate) fn begin_orchestrator_run(
+        &self,
+        input: super::orchestrator_run_store::BeginOrchestratorRunInput,
+    ) -> Result<super::orchestrator_run_store::OrchestratorRunRecord, String> {
+        let config = self.orchestrator_storage_config()?;
+        let _guard = self.orchestrator_store_lock.lock()
+            .map_err(|_| "A gravação do estado Orchestrator está indisponível.".to_string())?;
+        let key = orchestrator_run_key(&input.project_id, &input.worktree_id, &input.run_id);
+        let record = super::orchestrator_run_store::begin(&config.root, &config.entropy, input)?;
+        self.active_orchestrator_runs.lock()
+            .map_err(|_| "O estado em memória dos runs Orchestrator está indisponível.".to_string())?
+            .insert(key);
+        Ok(record)
+    }
+
+    pub(crate) fn record_orchestrator_decision(
+        &self,
+        input: super::orchestrator_run_store::RecordOrchestratorDecisionInput,
+    ) -> Result<super::orchestrator_run_store::OrchestratorRunRecord, String> {
+        let config = self.orchestrator_storage_config()?;
+        let _guard = self.orchestrator_store_lock.lock()
+            .map_err(|_| "A gravação do estado Orchestrator está indisponível.".to_string())?;
+        super::orchestrator_run_store::record_decision(&config.root, &config.entropy, input)
+    }
+
+    pub(crate) fn prepare_final_review_resume(
+        &self,
+        input: super::orchestrator_run_store::PrepareFinalReviewResumeInput,
+    ) -> Result<super::orchestrator_run_store::OrchestratorRunRecord, String> {
+        let config = self.orchestrator_storage_config()?;
+        let _guard = self.orchestrator_store_lock.lock()
+            .map_err(|_| "A gravação do estado Orchestrator está indisponível.".to_string())?;
+        super::orchestrator_run_store::prepare_final_review_resume(&config.root, &config.entropy, input)
+    }
+
+    pub(crate) fn record_final_review_call_limit_decision(
+        &self,
+        input: super::orchestrator_run_store::FinalReviewResumeDecisionInput,
+    ) -> Result<super::orchestrator_run_store::OrchestratorRunRecord, String> {
+        let config = self.orchestrator_storage_config()?;
+        let _guard = self.orchestrator_store_lock.lock()
+            .map_err(|_| "A gravação do estado Orchestrator está indisponível.".to_string())?;
+        super::orchestrator_run_store::record_final_review_call_limit_decision(&config.root, &config.entropy, input)
+    }
+
+    pub(crate) fn claim_final_review_resume(
+        &self,
+        input: super::orchestrator_run_store::ClaimFinalReviewResumeInput,
+    ) -> Result<super::orchestrator_run_store::OrchestratorRunRecord, String> {
+        let config = self.orchestrator_storage_config()?;
+        let _guard = self.orchestrator_store_lock.lock()
+            .map_err(|_| "A gravação do estado Orchestrator está indisponível.".to_string())?;
+        let key = orchestrator_run_key(&input.project_id, &input.worktree_id, &input.run_id);
+        let record = super::orchestrator_run_store::claim_final_review_resume(&config.root, &config.entropy, input)?;
+        self.active_orchestrator_runs.lock()
+            .map_err(|_| "O estado em memória dos runs Orchestrator está indisponível.".to_string())?
+            .insert(key);
+        Ok(record)
+    }
+
+    pub(crate) fn record_orchestrator_report(
+        &self,
+        input: super::orchestrator_run_store::RecordOrchestratorReportInput,
+    ) -> Result<super::orchestrator_run_store::OrchestratorRunRecord, String> {
+        let config = self.orchestrator_storage_config()?;
+        let _guard = self.orchestrator_store_lock.lock()
+            .map_err(|_| "A gravação do estado Orchestrator está indisponível.".to_string())?;
+        super::orchestrator_run_store::record_report(&config.root, &config.entropy, input)
+    }
+
+    pub(crate) fn finish_orchestrator_run(
+        &self,
+        project_id: &str,
+        worktree_id: &str,
+        run_id: &str,
+        status: &str,
+    ) -> Result<super::orchestrator_run_store::OrchestratorRunRecord, String> {
+        let config = self.orchestrator_storage_config()?;
+        let _guard = self.orchestrator_store_lock.lock()
+            .map_err(|_| "A gravação do estado Orchestrator está indisponível.".to_string())?;
+        let record = super::orchestrator_run_store::finish(&config.root, &config.entropy, project_id, worktree_id, run_id, status)?;
+        let key = orchestrator_run_key(project_id, worktree_id, run_id);
+        self.active_orchestrator_runs.lock()
+            .map_err(|_| "O estado em memória dos runs Orchestrator está indisponível.".to_string())?
+            .remove(&key);
+        Ok(record)
+    }
+
+    pub(crate) fn list_orchestrator_runs(
+        &self,
+        project_id: &str,
+        worktree_id: &str,
+    ) -> Result<Vec<super::orchestrator_run_store::OrchestratorRunRecord>, String> {
+        let config = self.orchestrator_storage_config()?;
+        let _guard = self.orchestrator_store_lock.lock()
+            .map_err(|_| "A leitura do estado Orchestrator está indisponível.".to_string())?;
+        let active_runs = self.active_orchestrator_runs.lock()
+            .map_err(|_| "O estado em memória dos runs Orchestrator está indisponível.".to_string())?
+            .clone();
+        super::orchestrator_run_store::list(&config.root, &config.entropy, project_id, worktree_id, &active_runs)
     }
 
     pub(crate) fn begin(&self, input: BeginOperationInput) -> Result<TaskOperation, String> {
@@ -163,6 +338,14 @@ impl TaskCoordinator {
                 .request_id
                 .as_deref()
                 .is_some_and(|id| !valid_token(id, 256))
+            || input.orchestrator_context.as_ref().is_some_and(|context| {
+                !valid_token(&context.run_id, 128)
+                    || !valid_token(&context.stage_id, 64)
+                    || !matches!(context.role.as_str(), "supervisor" | "executor")
+                    || !matches!(context.phase.as_str(), "supervisorPlanning" | "executorExecution" | "supervisorReview" | "executorCorrection")
+                    || input.kind != "chat"
+                    || input.session_id.is_none()
+            })
         {
             return Err("O contexto ou identificador da operação é inválido.".into());
         }
@@ -210,6 +393,7 @@ impl TaskCoordinator {
             model_id: input.model_id,
             variant: input.variant,
             agent_id: input.agent_id,
+            orchestrator_context: input.orchestrator_context,
             status: OperationStatus::Preparing,
             monitoring_ready: false,
             progress: None,
@@ -220,6 +404,13 @@ impl TaskCoordinator {
             result: None,
         };
         operations.insert(operation.operation_id.clone(), operation.clone());
+        drop(operations);
+        if let Err(error) = self.persist_orchestrator_operation(&operation) {
+            if let Ok(mut operations) = self.operations.lock() {
+                operations.remove(&operation.operation_id);
+            }
+            return Err(error);
+        }
         Ok(operation)
     }
 
@@ -279,7 +470,10 @@ impl TaskCoordinator {
             .get_mut(operation_id)
             .ok_or("A operação não existe no coordenador nativo.")?;
         operation.session_id = Some(session_id.to_string());
-        Ok(operation.clone())
+        let updated = operation.clone();
+        drop(operations);
+        self.persist_orchestrator_operation(&updated)?;
+        Ok(updated)
     }
 
     pub(crate) fn associate_request(
@@ -390,6 +584,39 @@ impl TaskCoordinator {
             operation.error = None;
             operation.result = Some(TaskOperationResult {
                 assistant_message_id,
+                outcome: OperationStatus::Completed,
+            });
+            Ok(())
+        })
+    }
+
+    pub(crate) fn reconcile_confirmed_history_response(
+        &self,
+        operation_id: &str,
+        instance_id: &str,
+        directory: &str,
+        session_id: &str,
+        request_id: &str,
+        assistant_message_id: &str,
+    ) -> Result<TaskOperation, String> {
+        if !valid_token(request_id, 256) || !valid_token(assistant_message_id, 256) {
+            return Err("A evidência de resposta OpenCode não possui IDs válidos.".into());
+        }
+        self.update(operation_id, instance_id, |operation| {
+            if !same_directory(&operation.directory, directory)
+                || operation.session_id.as_deref() != Some(session_id)
+                || operation.request_id.as_deref() != Some(request_id)
+            {
+                return Err("A resposta reconciliada pertence a outra sessão, worktree ou RequestId.".into());
+            }
+            if !matches!(operation.status, OperationStatus::Failed | OperationStatus::Unconfirmed | OperationStatus::Completed) {
+                return Err("A operação não está em um estado reconciliável.".into());
+            }
+            operation.status = OperationStatus::Completed;
+            operation.finished_at = Some(now_millis());
+            operation.error = None;
+            operation.result = Some(TaskOperationResult {
+                assistant_message_id: Some(assistant_message_id.to_string()),
                 outcome: OperationStatus::Completed,
             });
             Ok(())
@@ -531,8 +758,15 @@ impl TaskCoordinator {
             return Err("A InstanceId não corresponde à operação registrada.".into());
         }
         change(operation)?;
-        Ok(operation.clone())
+        let updated = operation.clone();
+        drop(operations);
+        self.persist_orchestrator_operation(&updated)?;
+        Ok(updated)
     }
+}
+
+fn orchestrator_run_key(project_id: &str, worktree_id: &str, run_id: &str) -> String {
+    format!("{project_id}\u{0}{worktree_id}\u{0}{run_id}")
 }
 
 fn status_name(status: OperationStatus) -> &'static str {
@@ -567,6 +801,7 @@ mod tests {
             model_id: None,
             variant: None,
             agent_id: None,
+            orchestrator_context: None,
         }
     }
 
@@ -592,6 +827,69 @@ mod tests {
             .begin(seventh)
             .unwrap_err()
             .contains("limite de 6"));
+    }
+
+    #[test]
+    fn stores_valid_orchestrator_context_and_rejects_invalid_metadata() {
+        let coordinator = TaskCoordinator::with_max_concurrent_operations(2);
+        let storage = std::env::temp_dir().join(format!(
+            "normandy-task-coordinator-orchestrator-{}-{}",
+            std::process::id(),
+            now_millis()
+        ));
+        coordinator
+            .configure_orchestrator_storage(storage.clone(), "com.normandy.desktop.test")
+            .expect("configure isolated orchestrator persistence");
+        coordinator
+            .begin_orchestrator_run(super::super::orchestrator_run_store::BeginOrchestratorRunInput {
+                project_id: "project-a".into(),
+                worktree_id: "worktree-a".into(),
+                run_id: "run-qa-1".into(),
+                executor_session_id: "ses-a".into(),
+                supervisor_session_id: "ses-supervisor".into(),
+                executor_agent_id: "build".into(),
+                executor_model: super::super::orchestrator_run_store::OrchestratorRunModel {
+                    provider_id: "provider-a".into(),
+                    model_id: "executor-model".into(),
+                    variant: None,
+                },
+                supervisor_model: super::super::orchestrator_run_store::OrchestratorRunModel {
+                    provider_id: "provider-a".into(),
+                    model_id: "supervisor-model".into(),
+                    variant: None,
+                },
+                stages: vec![super::super::orchestrator_run_store::OrchestratorRunStage {
+                    stage_id: "s1_feedback_cycle".into(),
+                    title: "QA stage".into(),
+                    status: "pending".into(),
+                }],
+            })
+            .expect("begin isolated orchestrator run");
+        let context = OrchestratorOperationContext {
+            run_id: "run-qa-1".into(),
+            stage_id: "s1_feedback_cycle".into(),
+            role: "executor".into(),
+            phase: "executorExecution".into(),
+        };
+        let mut input = operation("operation-correlated");
+        input.agent_id = Some("build".into());
+        input.provider_id = Some("provider-a".into());
+        input.model_id = Some("executor-model".into());
+        input.orchestrator_context = Some(context.clone());
+        let started = coordinator.begin(input).expect("accept valid Orchestrator context");
+
+        assert_eq!(started.orchestrator_context, Some(context.clone()));
+        assert_eq!(coordinator.snapshot().unwrap().operations[0].orchestrator_context, Some(context));
+
+        let mut invalid = operation("operation-invalid-correlation");
+        invalid.orchestrator_context = Some(OrchestratorOperationContext {
+            run_id: "run-qa-2".into(),
+            stage_id: "../outside".into(),
+            role: "executor".into(),
+            phase: "executorExecution".into(),
+        });
+        assert!(coordinator.begin(invalid).unwrap_err().contains("identificador da operação é inválido"));
+        std::fs::remove_dir_all(storage).expect("remove isolated orchestrator persistence");
     }
 
     #[test]
@@ -787,6 +1085,31 @@ mod tests {
             coordinator.snapshot().unwrap().operations[0].status,
             OperationStatus::Completed
         );
+    }
+
+    #[test]
+    fn reconciles_a_failed_transport_only_with_the_same_completed_history_response() {
+        let coordinator = TaskCoordinator::default();
+        let mut input = operation("operation-recover");
+        input.provider_id = Some("openai".into());
+        input.model_id = Some("gpt-6-luna".into());
+        coordinator.begin(input).unwrap();
+        coordinator.set_status(
+            "operation-recover", "instance-a", Some("request-a"), OperationStatus::Failed,
+            Some("transport failed after request".into()), None, true, None,
+        ).expect("record failed transport result");
+
+        assert!(coordinator.reconcile_confirmed_history_response(
+            "operation-recover", "instance-a", "C:\\projects\\other", "ses-a", "request-a", "assistant-a",
+        ).is_err(), "a different worktree must not be reconciled");
+        assert!(coordinator.reconcile_confirmed_history_response(
+            "operation-recover", "instance-a", "C:\\projects\\a", "ses-a", "request-other", "assistant-a",
+        ).is_err(), "a different request id must not be reconciled");
+        let recovered = coordinator.reconcile_confirmed_history_response(
+            "operation-recover", "instance-a", "\\\\?\\C:\\projects\\a", "ses-a", "request-a", "assistant-a",
+        ).expect("reconcile exact OpenCode history evidence");
+        assert_eq!(recovered.status, OperationStatus::Completed);
+        assert_eq!(recovered.result.unwrap().assistant_message_id.as_deref(), Some("assistant-a"));
     }
 
     #[test]
@@ -986,6 +1309,16 @@ mod tests {
                 Some("assistant-a".into()),
             )
             .is_err());
+        assert!(coordinator
+            .confirm_response(
+                "operation-a",
+                "instance-a",
+                "C:\\projects\\a",
+                "ses-a",
+                "request-other",
+                Some("assistant-a".into()),
+            )
+            .is_err());
         let confirmed = coordinator
             .confirm_response(
                 "operation-a",
@@ -997,6 +1330,30 @@ mod tests {
             )
             .unwrap();
         assert_eq!(confirmed.status, OperationStatus::Completed);
+    }
+
+    #[test]
+    fn final_response_accepts_equivalent_extended_windows_directory_prefixes() {
+        let coordinator = TaskCoordinator::default();
+        coordinator.begin(operation("operation-a")).unwrap();
+
+        let confirmed = coordinator
+            .confirm_response(
+                "operation-a",
+                "instance-a",
+                "\\\\?\\C:\\projects\\a\\",
+                "ses-a",
+                "request-a",
+                Some("assistant-a".into()),
+            )
+            .unwrap();
+
+        assert_eq!(confirmed.status, OperationStatus::Completed);
+        assert!(same_directory(
+            "\\\\?\\UNC\\server\\share\\project",
+            "\\\\server\\share\\project"
+        ));
+        assert!(!same_directory("\\\\?\\C:\\projects\\a", "C:\\projects\\b"));
     }
 
     #[test]

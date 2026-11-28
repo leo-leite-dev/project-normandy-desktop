@@ -70,33 +70,47 @@
   animation: mobile-bridge-spin 1s linear infinite;
 }
 
-.mobile-bridge-control__error {
-  position: absolute;
+.mobile-bridge-error-toast {
+  position: fixed;
   z-index: 10001;
-  top: calc(100% + 7px);
-  right: 0;
-  width: min(330px, 82vw);
-  display: flex;
-  align-items: flex-start;
-  gap: 8px;
-  padding: 10px;
+  right: max(18px, env(safe-area-inset-right));
+  bottom: max(18px, env(safe-area-inset-bottom));
+  width: min(520px, calc(100vw - 36px));
+  max-height: min(360px, 44dvh);
+  overflow: auto;
+  padding: 14px 16px;
   border: 1px solid #75464a;
-  border-radius: 8px;
+  border-radius: 10px;
   color: #ffd0ca;
-  background: #24151a;
-  box-shadow: 0 10px 28px #0008;
-  font-size: 11px;
-  line-height: 1.45;
+  background: linear-gradient(145deg, #321b21, #211419);
+  box-shadow: inset 3px 0 #dc6863, 0 14px 38px #000b;
+  font-size: 13px;
+  line-height: 1.55;
   white-space: normal;
 }
 
-.mobile-bridge-control__error > span {
-  min-width: 0;
-  flex: 1;
-  overflow-wrap: anywhere;
+.mobile-bridge-error-toast__heading {
+  display: flex;
+  align-items: center;
+  gap: 9px;
+  color: #ffaaa2;
 }
 
-.mobile-bridge-control__error > button {
+.mobile-bridge-error-toast__heading strong {
+  flex: 1;
+  font-size: 14px;
+}
+
+.mobile-bridge-error-toast pre {
+  margin: 10px 0 0;
+  color: #ffe2de;
+  font: inherit;
+  white-space: pre-wrap;
+  overflow-wrap: anywhere;
+  user-select: text;
+}
+
+.mobile-bridge-error-toast__heading > button {
   width: 22px;
   height: 22px;
   flex: 0 0 auto;
@@ -110,7 +124,7 @@
   cursor: pointer;
 }
 
-.mobile-bridge-control__error > button:hover {
+.mobile-bridge-error-toast__heading > button:hover {
   background: #4a252b;
 }
 

@@ -8,6 +8,7 @@ import { ActivityPanel, ActivityTaskLabelContext } from './components/ActivityPa
 import { ChatPanel } from './components/ChatPanel';
 import { ConnectionBadge } from './components/ConnectionBadge';
 import { MobileBridgeControl } from './components/MobileBridgeControl';
+import { AIOrchestratorControl } from './components/AIOrchestratorControl';
 import { ProjectPanel } from './components/ProjectPanel';
 import { InstructionsDialog } from './components/InstructionsDialog';
 import { SettingsDialog } from './components/SettingsDialog';
@@ -5361,6 +5362,15 @@ function App() {
         <div className="brand"><span className="brand__emblem"><Sparkles size={19} /></span><span className="brand__name">NORMANDY</span><span className="brand__edition">DESKTOP</span></div>
           {!(activeSection === 'chat' && !personalMode) && <div className="topbar__context"><button type="button" className="topbar__project" onClick={() => navigateWorkspace('project')} title={personalMode ? 'Abrir workspace Projeto' : project || 'Nenhum projeto selecionado'}><FolderKanban size={15} /><span className="topbar__project-label">{personalMode ? 'PERFIL' : 'PROJETO'}</span><strong>{personalMode ? 'Conversa livre' : projectLabel}</strong><span className="topbar__project-action">{personalMode ? 'Abrir projeto' : 'Selecionar'}</span></button>{!personalMode && project && <span className="topbar__worktree" title={selectedWorktreeDirectory ?? project}><small>Worktree</small><strong>{activeWorktreeLabel || 'principal'}</strong></span>}</div>}
           <ConnectionBadge state={activeConnection} version={activeVersion} endpoint={activeEndpoint} otherInstanceDetected={personalMode ? false : otherOpenCodeInstance} onRetry={() => void (personalMode ? checkPersonalConnection() : checkConnection())} />
+          <AIOrchestratorControl
+            context={workspaceContext}
+            sessionId={sessionId}
+            executorAgentId={sessionId ? workspaceState.sessionStates[sessionId]?.agentId ?? workspaceState.defaultAgentId ?? 'build' : null}
+            providers={providers}
+            connectedProviderIds={connectedProviders}
+            currentModel={selectedModel}
+            enabled={isTauri() && !personalMode && activeConnection === 'connected' && Boolean(sessionId && workspaceContext.projectId && workspaceContext.worktreeId)}
+          />
           <MobileBridgeControl
             nativeAvailable={isTauri()}
             activeContext={activeMobileContext}

@@ -19,8 +19,8 @@ export interface PairedMobileDevice {
 export interface MobileBridgeStarted extends MobileBridgeStatus {
   running: true;
   endpoint: string;
-  pairingQrDataUrl: string;
-  pairingExpiresAtUnixMs: number;
+  pairingQrDataUrl: string | null;
+  pairingExpiresAtUnixMs: number | null;
 }
 
 export interface MobilePairingInvitation {
@@ -47,6 +47,24 @@ export interface MobileBridgeContextInput {
   providerReady: boolean;
   blockedReason: string | null;
 }
+
+export interface MobileBridgeCatalogTargetInput {
+  instance: 'project';
+  projectId: string;
+  worktreeId: string;
+  sessionId: string;
+  projectLabel: string;
+  worktreeLabel: string;
+  sessionTitle: string;
+  modelProviderId: string | null;
+  modelId: string | null;
+  modelVariant: string | null;
+  modelLabel: string | null;
+  directory: string;
+  providerReady: boolean;
+}
+
+export interface MobileBridgeCatalogEntry extends Omit<MobileBridgeCatalogTargetInput, 'directory' | 'providerReady' | 'instance' | 'modelProviderId' | 'modelId' | 'modelVariant'> {}
 
 export interface MobileBridgeContextSnapshot extends Omit<MobileBridgeContextInput, 'connected' | 'sending' | 'targetReady' | 'providerReady' | 'directory'> {
   contextRevision: number;
@@ -86,6 +104,23 @@ export interface MobileBridgeRequestReceipt {
   contextRevision: number;
   target: MobileBridgeRequestTarget;
   openCodeRequestId: string | null;
+}
+
+export type MobileOrchestratorApprovalKind = 'stageReview' | 'callLimit';
+export type MobileOrchestratorApprovalAction = 'approve' | 'revise' | 'pause' | 'continue';
+export interface MobileOrchestratorApprovalCard {
+  approvalId: string;
+  runId: string;
+  stageId: string;
+  stageTitle: string;
+  kind: MobileOrchestratorApprovalKind;
+  summary: string;
+  callsUsed: number;
+  elapsedMs: number;
+}
+export interface MobileOrchestratorApprovalDecision extends Omit<MobileOrchestratorApprovalCard, 'stageTitle' | 'kind' | 'summary' | 'callsUsed' | 'elapsedMs'> {
+  action: MobileOrchestratorApprovalAction;
+  instruction: string | null;
 }
 
 export const MAX_MOBILE_PROMPT_BYTES = 12 * 1024;
@@ -437,13 +472,24 @@ export const mobileBridge = {
   status: async (): Promise<MobileBridgeStatus> => parseStatus(await invoke<unknown>('mobile_bridge_status')),
   start: async (): Promise<MobileBridgeStarted> => {
     const result = objectValue(await invoke<unknown>('mobile_bridge_start'));
+    const pairingQrDataUrl = result.pairingQrDataUrl;
+    const pairingExpiresAtUnixMs = result.pairingExpiresAtUnixMs;
+    if (pairingQrDataUrl === null && pairingExpiresAtUnixMs === null) {
+      return {
+        running: true,
+        endpoint: loopbackEndpoint(result.endpoint),
+        pairingExpiresAtUnixMs: null,
+        pairingQrDataUrl: null,
+        pairedDevices: parsePairedDevices(result.pairedDevices),
+      };
+    }
     const invitation = parseInvitation(result);
     return {
       running: true,
       endpoint: loopbackEndpoint(result.endpoint),
       pairingExpiresAtUnixMs: invitation.pairingExpiresAtUnixMs,
       pairingQrDataUrl: invitation.pairingQrDataUrl,
-      pairedDevices: [],
+      pairedDevices: parsePairedDevices(result.pairedDevices),
     };
   },
   refreshPairing: async (): Promise<MobilePairingInvitation> => parseInvitation(await invoke<unknown>('mobile_bridge_pairing_refresh')),
@@ -457,6 +503,26 @@ export const mobileBridge = {
     }
     return result;
   },
+  setCatalog: async (targets: MobileBridgeCatalogTargetInput[]): Promise<number> =>
+    invoke<number>('mobile_bridge_catalog_set', { targets }),
+  publishOrchestratorApproval: async (card: MobileOrchestratorApprovalCard): Promise<void> => {
+    await invoke<void>('mobile_bridge_orchestrator_approval_publish', { card });
+  },
+  currentOrchestratorApproval: async (): Promise<MobileOrchestratorApprovalCard | null> => {
+    const value = await invoke<unknown>('mobile_bridge_orchestrator_approval_current');
+    return value === null ? null : parseOrchestratorApprovalCard(value);
+  },
+  takeOrchestratorApproval: async (approvalId: string, runId: string, stageId: string): Promise<MobileOrchestratorApprovalDecision | null> => {
+    const value = await invoke<unknown>('mobile_bridge_orchestrator_approval_take', { approvalId, runId, stageId });
+    if (value === null) return null;
+    const decision = parseOrchestratorApprovalDecision(value);
+    if (decision.approvalId !== approvalId || decision.runId !== runId || decision.stageId !== stageId) {
+      throw new Error('A decisão móvel não corresponde à execução e etapa aguardadas.');
+    }
+    return decision;
+  },
+  cancelOrchestratorApproval: (approvalId: string, runId: string, stageId: string): Promise<boolean> =>
+    invoke<boolean>('mobile_bridge_orchestrator_approval_cancel', { approvalId, runId, stageId }),
   claimPendingMessage: async (): Promise<MobileBridgeDesktopMessage | null> => {
     const result = await invoke<unknown>('mobile_bridge_message_claim');
     return result === null ? null : parseMobileBridgeDesktopMessage(result);
@@ -495,6 +561,33 @@ export const mobileBridge = {
     return receipt;
   },
 };
+
+export function parseOrchestratorApprovalCard(value: unknown): MobileOrchestratorApprovalCard {
+  const card = objectValue(value);
+  if (typeof card.approvalId !== 'string' || !UUID_PATTERN.test(card.approvalId)
+    || typeof card.runId !== 'string' || !UUID_PATTERN.test(card.runId)
+    || typeof card.stageId !== 'string' || !/^[A-Za-z0-9_-]{1,64}$/.test(card.stageId)
+    || typeof card.stageTitle !== 'string' || !card.stageTitle.trim() || card.stageTitle.length > 160
+    || !['stageReview', 'callLimit'].includes(String(card.kind))
+    || typeof card.summary !== 'string' || !card.summary.trim() || new TextEncoder().encode(card.summary).byteLength > 8 * 1024
+    || !Number.isSafeInteger(card.callsUsed) || (card.callsUsed as number) < 0 || (card.callsUsed as number) > 100
+    || !Number.isSafeInteger(card.elapsedMs) || (card.elapsedMs as number) < 0) {
+    throw new Error('O cartão de aprovação do Orchestrator não passou na validação.');
+  }
+  return card as unknown as MobileOrchestratorApprovalCard;
+}
+
+function parseOrchestratorApprovalDecision(value: unknown): MobileOrchestratorApprovalDecision {
+  const decision = objectValue(value);
+  if (typeof decision.approvalId !== 'string' || !UUID_PATTERN.test(decision.approvalId)
+    || typeof decision.runId !== 'string' || !UUID_PATTERN.test(decision.runId)
+    || typeof decision.stageId !== 'string' || !/^[A-Za-z0-9_-]{1,64}$/.test(decision.stageId)
+    || !['approve', 'revise', 'pause', 'continue'].includes(String(decision.action))
+    || !(decision.instruction === null || (typeof decision.instruction === 'string' && decision.instruction.length <= 2_000))) {
+    throw new Error('A decisão de aprovação do Orchestrator não passou na validação.');
+  }
+  return decision as unknown as MobileOrchestratorApprovalDecision;
+}
 
 export function mobileBridgeErrorMessage(reason: unknown): string {
   if (typeof reason === 'string' && reason.trim()) return reason;

@@ -26,6 +26,7 @@ mod mobile_bridge;
 mod normandy_qa_bridge;
 mod normandy_qa_mcp;
 mod opencode_v2;
+mod orchestrator_run_store;
 mod project_assets;
 mod project_environment;
 mod project_finish_stage;
@@ -61,6 +62,10 @@ struct Health {
 struct Session {
     id: String,
     title: String,
+    #[serde(default, skip_serializing)]
+    agent: Option<String>,
+    #[serde(default, skip_serializing)]
+    permissions: Option<serde_json::Value>,
     #[serde(default, skip_serializing_if = "Option::is_none")]
     active: Option<bool>,
     #[allow(dead_code)]
@@ -6565,6 +6570,66 @@ async fn opencode_auto_provider_catalog(
 }
 
 #[tauri::command]
+async fn opencode_qa_supervisor_agent_catalog(
+    directory: String,
+    session_id: String,
+    service: State<'_, OpenCodeService>,
+) -> Result<serde_json::Value, String> {
+    if !cfg!(debug_assertions) {
+        return Err("O diagnóstico do agente está disponível somente na build QA de desenvolvimento.".into());
+    }
+    if !valid_session_id(&session_id) {
+        return Err("A sessão para o diagnóstico do catálogo QA é inválida.".into());
+    }
+
+    let manifest_directory = PathBuf::from(env!("CARGO_MANIFEST_DIR"));
+    let repository_root = manifest_directory
+        .parent()
+        .ok_or("Não foi possível confirmar a raiz da build QA.")?;
+    let qa_directory = repository_root
+        .join(".opencode-v2.2.5")
+        .join("ai-orchestrator-qa");
+    let marker = std::fs::read_to_string(qa_directory.join("README.md"))
+        .map_err(|_| "O marcador do workspace QA não está disponível.".to_string())?;
+    if !marker.contains("# AI Orchestrator isolated QA workspace") {
+        return Err("O diretório não possui o marcador exclusivo do AI Orchestrator QA.".into());
+    }
+    let expected_directory = project_catalog_directory(Some(
+        qa_directory.to_string_lossy().into_owned(),
+    ))?;
+    let selected_directory = project_catalog_directory(Some(directory))?;
+    if !same_project_directory(&expected_directory, &selected_directory) {
+        return Err("O catálogo do agente foi restringido ao workspace AI Orchestrator QA.".into());
+    }
+
+    let target = service.target(false)?;
+    if target.version != OPENCODE_V2_VERSION {
+        return Err("O diagnóstico exige o OpenCode v2.2.5 do ambiente QA.".into());
+    }
+    let session = opencode_v2::get_session_with_timeout(
+        &target.base_url,
+        &session_id,
+        &target.credentials,
+        Duration::from_secs(8),
+    )
+    .await?;
+    validate_project_session_location(&selected_directory, session.directory.as_deref())?;
+    let catalog = opencode_v2::agent_catalog_summary(
+        &target.base_url,
+        &target.version,
+        &selected_directory,
+        &target.credentials,
+    )
+    .await?;
+    Ok(serde_json::json!({
+        "version": target.version,
+        "directory": selected_directory,
+        "sessionId": session_id,
+        "catalog": catalog,
+    }))
+}
+
+#[tauri::command]
 async fn opencode_auto_provider_oauth_start<R: tauri::Runtime>(
     provider_id: String,
     method_id: String,
@@ -8157,6 +8222,283 @@ fn opencode_task_operation_update<R: tauri::Runtime>(
 }
 
 #[tauri::command]
+async fn opencode_task_operation_reconcile<R: tauri::Runtime>(
+    operation_id: String,
+    instance_id: String,
+    request_id: String,
+    session_id: String,
+    app: AppHandle<R>,
+    coordinator: State<'_, task_coordinator::TaskCoordinator>,
+    registry: State<'_, project_registry::ProjectRegistryService>,
+    service: State<'_, OpenCodeService>,
+) -> Result<task_coordinator::TaskOperation, String> {
+    if !valid_manual_request_id(&operation_id) || !valid_manual_request_id(&instance_id)
+        || !valid_manual_request_id(&request_id) || !valid_manual_request_id(&session_id) {
+        return Err("A correlação da resposta OpenCode não passou na validação.".into());
+    }
+    let operation = coordinator.snapshot()?.operations.into_iter().find(|operation| {
+        operation.operation_id == operation_id && operation.instance_id == instance_id
+    }).ok_or("A operação não existe no TaskCoordinator.")?;
+    if operation.instance != "project" || operation.session_id.as_deref() != Some(&session_id)
+        || operation.request_id.as_deref() != Some(&request_id)
+        || !matches!(operation.status, task_coordinator::OperationStatus::Failed
+            | task_coordinator::OperationStatus::Unconfirmed | task_coordinator::OperationStatus::Completed) {
+        return Err("A operação não está em um estado reconciliável para este RequestId/sessão.".into());
+    }
+    let directory = registry.validate_task_directory(
+        &app,
+        operation.project_id.as_deref().ok_or("A operação não contém ProjectId.")?,
+        operation.worktree_id.as_deref().ok_or("A operação não contém WorktreeId.")?,
+        &operation.directory,
+    )?;
+    let target = service.target(false)?;
+    verified_project_session_directory(&target.base_url, directory.clone(), &session_id, &target.credentials).await?;
+    let raw_messages = opencode_v2::messages_for_directory(
+        &target.base_url, &target.version, &directory, &session_id, &target.credentials,
+    ).await?;
+    let history = opencode_v2::history(
+        &serde_json::json!({ "data": raw_messages }),
+        &session_id,
+    )?;
+    let has_user_request = open_code_history_has_user_request(&history, &request_id, &session_id);
+    if !has_user_request {
+        return Err("O histórico OpenCode não confirma a mensagem de usuário deste RequestId.".into());
+    }
+    let assistant = find_confirmed_open_code_assistant(
+        &history,
+        &request_id,
+        &session_id,
+        operation.provider_id.as_deref(),
+        operation.model_id.as_deref(),
+        operation.variant.as_deref(),
+    )
+    .ok_or("O histórico não contém uma resposta pública completa do modelo/provider desta operação.")?;
+    let assistant_message_id = open_code_history_field(assistant, "id")
+        .and_then(serde_json::Value::as_str)
+        .ok_or("A resposta OpenCode não contém AssistantMessageId.")?;
+    let operation = coordinator.reconcile_confirmed_history_response(
+        &operation_id, &instance_id, &directory, &session_id, &request_id, assistant_message_id,
+    )?;
+    stop_session_event_watch(&service, &directory, &session_id);
+    emit_task_operation(&app, operation.clone());
+    Ok(operation)
+}
+
+#[tauri::command]
+async fn opencode_orchestrator_run_begin<R: tauri::Runtime>(
+    directory: String,
+    input: orchestrator_run_store::BeginOrchestratorRunInput,
+    app: AppHandle<R>,
+    registry: State<'_, project_registry::ProjectRegistryService>,
+    service: State<'_, OpenCodeService>,
+    coordinator: State<'_, task_coordinator::TaskCoordinator>,
+) -> Result<orchestrator_run_store::OrchestratorRunRecord, String> {
+    let directory = registry.validate_task_directory(
+        &app,
+        &input.project_id,
+        &input.worktree_id,
+        &directory,
+    )?;
+    let target = service.target(false)?;
+    verified_project_session_directory(
+        &target.base_url,
+        directory.clone(),
+        &input.executor_session_id,
+        &target.credentials,
+    )
+    .await?;
+    verified_project_session_directory(
+        &target.base_url,
+        directory,
+        &input.supervisor_session_id,
+        &target.credentials,
+    )
+    .await?;
+    coordinator.begin_orchestrator_run(input)
+}
+
+#[tauri::command]
+fn opencode_orchestrator_runs_list<R: tauri::Runtime>(
+    directory: String,
+    project_id: String,
+    worktree_id: String,
+    app: AppHandle<R>,
+    registry: State<'_, project_registry::ProjectRegistryService>,
+    coordinator: State<'_, task_coordinator::TaskCoordinator>,
+) -> Result<Vec<orchestrator_run_store::OrchestratorRunRecord>, String> {
+    registry.validate_task_directory(&app, &project_id, &worktree_id, &directory)?;
+    coordinator.list_orchestrator_runs(&project_id, &worktree_id)
+}
+
+#[tauri::command]
+fn opencode_orchestrator_run_decision<R: tauri::Runtime>(
+    directory: String,
+    input: orchestrator_run_store::RecordOrchestratorDecisionInput,
+    app: AppHandle<R>,
+    registry: State<'_, project_registry::ProjectRegistryService>,
+    coordinator: State<'_, task_coordinator::TaskCoordinator>,
+) -> Result<orchestrator_run_store::OrchestratorRunRecord, String> {
+    registry.validate_task_directory(&app, &input.project_id, &input.worktree_id, &directory)?;
+    coordinator.record_orchestrator_decision(input)
+}
+
+#[tauri::command]
+fn opencode_orchestrator_run_report<R: tauri::Runtime>(
+    directory: String,
+    input: orchestrator_run_store::RecordOrchestratorReportInput,
+    app: AppHandle<R>,
+    registry: State<'_, project_registry::ProjectRegistryService>,
+    coordinator: State<'_, task_coordinator::TaskCoordinator>,
+) -> Result<orchestrator_run_store::OrchestratorRunRecord, String> {
+    registry.validate_task_directory(&app, &input.project_id, &input.worktree_id, &directory)?;
+    coordinator.record_orchestrator_report(input)
+}
+
+#[tauri::command]
+fn opencode_orchestrator_run_finish<R: tauri::Runtime>(
+    directory: String,
+    project_id: String,
+    worktree_id: String,
+    run_id: String,
+    status: String,
+    app: AppHandle<R>,
+    registry: State<'_, project_registry::ProjectRegistryService>,
+    coordinator: State<'_, task_coordinator::TaskCoordinator>,
+) -> Result<orchestrator_run_store::OrchestratorRunRecord, String> {
+    registry.validate_task_directory(&app, &project_id, &worktree_id, &directory)?;
+    coordinator.finish_orchestrator_run(&project_id, &worktree_id, &run_id, &status)
+}
+
+#[tauri::command]
+fn opencode_orchestrator_run_final_review_prepare<R: tauri::Runtime>(
+    directory: String,
+    input: orchestrator_run_store::PrepareFinalReviewResumeInput,
+    app: AppHandle<R>,
+    registry: State<'_, project_registry::ProjectRegistryService>,
+    coordinator: State<'_, task_coordinator::TaskCoordinator>,
+) -> Result<orchestrator_run_store::OrchestratorRunRecord, String> {
+    registry.validate_task_directory(&app, &input.project_id, &input.worktree_id, &directory)?;
+    coordinator.prepare_final_review_resume(input)
+}
+
+#[tauri::command]
+fn opencode_orchestrator_run_final_review_call_limit_decision<R: tauri::Runtime>(
+    directory: String,
+    input: orchestrator_run_store::FinalReviewResumeDecisionInput,
+    app: AppHandle<R>,
+    registry: State<'_, project_registry::ProjectRegistryService>,
+    coordinator: State<'_, task_coordinator::TaskCoordinator>,
+) -> Result<orchestrator_run_store::OrchestratorRunRecord, String> {
+    registry.validate_task_directory(&app, &input.project_id, &input.worktree_id, &directory)?;
+    coordinator.record_final_review_call_limit_decision(input)
+}
+
+#[tauri::command]
+fn opencode_orchestrator_run_final_review_claim<R: tauri::Runtime>(
+    directory: String,
+    input: orchestrator_run_store::ClaimFinalReviewResumeInput,
+    app: AppHandle<R>,
+    registry: State<'_, project_registry::ProjectRegistryService>,
+    coordinator: State<'_, task_coordinator::TaskCoordinator>,
+) -> Result<orchestrator_run_store::OrchestratorRunRecord, String> {
+    registry.validate_task_directory(&app, &input.project_id, &input.worktree_id, &directory)?;
+    coordinator.claim_final_review_resume(input)
+}
+
+fn open_code_history_field<'a>(
+    message: &'a serde_json::Value,
+    field: &str,
+) -> Option<&'a serde_json::Value> {
+    message
+        .get(field)
+        .or_else(|| message.get("info").and_then(|info| info.get(field)))
+}
+
+fn open_code_history_role(message: &serde_json::Value) -> Option<&str> {
+    message
+        .get("info")
+        .and_then(|info| info.get("role"))
+        .and_then(serde_json::Value::as_str)
+        .or_else(|| message.get("type").and_then(serde_json::Value::as_str))
+}
+
+fn open_code_history_has_user_request(
+    history: &[serde_json::Value],
+    request_id: &str,
+    session_id: &str,
+) -> bool {
+    history.iter().any(|message| {
+        open_code_history_role(message) == Some("user")
+            && open_code_history_field(message, "id")
+                .and_then(serde_json::Value::as_str)
+                == Some(request_id)
+            && open_code_history_session_matches(message, session_id)
+    })
+}
+
+fn open_code_history_session_matches(message: &serde_json::Value, session_id: &str) -> bool {
+    open_code_history_field(message, "sessionID")
+        .and_then(serde_json::Value::as_str)
+        .is_none_or(|message_session_id| message_session_id == session_id)
+}
+
+fn open_code_history_model_matches(
+    message: &serde_json::Value,
+    provider_id: Option<&str>,
+    model_id: Option<&str>,
+    variant: Option<&str>,
+) -> bool {
+    let Some(model) = open_code_history_field(message, "model") else {
+        return false;
+    };
+    let variant_matches = variant.map_or_else(
+        || model["variant"].as_str().is_none_or(|value| value == "default"),
+        |expected| model["variant"].as_str() == Some(expected),
+    );
+    model["providerID"].as_str() == provider_id
+        && model["id"].as_str().or_else(|| model["modelID"].as_str()) == model_id
+        && variant_matches
+}
+
+fn open_code_history_has_public_text(message: &serde_json::Value) -> bool {
+    message
+        .get("content")
+        .and_then(serde_json::Value::as_array)
+        .or_else(|| message.get("parts").and_then(serde_json::Value::as_array))
+        .is_some_and(|parts| {
+            parts.iter().any(|part| {
+                part["type"].as_str() == Some("text")
+                    && part["text"]
+                        .as_str()
+                        .is_some_and(|text| !text.trim().is_empty())
+            })
+        })
+}
+
+fn find_confirmed_open_code_assistant<'a>(
+    history: &'a [serde_json::Value],
+    request_id: &str,
+    session_id: &str,
+    provider_id: Option<&str>,
+    model_id: Option<&str>,
+    variant: Option<&str>,
+) -> Option<&'a serde_json::Value> {
+    history.iter().rev().find(|message| {
+        open_code_history_role(message) == Some("assistant")
+            && open_code_history_field(message, "parentID")
+                .and_then(serde_json::Value::as_str)
+                == Some(request_id)
+            && open_code_history_session_matches(message, session_id)
+            && open_code_history_field(message, "time")
+                .and_then(|time| time.get("completed"))
+                .and_then(serde_json::Value::as_u64)
+                .is_some()
+            && open_code_history_model_matches(message, provider_id, model_id, variant)
+            && open_code_history_has_public_text(message)
+    })
+}
+
+#[tauri::command]
 async fn opencode_task_operation_cancel<R: tauri::Runtime>(
     operation_id: String,
     instance_id: String,
@@ -8551,6 +8893,7 @@ async fn opencode_auto_send(
     visual_analysis_id: Option<String>,
     operation_id: Option<String>,
     operation_instance_id: Option<String>,
+    agent_override: Option<String>,
     service: State<'_, OpenCodeService>,
     app: AppHandle,
 ) -> Result<serde_json::Value, String> {
@@ -8607,7 +8950,7 @@ async fn opencode_auto_send(
         &target.version,
         true,
         forms_supported,
-        None,
+        agent_override.as_deref(),
         &directory,
         session_id.as_deref(),
         &outgoing_text,
@@ -8899,6 +9242,34 @@ async fn opencode_personal_session_is_active(
 ) -> Result<bool, String> {
     let (target, _directory) = personal_target_and_directory(&service, &app, true)?;
     opencode_v2::session_is_active(&target.base_url, &session_id, &target.credentials).await
+}
+
+#[tauri::command]
+async fn opencode_auto_session_model_restore(
+    directory: String,
+    session_id: String,
+    provider_id: String,
+    model_id: String,
+    variant: Option<String>,
+    agent_id: String,
+    service: State<'_, OpenCodeService>,
+) -> Result<(), String> {
+    let directory = project_catalog_directory(Some(directory))?;
+    let target = service.target(true)?;
+    verified_project_session_directory(&target.base_url, directory.clone(), &session_id, &target.credentials).await?;
+    let snapshot = opencode_v2::provider_snapshot(&target.base_url, &directory, &target.credentials).await?;
+    let model = snapshot["catalog"]["all"].as_array().into_iter().flatten()
+        .find(|provider| provider["id"].as_str() == Some(&provider_id))
+        .and_then(|provider| provider["models"].get(&model_id))
+        .ok_or("O modelo original não está mais configurado; não foi possível restaurar a sessão.")?;
+    if model["capabilities"]["input"]["text"].as_bool() != Some(true) {
+        return Err("O modelo original não confirma entrada de texto; não foi possível restaurar a sessão.".into());
+    }
+    if variant.as_deref().is_some_and(|selected| model["variants"].get(selected).is_none()) {
+        return Err("A variante original não está mais disponível; não foi possível restaurar a sessão.".into());
+    }
+    opencode_v2::set_session_model(&target.base_url, &session_id, &provider_id, &model_id, variant.as_deref(), &target.credentials).await?;
+    opencode_v2::set_session_agent(&target.base_url, &session_id, &target.version, &agent_id, &target.credentials).await
 }
 
 #[tauri::command]
@@ -11428,6 +11799,19 @@ pub fn run() {
                     .map_err(|_| std::io::Error::other("A configuração MCP está indisponível."))? =
                     Some(config);
             }
+            let pairing_store_dir = app
+                .path()
+                .app_local_data_dir()
+                .map_err(|error| std::io::Error::other(error.to_string()))?;
+            app.state::<task_coordinator::TaskCoordinator>()
+                .configure_orchestrator_storage(pairing_store_dir.clone(), &app.config().identifier)
+                .map_err(std::io::Error::other)?;
+            app.state::<mobile_bridge::MobileBridge>()
+                .configure_pairing_store(pairing_store_dir.clone(), &app.config().identifier)
+                .map_err(|error| std::io::Error::other(error))?;
+            app.state::<mobile_bridge::MobileBridge>()
+                .configure_web_push_store(pairing_store_dir, &app.config().identifier)
+                .map_err(std::io::Error::other)?;
             let service = app.state::<OpenCodeService>();
             let planning_enabled = read_structured_planning_preference(app.handle())
                 .map_err(|error| std::io::Error::other(error))?;
@@ -11464,6 +11848,11 @@ pub fn run() {
             mobile_bridge::mobile_bridge_pairing_cancel,
             mobile_bridge::mobile_bridge_device_revoke,
             mobile_bridge::mobile_bridge_context_set,
+            mobile_bridge::mobile_bridge_catalog_set,
+            mobile_bridge::mobile_bridge_orchestrator_approval_publish,
+            mobile_bridge::mobile_bridge_orchestrator_approval_current,
+            mobile_bridge::mobile_bridge_orchestrator_approval_take,
+            mobile_bridge::mobile_bridge_orchestrator_approval_cancel,
             mobile_bridge::mobile_bridge_message_claim,
             mobile_bridge::mobile_bridge_message_complete,
             mobile_bridge::mobile_bridge_message_status,
@@ -11560,6 +11949,15 @@ pub fn run() {
             opencode_task_operation_attach_session,
             opencode_task_operation_associate_request,
             opencode_task_operation_update,
+            opencode_task_operation_reconcile,
+            opencode_orchestrator_run_begin,
+            opencode_orchestrator_runs_list,
+            opencode_orchestrator_run_decision,
+            opencode_orchestrator_run_report,
+            opencode_orchestrator_run_finish,
+            opencode_orchestrator_run_final_review_prepare,
+            opencode_orchestrator_run_final_review_call_limit_decision,
+            opencode_orchestrator_run_final_review_claim,
             opencode_task_operation_cancel,
             opencode_auto_watch_session,
             opencode_auto_unwatch_session,
@@ -11570,6 +11968,7 @@ pub fn run() {
             opencode_auto_form_reply,
             opencode_auto_form_cancel,
             opencode_auto_send,
+            opencode_auto_session_model_restore,
             visual_preview::visual_preview_generate,
             visual_preview::visual_preview_retry_screenshot,
             visual_preview::visual_preview_apply,
@@ -11580,6 +11979,7 @@ pub fn run() {
             visual_preview::visual_preview_unwatch_execution,
             visual_preview::visual_preview_abort_execution,
             opencode_auto_provider_catalog,
+            opencode_qa_supervisor_agent_catalog,
             opencode_auto_provider_oauth_start,
             opencode_auto_provider_oauth_complete,
             opencode_auto_provider_oauth_cancel,
@@ -11671,10 +12071,12 @@ mod tests {
         correlate_live_task_progress, correlate_live_task_request, default_mirror_memory,
         default_port_is_occupied, delete_session, detect_existing_opencode_process,
         ensure_task_planning_instruction, event_stream_client, get_json,
-        history_contains_committed_todowrite, http_client, instruction_context_status,
+        find_confirmed_open_code_assistant, history_contains_committed_todowrite,
+        http_client, instruction_context_status,
         instruction_path_is_within, instruction_status_files, load_mirror_memory, local_url,
         local_vision_prompt, mirror_autonomy_cooldown_remaining, mirror_context,
         mirror_read_result, mirror_snapshot_path, new_personal_provider_error, now_millis,
+        open_code_history_has_user_request,
         official_openai_oauth_url, official_opencode_console_oauth_url, openai_oauth_authorize,
         openai_oauth_callback, opencode_abort_session, opencode_config_content_with_question_deny,
         opencode_config_content_with_task_planning,
@@ -11754,6 +12156,111 @@ mod tests {
         );
         assert_eq!(snapshot.pending_forms.len(), 1);
         assert_eq!(snapshot.session_active, Some(false));
+    }
+
+    #[test]
+    fn reconciles_225_info_parts_history_by_request_session_model_and_completed_assistant() {
+        let request_id = "msg_user_225";
+        let session_id = "ses_qa_225";
+        let history = vec![
+            serde_json::json!({
+                "info": {"role":"user","id":request_id,"sessionID":session_id,"time":{"created":10}},
+                "parts": [{"type":"text","text":"prompt"}]
+            }),
+            serde_json::json!({
+                "info": {
+                    "role":"assistant","id":"msg_assistant_225","parentID":request_id,
+                    "sessionID":session_id,"time":{"created":11,"completed":20},
+                    "model":{"providerID":"openai","modelID":"gpt-6-luna","variant":"default"}
+                },
+                "parts": [{"type":"text","text":"resposta pública concluída"}]
+            }),
+            serde_json::json!({
+                "info": {"role":"idle","id":"msg_idle_225","parentID":request_id,"sessionID":session_id},
+                "parts": []
+            }),
+        ];
+
+        assert!(open_code_history_has_user_request(&history, request_id, session_id));
+        let assistant = find_confirmed_open_code_assistant(
+            &history,
+            request_id,
+            session_id,
+            Some("openai"),
+            Some("gpt-6-luna"),
+            None,
+        )
+        .expect("recover the completed public assistant response from v2.2.5 info/parts");
+        assert_eq!(assistant["info"]["id"], "msg_assistant_225");
+
+        assert!(find_confirmed_open_code_assistant(
+            &history,
+            request_id,
+            "ses_other",
+            Some("openai"),
+            Some("gpt-6-luna"),
+            None,
+        )
+        .is_none());
+        assert!(find_confirmed_open_code_assistant(
+            &history,
+            request_id,
+            session_id,
+            Some("openai"),
+            Some("different-model"),
+            None,
+        )
+        .is_none());
+    }
+
+    #[test]
+    fn reconciles_raw_v225_api_messages_after_the_frontend_info_parts_projection() {
+        let request_id = "msg_raw_user";
+        let session_id = "ses_raw_qa";
+        let raw = serde_json::json!({"data":[
+            {"type":"user","id":request_id,"time":{"created":10},"text":"prompt"},
+            {
+                "type":"assistant","id":"msg_raw_assistant","parentID":request_id,
+                "time":{"created":11,"completed":20},
+                "model":{"providerID":"openai","id":"gpt-6-luna","variant":"default"},
+                "content":[{"type":"text","text":"response"}]
+            },
+            {"type":"idle","id":"msg_raw_idle","outcome":"succeeded","time":{"created":21}}
+        ]});
+        let projected = opencode_v2::history(&raw, session_id).expect("project v2.2.5 API messages");
+
+        assert!(open_code_history_has_user_request(&projected, request_id, session_id));
+        let assistant = find_confirmed_open_code_assistant(
+            &projected,
+            request_id,
+            session_id,
+            Some("openai"),
+            Some("gpt-6-luna"),
+            None,
+        )
+        .expect("projected info/parts response remains reconciliable");
+        assert_eq!(assistant["info"]["id"], "msg_raw_assistant");
+        assert_eq!(assistant["info"]["model"]["modelID"], "gpt-6-luna");
+    }
+
+    #[test]
+    fn history_reconciliation_keeps_legacy_top_level_message_compatibility() {
+        let history = vec![serde_json::json!({
+            "type":"assistant","id":"assistant_old","parentID":"request_old",
+            "time":{"completed":42},
+            "model":{"providerID":"local","id":"model-old"},
+            "content":[{"type":"text","text":"legacy response"}]
+        })];
+        let assistant = find_confirmed_open_code_assistant(
+            &history,
+            "request_old",
+            "session_old",
+            Some("local"),
+            Some("model-old"),
+            None,
+        )
+        .expect("preserve legacy top-level history layout");
+        assert_eq!(assistant["id"], "assistant_old");
     }
 
     #[test]
