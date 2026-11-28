@@ -327,138 +327,6 @@ fn project_name(directory: &Path) -> String {
         .collect()
 }
 
-fn logical_project_name(directory: &Path) -> String {
-    let name = project_name(directory);
-    let word_end = name
-        .find(|character: char| character.is_whitespace() || matches!(character, '-' | '_'))
-        .unwrap_or(name.len());
-    let first_word = &name[..word_end];
-    if ["gta", "api", "ai", "qa", "ui", "3d"]
-        .iter()
-        .any(|acronym| first_word.eq_ignore_ascii_case(acronym))
-    {
-        format!("{}{}", first_word.to_ascii_uppercase(), &name[word_end..])
-    } else {
-        name
-    }
-}
-
-fn path_is_strict_descendant(root: &Path, child: &Path) -> bool {
-    let root = normalize_path(root);
-    let child = normalize_path(child);
-    child.starts_with(&format!("{root}\\"))
-}
-
-fn project_index_for_logical_root(
-    file: &RegistryFile,
-    logical_root: &Path,
-) -> Result<Option<usize>, String> {
-    let matches = file
-        .projects
-        .iter()
-        .enumerate()
-        .filter_map(|(index, project)| {
-            if project.worktrees.is_empty() {
-                return None;
-            }
-            let mut common_directory: Option<String> = None;
-            for worktree in &project.worktrees {
-                if !path_is_strict_descendant(logical_root, Path::new(&worktree.directory)) {
-                    return None;
-                }
-                let common = worktree.git_common_directory.as_ref()?;
-                let common = normalize_path(Path::new(common));
-                if common_directory
-                    .as_ref()
-                    .is_some_and(|existing| existing != &common)
-                {
-                    return None;
-                }
-                common_directory = Some(common);
-            }
-            common_directory.map(|_| index)
-        })
-        .collect::<Vec<_>>();
-    if matches.len() > 1 {
-        return Err("A pasta agrupadora contém worktrees de mais de um projeto; nenhuma associação foi alterada.".into());
-    }
-    Ok(matches.first().copied())
-}
-
-fn verify_logical_root_worktree_identity(
-    project: &ProjectRecord,
-    logical_root: &Path,
-) -> Result<(), String> {
-    for worktree in &project.worktrees {
-        let directory = canonical_directory(&worktree.directory).map_err(|_| {
-            "Uma worktree do projeto lógico não está disponível; a associação foi preservada."
-                .to_string()
-        })?;
-        if !path_is_strict_descendant(logical_root, &directory) {
-            return Err(
-                "Todas as worktrees precisam permanecer dentro da pasta lógica do projeto.".into(),
-            );
-        }
-        let expected = worktree.git_common_directory.as_deref().ok_or(
-            "A identidade Git de uma worktree não está registrada; nenhuma reassociação foi feita.",
-        )?;
-        let actual = git_common_directory(&directory)
-            .ok_or("A identidade Git de uma worktree não pôde ser verificada; nenhuma reassociação foi feita.")?;
-        if normalize_path(&actual) != normalize_path(Path::new(expected)) {
-            return Err(
-                "A identidade Git de uma worktree mudou; nenhuma reassociação foi feita.".into(),
-            );
-        }
-    }
-    Ok(())
-}
-
-fn bind_logical_project_root(
-    file: &mut RegistryFile,
-    project_id: &str,
-    logical_root: &Path,
-) -> Result<ProjectRegistrySnapshot, String> {
-    let normalized_root = normalize_path(logical_root);
-    if file.projects.iter().any(|project| {
-        project.id != project_id
-            && (normalize_path(Path::new(&project.directory)) == normalized_root
-                || project
-                    .alternate_directories
-                    .iter()
-                    .any(|directory| normalize_path(Path::new(directory)) == normalized_root))
-    }) {
-        return Err(
-            "A pasta lógica já está associada a outro projeto; nenhum registro foi mesclado."
-                .into(),
-        );
-    }
-    let project = file
-        .projects
-        .iter_mut()
-        .find(|project| project.id == project_id)
-        .ok_or("O projeto não existe no catálogo.")?;
-    project
-        .alternate_directories
-        .retain(|directory| normalize_path(Path::new(directory)) != normalized_root);
-    let old_directory = project.directory.clone();
-    if normalize_path(Path::new(&old_directory)) != normalized_root
-        && !project.alternate_directories.iter().any(|directory| {
-            normalize_path(Path::new(directory)) == normalize_path(Path::new(&old_directory))
-        })
-    {
-        if project.alternate_directories.len() >= 32 {
-            return Err("O projeto atingiu o limite de caminhos alternativos.".into());
-        }
-        project.alternate_directories.push(old_directory);
-    }
-    project.directory = catalog_directory(logical_root);
-    project.name = logical_project_name(logical_root);
-    project.updated_at = now_millis();
-    let selected_worktree_id = project.selected_worktree_id.clone();
-    activate_project_tab(file, project_id, &selected_worktree_id);
-    Ok(ProjectRegistryService::snapshot(file))
-}
-
 fn validate_registry(file: &RegistryFile) -> Result<(), String> {
     if file.schema_version != SCHEMA_VERSION || file.projects.len() > MAX_PROJECTS {
         return Err("A versão ou o tamanho do catálogo de projetos não é suportado.".into());
@@ -1038,23 +906,6 @@ fn register_project_directory(
 ) -> Result<ProjectRegistrySnapshot, String> {
     let canonical_string = catalog_directory(canonical);
     let normalized = normalize_path(canonical);
-    if common.is_none() {
-        if let Some(index) = project_index_for_logical_root(file, canonical)? {
-            let project_id = file.projects[index].id.clone();
-            if file.projects.iter().any(|project| {
-                project.id != project_id
-                    && (normalize_path(Path::new(&project.directory)) == normalized
-                        || project
-                            .alternate_directories
-                            .iter()
-                            .any(|directory| normalize_path(Path::new(directory)) == normalized))
-            }) {
-                return Err("A pasta agrupadora já está cadastrada em outro projeto; nenhuma identidade foi mesclada.".into());
-            }
-            verify_logical_root_worktree_identity(&file.projects[index], canonical)?;
-            return bind_logical_project_root(file, &project_id, canonical);
-        }
-    }
     if let Some(existing) = file.projects.iter_mut().find(|project| {
         normalize_path(Path::new(&project.directory)) == normalized
             || project
@@ -1294,14 +1145,6 @@ fn reassociate_project_directory(
     canonical: &Path,
     common: Option<PathBuf>,
 ) -> Result<ProjectRegistrySnapshot, String> {
-    if common.is_none() {
-        if let Some(index) = project_index_for_logical_root(file, canonical)? {
-            if file.projects[index].id != project_id {
-                return Err("A pasta agrupadora corresponde a outro projeto já registrado.".into());
-            }
-            return bind_logical_project_root(file, project_id, canonical);
-        }
-    }
     let canonical_string = catalog_directory(canonical);
     let normalized = normalize_path(canonical);
     if file.projects.iter().any(|project| {
@@ -1587,104 +1430,82 @@ mod tests {
     }
 
     #[test]
-    fn registering_logical_container_reuses_project_and_preserves_worktree_metadata() {
-        let project_id = "00000000-0000-4000-8000-000000000051";
-        let main_id = "00000000-0000-4000-8000-000000000052";
-        let qa_id = "00000000-0000-4000-8000-000000000053";
-        let logical_root = Path::new(r"D:\Projetos\Games\Gta Cassino");
+    fn registering_the_container_folder_keeps_the_git_project_untouched() {
+        let container = r"D:\Projetos\Games\Gta Cassino";
+        let original = r"D:\Projetos\Games\Gta Cassino\openrp-original";
+        let qa = r"D:\Projetos\Games\Gta Cassino\openrp-qa";
         let common = r"D:\Projetos\Games\Gta Cassino\openrp-original\.git";
-        let mut project = record(project_id, r"D:\Projetos\Games\Gta Cassino\openrp-original");
-        project.name = "openrp-original".into();
-        project
-            .metadata
-            .insert("fixture".into(), "preserved".into());
-        project.worktrees[0].id = main_id.into();
-        project.worktrees[0].git_common_directory = Some(common.into());
-        project.worktrees[0].selected_session_id = Some("ses_main_preserved".into());
-        project.selected_worktree_id = main_id.into();
-        project.worktrees.push(ProjectWorktreeRef {
+        let git_id = "00000000-0000-4000-8000-000000000071";
+        let main_id = "00000000-0000-4000-8000-000000000072";
+        let qa_id = "00000000-0000-4000-8000-000000000073";
+        let container_id = "00000000-0000-4000-8000-000000000074";
+        let container_worktree_id = "00000000-0000-4000-8000-000000000075";
+        let mut git_project = record(git_id, original);
+        git_project.name = "openrp-original".into();
+        git_project.worktrees[0].id = main_id.into();
+        git_project.worktrees[0].git_common_directory = Some(common.into());
+        git_project.worktrees[0].selected_session_id = Some("ses_main_preserved".into());
+        git_project.selected_worktree_id = main_id.into();
+        git_project.worktrees.push(ProjectWorktreeRef {
             id: qa_id.into(),
-            directory: r"D:\Projetos\Games\Gta Cassino\openrp-qa".into(),
+            directory: qa.into(),
             git_common_directory: Some(common.into()),
             selected_session_id: Some("ses_qa_preserved".into()),
         });
-        let prior_main_directory = project.worktrees[0].directory.clone();
+        let mut container_project = record(container_id, container);
+        container_project.name = "Gta Cassino".into();
+        container_project.worktrees[0].id = container_worktree_id.into();
         let mut file = RegistryFile {
             schema_version: SCHEMA_VERSION,
-            projects: vec![project],
-            open_project_ids: vec![project_id.into()],
+            projects: vec![git_project, container_project],
+            open_project_ids: vec![git_id.into()],
             open_project_tabs: vec![ProjectTabRef {
-                project_id: project_id.into(),
+                project_id: git_id.into(),
                 worktree_id: main_id.into(),
             }],
-            selected_project_id: Some(project_id.into()),
+            selected_project_id: Some(git_id.into()),
         };
 
-        let project_index = project_index_for_logical_root(&file, logical_root)
-            .expect("find the uniquely grouped Git project")
-            .expect("a matching Git project exists");
-        assert_eq!(file.projects[project_index].id, project_id);
-        let snapshot = bind_logical_project_root(&mut file, project_id, logical_root)
-            .expect("associate existing project with its logical container");
-        let organized = &snapshot.projects[0];
-        assert_eq!(snapshot.projects.len(), 1);
-        assert_eq!(organized.id, project_id);
-        assert_eq!(organized.name, "GTA Cassino");
-        assert_eq!(organized.directory, catalog_directory(logical_root));
+        let snapshot =
+            register_project_directory(&mut file, Path::new(container), None).expect("register");
+
+        assert_eq!(file.projects.len(), 2);
+        let git = &file.projects[0];
+        assert_eq!(git.id, git_id);
+        assert_eq!(git.name, "openrp-original");
+        assert_eq!(git.directory, original);
+        assert_eq!(git.selected_worktree_id, main_id);
+        assert_eq!(git.worktrees.len(), 2);
+        assert_eq!(git.worktrees[0].id, main_id);
         assert_eq!(
-            organized.metadata.get("fixture").map(String::as_str),
-            Some("preserved")
-        );
-        assert_eq!(organized.worktrees.len(), 2);
-        assert_eq!(organized.worktrees[0].id, main_id);
-        assert_eq!(
-            organized.worktrees[0].selected_session_id.as_deref(),
+            git.worktrees[0].selected_session_id.as_deref(),
             Some("ses_main_preserved")
         );
-        assert_eq!(organized.worktrees[1].id, qa_id);
+        assert_eq!(git.worktrees[1].id, qa_id);
         assert_eq!(
-            organized.worktrees[1].selected_session_id.as_deref(),
+            git.worktrees[1].selected_session_id.as_deref(),
             Some("ses_qa_preserved")
         );
-        assert_eq!(organized.selected_worktree_id, main_id);
-        assert_eq!(snapshot.open_project_tabs[0].worktree_id, main_id);
-        assert!(organized
-            .alternate_directories
+        assert!(git
+            .worktrees
             .iter()
-            .any(|path| path == &prior_main_directory));
-    }
-
-    #[test]
-    fn logical_root_registration_refuses_to_merge_a_separate_project_record() {
-        let logical_root = r"D:\Projetos\Games\Gta Cassino";
-        let common = r"D:\Projetos\Games\Gta Cassino\openrp-original\.git";
-        let mut git_project = record(
-            "00000000-0000-4000-8000-000000000061",
-            r"D:\Projetos\Games\Gta Cassino\openrp-original",
-        );
-        git_project.worktrees[0].git_common_directory = Some(common.into());
-        git_project.worktrees.push(ProjectWorktreeRef {
-            id: "00000000-0000-4000-8000-000000000062".into(),
-            directory: r"D:\Projetos\Games\Gta Cassino\openrp-qa".into(),
-            git_common_directory: Some(common.into()),
-            selected_session_id: None,
-        });
-        let separate_root_project = record("00000000-0000-4000-8000-000000000063", logical_root);
-        let mut file = RegistryFile {
-            schema_version: SCHEMA_VERSION,
-            projects: vec![git_project, separate_root_project],
-            open_project_ids: Vec::new(),
-            open_project_tabs: Vec::new(),
-            selected_project_id: None,
-        };
-
-        assert!(register_project_directory(&mut file, Path::new(logical_root), None).is_err());
-        assert_eq!(file.projects.len(), 2);
+            .all(|worktree| normalize_path(Path::new(&worktree.directory))
+                != normalize_path(Path::new(container))));
+        assert!(git.alternate_directories.is_empty());
+        let container = &file.projects[1];
+        assert_eq!(container.id, container_id);
+        assert_eq!(container.name, "Gta Cassino");
+        assert_eq!(container.directory, r"D:\Projetos\Games\Gta Cassino");
+        assert_eq!(container.worktrees.len(), 1);
+        assert!(file
+            .open_project_tabs
+            .iter()
+            .any(|tab| tab.project_id == git_id && tab.worktree_id == main_id));
         assert_eq!(
-            file.projects[0].directory,
-            r"D:\Projetos\Games\Gta Cassino\openrp-original"
+            snapshot.selected_project_id.as_deref(),
+            Some(container_id),
+            "registering the plain folder still selects its own record"
         );
-        assert_eq!(file.projects[1].directory, logical_root);
     }
 
     #[test]

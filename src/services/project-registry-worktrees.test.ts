@@ -24,7 +24,7 @@ function registrySnapshot() {
   };
 }
 
-it('registers the aggregator as the logical root and reconciles linked worktrees without changing the active tab or session', async () => {
+it('registering a folder chains Git worktree reconciliation without changing the active tab or session', async () => {
   const snapshot = registrySnapshot();
   invokeMock
     .mockResolvedValueOnce(snapshot)
