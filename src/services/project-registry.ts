@@ -34,11 +34,23 @@ export interface ProjectAvailability {
 export interface ProjectRegistrySnapshot {
   schemaVersion: number;
   projects: ProjectRecord[];
+  repositoryGroups?: ProjectRepositoryGroup[];
   openProjectIds: string[];
   openProjectTabs: ProjectTabRef[];
   selectedProjectId: string | null;
   selectedWorktreeId: string | null;
   availability: ProjectAvailability[];
+}
+
+export interface ProjectRepositoryGroup {
+  principalProjectId: string;
+  projectIds: string[];
+}
+
+export interface WorkspaceProjectGroup {
+  principal: ProjectRecord;
+  projects: ProjectRecord[];
+  worktrees: Array<{ project: ProjectRecord; worktree: ProjectWorktreeRef }>;
 }
 
 export interface ProjectTabRef {
@@ -110,6 +122,20 @@ function validateSnapshot(value: unknown): ProjectRegistrySnapshot {
     }
     ids.add(project.id);
   }
+  if (snapshot.repositoryGroups !== undefined) {
+    if (!Array.isArray(snapshot.repositoryGroups)) throw new Error('O catálogo contém grupos de repositórios inválidos.');
+    const groupedProjectIds = new Set<string>();
+    for (const group of snapshot.repositoryGroups) {
+      if (!group || typeof group.principalProjectId !== 'string' || !Array.isArray(group.projectIds)
+        || group.projectIds.length === 0 || !group.projectIds.includes(group.principalProjectId)
+        || !snapshot.projects.some((project) => project.id === group.principalProjectId)
+        || group.projectIds.some((id) => typeof id !== 'string' || !ids.has(id) || groupedProjectIds.has(id))) {
+        throw new Error('O catálogo contém um grupo de repositórios inválido ou ambíguo.');
+      }
+      for (const id of group.projectIds) groupedProjectIds.add(id);
+    }
+    if (groupedProjectIds.size !== ids.size) throw new Error('O catálogo não agrupou todos os projetos.');
+  }
   const openTabs = new Set<string>();
   const openTabProjectIds = new Set<string>();
   for (const tab of snapshot.openProjectTabs) {
@@ -144,6 +170,34 @@ function validateSnapshot(value: unknown): ProjectRegistrySnapshot {
   }
   if (availabilityIds.size !== ids.size) throw new Error('O catálogo não informou disponibilidade para todos os projetos.');
   return snapshot as ProjectRegistrySnapshot;
+}
+
+export function workspaceProjectGroups(snapshot: ProjectRegistrySnapshot | null): WorkspaceProjectGroup[] {
+  if (!snapshot) return [];
+  const definitions = snapshot.repositoryGroups?.length
+    ? snapshot.repositoryGroups
+    : snapshot.projects.map((project) => ({ principalProjectId: project.id, projectIds: [project.id] }));
+  return definitions.flatMap((definition) => {
+    const registeredProjects = definition.projectIds
+      .map((id) => snapshot.projects.find((project) => project.id === id))
+      .filter((project): project is ProjectRecord => Boolean(project));
+    const principal = registeredProjects.find((project) => project.id === definition.principalProjectId);
+    if (!principal) return [];
+    const projects = [principal, ...registeredProjects.filter((project) => project.id !== principal.id)];
+    const seenDirectories = new Set<string>();
+    const worktrees = projects.flatMap((project) => project.worktrees.map((worktree) => ({ project, worktree })))
+      .filter(({ worktree }) => {
+        const key = normalizedProjectDirectory(worktree.directory);
+        if (!key || seenDirectories.has(key)) return false;
+        seenDirectories.add(key);
+        return true;
+      });
+    return [{ principal, projects, worktrees }];
+  });
+}
+
+export function workspaceWorktreeOptionValue(projectId: string, worktreeId: string): string {
+  return JSON.stringify([projectId, worktreeId]);
 }
 
 export function legacyProjectDirectoryCandidates(snapshot: ProjectRegistrySnapshot, projectId: ProjectId): string[] {

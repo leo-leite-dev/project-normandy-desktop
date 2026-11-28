@@ -1,7 +1,7 @@
 // @vitest-environment jsdom
-import { act, fireEvent, render, screen, waitFor } from '@testing-library/react';
+import { act, fireEvent, render, screen, waitFor, within } from '@testing-library/react';
 import { afterEach, expect, it, vi } from 'vitest';
-import type { ProjectRegistrySnapshot } from '../services/project-registry';
+import { workspaceWorktreeOptionValue, type ProjectRegistrySnapshot } from '../services/project-registry';
 import { taskCoordinator } from '../services/task-coordinator';
 import { workspaceStateStore, type WorkspaceContext } from '../services/workspace-state';
 import { workspaceSlotsStore } from '../services/workspace-slots';
@@ -200,4 +200,88 @@ it('refreshes all six isolated sessions, preserves forms and operations, and sch
     expect(mocks.workspaceSessionSnapshot).toHaveBeenNthCalledWith(index + 7, contexts[index]!.directory, `session-${index + 1}`);
   }
   view.unmount();
+});
+
+it('shows one principal repository and keeps linked worktrees selectable with their original IDs', () => {
+  for (let index = 0; index < 6; index += 1) workspaceSlotsStore.close(index);
+  const main = {
+    id: 'project-main', name: 'Normandy Desktop', directory: 'D:\\repos\\normandy', alternateDirectories: [],
+    worktrees: [{ id: 'worktree-main', directory: 'D:\\repos\\normandy', gitCommonDirectory: null, selectedSessionId: 'ses-main' }],
+    selectedWorktreeId: 'worktree-main', metadata: {}, createdAt: 1, updatedAt: 1,
+  };
+  const visualQa = {
+    id: 'project-visual-qa', name: 'Normandy-Visual-QA', directory: 'C:\\worktrees\\Normandy-Visual-QA', alternateDirectories: [],
+    worktrees: [{ id: 'worktree-visual-qa', directory: 'C:\\worktrees\\Normandy-Visual-QA', gitCommonDirectory: 'D:\\repos\\normandy\\.git', selectedSessionId: 'ses-visual-qa' }],
+    selectedWorktreeId: 'worktree-visual-qa', metadata: {}, createdAt: 2, updatedAt: 2,
+  };
+  const mobileBridge = {
+    id: 'project-mobile-bridge', name: 'Normandy-Mobile-Bridge', directory: 'C:\\worktrees\\Normandy-Mobile-Bridge', alternateDirectories: [],
+    worktrees: [{ id: 'worktree-mobile-bridge', directory: 'C:\\worktrees\\Normandy-Mobile-Bridge', gitCommonDirectory: 'D:\\repos\\normandy\\.git', selectedSessionId: 'ses-mobile-bridge' }],
+    selectedWorktreeId: 'worktree-mobile-bridge', metadata: {}, createdAt: 3, updatedAt: 3,
+  };
+  const snapshot: ProjectRegistrySnapshot = {
+    schemaVersion: 1,
+    projects: [main, visualQa, mobileBridge],
+    repositoryGroups: [{ principalProjectId: main.id, projectIds: [main.id, visualQa.id, mobileBridge.id] }],
+    openProjectIds: [main.id],
+    openProjectTabs: [{ projectId: main.id, worktreeId: 'worktree-main' }],
+    selectedProjectId: main.id,
+    selectedWorktreeId: 'worktree-main',
+    availability: [
+      { projectId: main.id, available: true, moved: false, directory: main.directory },
+      { projectId: visualQa.id, available: true, moved: false, directory: visualQa.directory },
+      { projectId: mobileBridge.id, available: true, moved: false, directory: mobileBridge.directory },
+    ],
+  };
+  workspaceSlotsStore.assign(0, { projectId: main.id, worktreeId: 'worktree-main', sessionId: 'ses-main' });
+  const props = {
+    snapshot,
+    providers: [],
+    connectedProviders: [],
+    connection: 'disconnected' as const,
+    nativeAvailable: false,
+    onSend: vi.fn(async () => true),
+    onCancel: vi.fn(async () => undefined),
+    onAnalyzeVisual: vi.fn(async () => { throw new Error('not used'); }),
+    onLoadVisualAnalyses: vi.fn(async () => []),
+    onFocus: vi.fn(),
+    onAddProject: vi.fn(),
+    onSelectModel: vi.fn(),
+  };
+
+  const view = render(<WorkspaceGrid {...props} />);
+  const projectPicker = screen.getByRole('combobox', { name: 'Projeto do card 1' }) as HTMLSelectElement;
+  const worktreePicker = screen.getByRole('combobox', { name: 'Worktree do card 1' }) as HTMLSelectElement;
+  const toolbarProjectPicker = screen.getByRole('combobox', { name: 'Selecionar projeto para abrir card' }) as HTMLSelectElement;
+  expect(projectPicker.options).toHaveLength(1);
+  expect(projectPicker.options[0]?.textContent).toBe('Normandy Desktop');
+  expect(projectPicker.value).toBe(main.id);
+  expect(toolbarProjectPicker.options).toHaveLength(2);
+  expect(worktreePicker.options).toHaveLength(3);
+
+  fireEvent.change(worktreePicker, { target: { value: workspaceWorktreeOptionValue(visualQa.id, 'worktree-visual-qa') } });
+  expect(workspaceSlotsStore.get().slots[0]).toEqual({
+    projectId: visualQa.id,
+    worktreeId: 'worktree-visual-qa',
+    sessionId: 'ses-visual-qa',
+  });
+  expect(projectPicker.value).toBe(main.id);
+
+  const emptyProjectPicker = screen.getByRole('combobox', { name: 'Projeto para slot 2' }) as HTMLSelectElement;
+  const emptyWorktreePicker = screen.getByRole('combobox', { name: 'Worktree para slot 2' }) as HTMLSelectElement;
+  expect(emptyProjectPicker.options).toHaveLength(2);
+  fireEvent.change(emptyProjectPicker, { target: { value: main.id } });
+  expect(emptyWorktreePicker.options).toHaveLength(4);
+  fireEvent.change(emptyWorktreePicker, { target: { value: workspaceWorktreeOptionValue(mobileBridge.id, 'worktree-mobile-bridge') } });
+  const secondEmptySlot = screen.getByText('Slot 2 livre').closest('article');
+  expect(secondEmptySlot).toBeTruthy();
+  fireEvent.click(within(secondEmptySlot!).getByRole('button', { name: 'Abrir conversa' }));
+  expect(workspaceSlotsStore.get().slots[1]).toEqual({
+    projectId: mobileBridge.id,
+    worktreeId: 'worktree-mobile-bridge',
+    sessionId: 'ses-mobile-bridge',
+  });
+  view.unmount();
+  workspaceSlotsStore.close(0);
+  workspaceSlotsStore.close(1);
 });

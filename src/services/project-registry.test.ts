@@ -1,5 +1,10 @@
 import { describe, expect, it } from 'vitest';
-import { legacyProjectDirectoryCandidates, projectWorkspaceContextForDirectory, type ProjectRegistrySnapshot } from './project-registry';
+import {
+  legacyProjectDirectoryCandidates,
+  projectWorkspaceContextForDirectory,
+  workspaceProjectGroups,
+  type ProjectRegistrySnapshot,
+} from './project-registry';
 
 describe('compatibilidade dos caminhos legados de projeto', () => {
   it('retém caminho atual, aliases e worktrees sem duplicar a mesma pasta', () => {
@@ -49,5 +54,46 @@ describe('compatibilidade dos caminhos legados de projeto', () => {
     expect(projectWorkspaceContextForDirectory(snapshot, 'C:\\Projetos\\unknown')).toEqual({
       instance: 'project', projectId: null, worktreeId: null, directory: 'C:\\Projetos\\unknown',
     });
+  });
+
+  it('agrupa registros pela identidade do repositório e mantém clones independentes separados', () => {
+    const snapshot: ProjectRegistrySnapshot = {
+      schemaVersion: 1,
+      projects: [
+        {
+          id: 'repo-main', name: 'Normandy Desktop', directory: 'D:\\repos\\normandy', alternateDirectories: [],
+          worktrees: [{ id: 'tree-main', directory: 'D:\\repos\\normandy', gitCommonDirectory: 'D:\\repos\\normandy\\.git', selectedSessionId: 'ses_main' }],
+          selectedWorktreeId: 'tree-main', metadata: {}, createdAt: 1, updatedAt: 1,
+        },
+        {
+          id: 'repo-visual-qa', name: 'Normandy-Visual-QA', directory: 'C:\\worktrees\\Normandy-Visual-QA', alternateDirectories: [],
+          worktrees: [{ id: 'tree-visual-qa', directory: 'C:\\worktrees\\Normandy-Visual-QA', gitCommonDirectory: 'D:\\repos\\normandy\\.git', selectedSessionId: 'ses_qa' }],
+          selectedWorktreeId: 'tree-visual-qa', metadata: {}, createdAt: 2, updatedAt: 2,
+        },
+        {
+          id: 'repo-clone', name: 'Normandy Clone', directory: 'D:\\clones\\normandy', alternateDirectories: [],
+          worktrees: [{ id: 'tree-clone', directory: 'D:\\clones\\normandy', gitCommonDirectory: 'D:\\clones\\normandy\\.git', selectedSessionId: null }],
+          selectedWorktreeId: 'tree-clone', metadata: {}, createdAt: 3, updatedAt: 3,
+        },
+        {
+          id: 'folder-project', name: 'Pasta sem Git', directory: 'D:\\projects\\plain', alternateDirectories: [],
+          worktrees: [{ id: 'tree-plain', directory: 'D:\\projects\\plain', gitCommonDirectory: null, selectedSessionId: null }],
+          selectedWorktreeId: 'tree-plain', metadata: {}, createdAt: 4, updatedAt: 4,
+        },
+      ],
+      repositoryGroups: [
+        { principalProjectId: 'repo-main', projectIds: ['repo-visual-qa', 'repo-main'] },
+        { principalProjectId: 'repo-clone', projectIds: ['repo-clone'] },
+        { principalProjectId: 'folder-project', projectIds: ['folder-project'] },
+      ],
+      openProjectIds: [], openProjectTabs: [], selectedProjectId: null, selectedWorktreeId: null, availability: [],
+    };
+
+    const groups = workspaceProjectGroups(snapshot);
+    expect(groups.map((group) => group.principal.id)).toEqual(['repo-main', 'repo-clone', 'folder-project']);
+    expect(groups[0]?.worktrees.map(({ project, worktree }) => [project.id, worktree.id])).toEqual([
+      ['repo-main', 'tree-main'], ['repo-visual-qa', 'tree-visual-qa'],
+    ]);
+    expect(groups[0]?.worktrees[1]?.worktree.selectedSessionId).toBe('ses_qa');
   });
 });
