@@ -1,6 +1,6 @@
 // @vitest-environment jsdom
-import { act, fireEvent, render, screen, waitFor, within } from '@testing-library/react';
-import { afterEach, expect, it, vi } from 'vitest';
+import { act, cleanup, fireEvent, render, screen, waitFor, within } from '@testing-library/react';
+import { afterEach, beforeEach, expect, it, vi } from 'vitest';
 import { workspaceWorktreeOptionValue, type ProjectRegistrySnapshot } from '../services/project-registry';
 import { taskCoordinator } from '../services/task-coordinator';
 import { workspaceStateStore, type WorkspaceContext } from '../services/workspace-state';
@@ -11,6 +11,18 @@ const mocks = vi.hoisted(() => ({
   providerCatalog: vi.fn(),
   devServerStatus: vi.fn(),
   localhostSelectionFor: vi.fn(),
+  devScripts: vi.fn(),
+  executableCandidates: vi.fn(),
+  executableStatus: vi.fn(),
+  localhostCandidates: vi.fn(),
+  connectLocalhost: vi.fn(),
+  startExecutable: vi.fn(),
+  runtimePreferenceFor: vi.fn(),
+  rememberRuntimePreference: vi.fn(),
+  subscribeRuntimePreference: vi.fn(),
+  runtimePreferences: new Map<string, { mode: 'web' | 'exe'; executablePath: string | null }>(),
+  runtimePreferenceListeners: new Set<(projectId: string, worktreeId: string, preference: { mode: 'web' | 'exe'; executablePath: string | null }) => void>(),
+  workspaceRenderCounts: new Map<string, number>(),
 }));
 
 vi.mock('../services/opencode', () => ({
@@ -24,9 +36,21 @@ vi.mock('../services/opencode', () => ({
 
 vi.mock('../services/project-environment', () => ({
   clearProjectLocalhostDraft: vi.fn(),
+  currentLoopbackOrigin: () => 'http://127.0.0.1:1420',
   normalizedDirectory: (directory: string) => directory.replace(/\//g, '\\').replace(/\\+$/, '').toLowerCase(),
-  projectEnvironment: { devServerStatus: mocks.devServerStatus },
+  projectEnvironment: {
+    devServerStatus: mocks.devServerStatus,
+    devScripts: mocks.devScripts,
+    executableCandidates: mocks.executableCandidates,
+    executableStatus: mocks.executableStatus,
+    localhostCandidates: mocks.localhostCandidates,
+    connectLocalhost: mocks.connectLocalhost,
+    startExecutable: mocks.startExecutable,
+  },
   projectLocalhostSelectionFor: mocks.localhostSelectionFor,
+  projectRuntimePreferenceFor: mocks.runtimePreferenceFor,
+  rememberProjectRuntimePreference: mocks.rememberRuntimePreference,
+  subscribeProjectRuntimePreference: mocks.subscribeRuntimePreference,
   rememberProjectLocalhostSelection: vi.fn(),
 }));
 
@@ -36,17 +60,38 @@ vi.mock('./ChatPanel', () => ({
     pendingQuestionForms: Array<{ id: string }>;
     executionStatus: string;
     logsRefreshedAt: number | null;
+    workspaceContextOverride: WorkspaceContext;
     onOpenLogs: () => void;
-  }) => <section data-testid={`chat-${props.executionStatus}`}>
-    <span>{props.messages.map((message) => message.text).join(' ')}</span>
-    {props.pendingQuestionForms.map((form) => <span key={form.id} data-testid="pending-form">{form.id}</span>)}
-    <button type="button" aria-label="Abrir Logs / Terminal" onClick={props.onOpenLogs}>Logs</button>
-    <output>{props.logsRefreshedAt ?? ''}</output>
-  </section>,
+  }) => {
+    const renderKey = props.workspaceContextOverride.worktreeId ?? props.workspaceContextOverride.projectId ?? props.workspaceContextOverride.directory;
+    mocks.workspaceRenderCounts.set(renderKey, (mocks.workspaceRenderCounts.get(renderKey) ?? 0) + 1);
+    return <section data-testid={`chat-${props.executionStatus}`}>
+      <span>{props.messages.map((message) => message.text).join(' ')}</span>
+      {props.pendingQuestionForms.map((form) => <span key={form.id} data-testid="pending-form">{form.id}</span>)}
+      <button type="button" aria-label="Abrir Logs / Terminal" onClick={props.onOpenLogs}>Logs</button>
+      <output>{props.logsRefreshedAt ?? ''}</output>
+    </section>;
+  },
 }));
 
 vi.mock('./ProjectPreviewsGallery', () => ({ ProjectPreviewsGallery: () => null }));
-vi.mock('./ProjectEnvironmentSection', () => ({ ProjectEnvironmentSection: () => null }));
+vi.mock('./ProjectEnvironmentSection', () => ({ ProjectEnvironmentSection: (props: {
+  runtimeControl?: {
+    kind: 'web' | 'exe' | 'hybrid' | 'unknown';
+    requiresRuntimeChoice: boolean;
+    preference: { mode: 'web' | 'exe'; executablePath: string | null };
+    executableCandidates: string[];
+    onPreferenceChange: (preference: { mode: 'web' | 'exe'; executablePath: string | null }, confirmChoice?: boolean) => void;
+  };
+}) => props.runtimeControl ? <div>
+  {props.runtimeControl.kind === 'hybrid' && <select aria-label="Destino do botão de conexão" value={props.runtimeControl.requiresRuntimeChoice ? '' : props.runtimeControl.preference.mode} onChange={(event) => props.runtimeControl?.onPreferenceChange({ ...props.runtimeControl.preference, mode: event.currentTarget.value as 'web' | 'exe' }, true)}>
+    {props.runtimeControl.requiresRuntimeChoice && <option value="" disabled>Escolha destino</option>}
+    <option value="web">Web</option><option value="exe">EXE</option>
+  </select>}
+  <select aria-label="Executável Windows" value={props.runtimeControl.preference.executablePath ?? ''} onChange={(event) => props.runtimeControl?.onPreferenceChange({ ...props.runtimeControl.preference, executablePath: event.currentTarget.value || null })}>
+    <option value="">Escolha</option>{props.runtimeControl.executableCandidates.map((candidate) => <option key={candidate} value={candidate}>{candidate}</option>)}
+  </select>
+</div> : null }));
 vi.mock('./TaskProgressPanel', () => ({ TaskProgressPanel: () => null }));
 
 import { WorkspaceGrid } from './WorkspaceGrid';
@@ -80,11 +125,44 @@ function makeSnapshot(): ProjectRegistrySnapshot {
 }
 
 afterEach(() => {
+  cleanup();
   vi.restoreAllMocks();
   mocks.workspaceSessionSnapshot.mockReset();
   mocks.providerCatalog.mockReset();
   mocks.devServerStatus.mockReset();
   mocks.localhostSelectionFor.mockReset();
+  mocks.devScripts.mockReset();
+  mocks.executableCandidates.mockReset();
+  mocks.executableStatus.mockReset();
+  mocks.localhostCandidates.mockReset();
+  mocks.connectLocalhost.mockReset();
+  mocks.startExecutable.mockReset();
+  mocks.runtimePreferenceFor.mockReset();
+  mocks.rememberRuntimePreference.mockReset();
+  mocks.subscribeRuntimePreference.mockReset();
+  mocks.runtimePreferences.clear();
+  mocks.runtimePreferenceListeners.clear();
+  mocks.workspaceRenderCounts.clear();
+});
+
+beforeEach(() => {
+  mocks.providerCatalog.mockResolvedValue({ catalog: { all: [], connected: [] }, configured: { default: null, providers: [] } });
+  mocks.devServerStatus.mockResolvedValue(null);
+  mocks.devScripts.mockResolvedValue({ packageDirectory: 'C:\\qa\\project', packageManager: 'npm', scripts: [] });
+  mocks.executableCandidates.mockResolvedValue([]);
+  mocks.executableStatus.mockResolvedValue({ state: 'stopped', executablePath: null, processId: null, exitCode: null, error: null });
+  mocks.localhostCandidates.mockResolvedValue([]);
+  mocks.connectLocalhost.mockImplementation(async (_directory: string, url: string) => ({ state: 'connected', url, worktreePath: 'C:\\qa\\project', scriptName: null, verifiedForWorktree: true, httpStatus: 200, error: null }));
+  mocks.startExecutable.mockImplementation(async (_directory: string, executablePath: string) => ({ state: 'running', executablePath, processId: 1234, exitCode: null, error: null }));
+  mocks.runtimePreferenceFor.mockImplementation((projectId: string, worktreeId: string) => mocks.runtimePreferences.get(`${projectId}:${worktreeId}`) ?? null);
+  mocks.rememberRuntimePreference.mockImplementation((projectId: string, worktreeId: string, preference: { mode: 'web' | 'exe'; executablePath: string | null }) => {
+    mocks.runtimePreferences.set(`${projectId}:${worktreeId}`, preference);
+    for (const listener of mocks.runtimePreferenceListeners) listener(projectId, worktreeId, preference);
+  });
+  mocks.subscribeRuntimePreference.mockImplementation((listener: (projectId: string, worktreeId: string, preference: { mode: 'web' | 'exe'; executablePath: string | null }) => void) => {
+    mocks.runtimePreferenceListeners.add(listener);
+    return () => { mocks.runtimePreferenceListeners.delete(listener); };
+  });
 });
 
 it('refreshes all six isolated sessions, preserves forms and operations, and schedules the next refresh', async () => {
@@ -147,10 +225,14 @@ it('refreshes all six isolated sessions, preserves forms and operations, and sch
     ? { state: 'starting', url: 'http://127.0.0.1:8787/', worktreePath: null, scriptName: null, verifiedForWorktree: false, httpStatus: null, error: null, logs: null }
     : null);
 
-  const scheduled: Array<() => void> = [];
+  const sessionRefreshes: Array<() => void> = [];
+  const serverRefreshes: Array<() => void> = [];
   vi.spyOn(window, 'setInterval').mockImplementation(((callback: TimerHandler, delay?: number) => {
-    if (delay === 30_000 && typeof callback === 'function') scheduled.push(callback as () => void);
-    return scheduled.length as unknown as number;
+    if (typeof callback === 'function') {
+      if (delay === 30_000) sessionRefreshes.push(callback as () => void);
+      if (delay === 60_000) serverRefreshes.push(callback as () => void);
+    }
+    return sessionRefreshes.length + serverRefreshes.length as unknown as number;
   }) as typeof window.setInterval);
   vi.spyOn(window, 'clearInterval').mockImplementation(vi.fn() as typeof window.clearInterval);
 
@@ -182,25 +264,227 @@ it('refreshes all six isolated sessions, preserves forms and operations, and sch
   expect(document.querySelectorAll('.workspace-slot')[1]?.textContent).toContain('frontend detectado · vínculo salvo; confirmação atual pendente');
   expect(document.querySelectorAll('.workspace-slot')[1]?.textContent).not.toContain('associação perdida');
   expect(taskCoordinator.getActiveOperations()).toHaveLength(6);
-  expect(scheduled).toHaveLength(6);
+  expect(sessionRefreshes).toHaveLength(6);
+  expect(serverRefreshes).toHaveLength(6);
   for (let index = 0; index < contexts.length; index += 1) {
     expect(workspaceStateStore.get(contexts[index]!).sessionStates[`session-${index + 1}`]?.events)
       .toEqual([expect.objectContaining({ sessionId: `session-${index + 1}`, requestId: `request-${index + 1}` })]);
+  }
+
+  await act(async () => { sessionRefreshes.forEach((refresh) => refresh()); });
+  await waitFor(() => expect(mocks.workspaceSessionSnapshot).toHaveBeenCalledTimes(12));
+  for (let index = 0; index < 6; index += 1) {
+    expect(mocks.workspaceSessionSnapshot).toHaveBeenNthCalledWith(index + 1, contexts[index]!.directory, `session-${index + 1}`);
+    expect(mocks.workspaceSessionSnapshot).toHaveBeenNthCalledWith(index + 7, contexts[index]!.directory, `session-${index + 1}`);
   }
 
   fireEvent.click(screen.getAllByRole('button', { name: 'Abrir Logs / Terminal' })[0]!);
   const logsDialog = screen.getByRole('dialog', { name: /Logs \/ Terminal/ });
   expect(logsDialog.querySelector('.workspace-slot__logs')).toBeTruthy();
   expect(logsDialog.textContent).toContain('operation-1');
-
-  await act(async () => { scheduled.forEach((refresh) => refresh()); });
-  await waitFor(() => expect(mocks.workspaceSessionSnapshot).toHaveBeenCalledTimes(12));
-  for (let index = 0; index < 6; index += 1) {
-    expect(mocks.workspaceSessionSnapshot).toHaveBeenNthCalledWith(index + 1, contexts[index]!.directory, `session-${index + 1}`);
-    expect(mocks.workspaceSessionSnapshot).toHaveBeenNthCalledWith(index + 7, contexts[index]!.directory, `session-${index + 1}`);
-  }
+  await waitFor(() => expect(mocks.workspaceSessionSnapshot).toHaveBeenCalledTimes(13));
+  expect(sessionRefreshes).toHaveLength(7);
   view.unmount();
 }, 15_000);
+
+it('does not repeat full history snapshots for idle cards while Logs / Terminal is closed', async () => {
+  for (let index = 0; index < 6; index += 1) workspaceSlotsStore.close(index);
+  const registry = makeSnapshot();
+  const worktree = registry.projects[0]!.worktrees[0]!;
+  const context: WorkspaceContext = { instance: 'project', projectId: 'project-qa', worktreeId: worktree.id, directory: worktree.directory };
+  workspaceSlotsStore.assign(0, { projectId: 'project-qa', worktreeId: worktree.id, sessionId: 'session-1' });
+  workspaceStateStore.patchWorkspace(context, { selectedSessionId: 'session-1', sessions: [{ id: 'session-1', title: 'Sessão idle' }] });
+  mocks.workspaceSessionSnapshot.mockResolvedValue({ messages: [], activityHistory: [], pendingForms: [], sessionActive: false });
+  const intervals: number[] = [];
+  vi.spyOn(window, 'setInterval').mockImplementation(((callback: TimerHandler, delay?: number) => {
+    if (typeof callback === 'function' && typeof delay === 'number') intervals.push(delay);
+    return intervals.length as unknown as number;
+  }) as typeof window.setInterval);
+  vi.spyOn(window, 'clearInterval').mockImplementation(vi.fn() as typeof window.clearInterval);
+  const props = {
+    snapshot: registry, providers: [], connectedProviders: [], connection: 'connected' as const, nativeAvailable: true,
+    onSend: vi.fn(async () => true), onCancel: vi.fn(async () => undefined),
+    onAnalyzeVisual: vi.fn(async () => { throw new Error('not used'); }), onLoadVisualAnalyses: vi.fn(async () => []),
+    onFocus: vi.fn(), onAddProject: vi.fn(), onSelectModel: vi.fn(),
+  };
+  const view = render(<WorkspaceGrid {...props} />);
+  await waitFor(() => expect(mocks.workspaceSessionSnapshot).toHaveBeenCalledTimes(1));
+  expect(intervals).toContain(60_000);
+  expect(intervals).not.toContain(30_000);
+  view.unmount();
+});
+
+it('rerenders only the card whose workspace/session state changed', async () => {
+  for (let index = 0; index < 6; index += 1) workspaceSlotsStore.close(index);
+  const registry = makeSnapshot();
+  const contexts: WorkspaceContext[] = registry.projects[0]!.worktrees.map((worktree, index) => {
+    const context: WorkspaceContext = { instance: 'project', projectId: 'project-qa', worktreeId: worktree.id, directory: worktree.directory };
+    const sessionId = `session-${index + 1}`;
+    workspaceSlotsStore.assign(index, { projectId: 'project-qa', worktreeId: worktree.id, sessionId });
+    workspaceStateStore.patchWorkspace(context, { selectedSessionId: sessionId, sessions: [{ id: sessionId, title: sessionId }] });
+    return context;
+  });
+  const props = {
+    snapshot: registry, providers: [], connectedProviders: [], connection: 'disconnected' as const, nativeAvailable: false,
+    onSend: vi.fn(async () => true), onCancel: vi.fn(async () => undefined),
+    onAnalyzeVisual: vi.fn(async () => { throw new Error('not used'); }), onLoadVisualAnalyses: vi.fn(async () => []),
+    onFocus: vi.fn(), onAddProject: vi.fn(), onSelectModel: vi.fn(),
+  };
+  const view = render(<WorkspaceGrid {...props} />);
+  await waitFor(() => expect(mocks.workspaceRenderCounts.size).toBe(6));
+  const before = new Map(mocks.workspaceRenderCounts);
+  workspaceStateStore.patchSession(contexts[0]!, 'session-1', { draft: 'Rascunho atualizado' });
+  await waitFor(() => expect(mocks.workspaceRenderCounts.get('worktree-1')).toBeGreaterThan(before.get('worktree-1') ?? 0));
+  for (let index = 1; index < contexts.length; index += 1) {
+    expect(mocks.workspaceRenderCounts.get(`worktree-${index + 1}`)).toBe(before.get(`worktree-${index + 1}`));
+  }
+  view.unmount();
+});
+
+it('keeps Web on the existing verified-localhost connection flow', async () => {
+  for (let index = 0; index < 6; index += 1) workspaceSlotsStore.close(index);
+  const registry = makeSnapshot();
+  const worktree = registry.projects[0]!.worktrees[0]!;
+  workspaceSlotsStore.assign(0, { projectId: 'project-qa', worktreeId: worktree.id, sessionId: null });
+  const webServer = { state: 'connected' as const, url: 'http://127.0.0.1:4173/', worktreePath: worktree.directory, scriptName: null, verifiedForWorktree: true, httpStatus: 200, error: null };
+  mocks.devScripts.mockResolvedValue({ packageDirectory: worktree.directory, packageManager: 'npm', scripts: [{ name: 'dev', packageManager: 'npm', packageDirectory: worktree.directory }] });
+  mocks.devServerStatus.mockResolvedValue(webServer);
+  const props = {
+    snapshot: registry, providers: [], connectedProviders: [], connection: 'connected' as const, nativeAvailable: true,
+    onSend: vi.fn(async () => true), onCancel: vi.fn(async () => undefined),
+    onAnalyzeVisual: vi.fn(async () => { throw new Error('not used'); }), onLoadVisualAnalyses: vi.fn(async () => []),
+    onFocus: vi.fn(), onAddProject: vi.fn(), onSelectModel: vi.fn(),
+  };
+  render(<WorkspaceGrid {...props} />);
+  const button = screen.getByRole('button', { name: 'Conectar servidor da conversa 1' });
+  await waitFor(() => expect(button.hasAttribute('disabled')).toBe(false));
+  expect(button.className).toContain('workspace-slot__connect--online');
+  fireEvent.click(button);
+  await waitFor(() => expect(mocks.connectLocalhost).toHaveBeenCalledWith(worktree.directory, webServer.url));
+  expect(mocks.startExecutable).not.toHaveBeenCalled();
+});
+
+it('starts the selected EXE with the shared card button and polls its automatic exit', async () => {
+  for (let index = 0; index < 6; index += 1) workspaceSlotsStore.close(index);
+  const registry = makeSnapshot();
+  const worktree = registry.projects[0]!.worktrees[0]!;
+  workspaceSlotsStore.assign(0, { projectId: 'project-qa', worktreeId: worktree.id, sessionId: null });
+  const executablePath = `${worktree.directory}\\bin\\demo.exe`;
+  mocks.executableCandidates.mockResolvedValue([executablePath]);
+  let pollExecutable: (() => void) | null = null;
+  vi.spyOn(window, 'setInterval').mockImplementation(((handler: TimerHandler, delay?: number) => {
+    if (delay === 1_000 && typeof handler === 'function') pollExecutable = handler as () => void;
+    return 1 as unknown as number;
+  }) as typeof window.setInterval);
+  vi.spyOn(window, 'clearInterval').mockImplementation(vi.fn() as typeof window.clearInterval);
+  const props = {
+    snapshot: registry, providers: [], connectedProviders: [], connection: 'connected' as const, nativeAvailable: true,
+    onSend: vi.fn(async () => true), onCancel: vi.fn(async () => undefined),
+    onAnalyzeVisual: vi.fn(async () => { throw new Error('not used'); }), onLoadVisualAnalyses: vi.fn(async () => []),
+    onFocus: vi.fn(), onAddProject: vi.fn(), onSelectModel: vi.fn(),
+  };
+  render(<WorkspaceGrid {...props} />);
+  const button = screen.getByRole('button', { name: 'Conectar servidor da conversa 1' });
+  await waitFor(() => expect(button.hasAttribute('disabled')).toBe(false));
+  expect(button.className).toContain('workspace-slot__connect--offline');
+  fireEvent.click(button);
+  await waitFor(() => expect(mocks.startExecutable).toHaveBeenCalledWith(worktree.directory, executablePath));
+  await waitFor(() => expect(button.className).toContain('workspace-slot__connect--online'));
+  expect(document.querySelector('.workspace-slot__server-state')?.textContent).toContain('Windows EXE · PID 1234');
+  expect(pollExecutable).toBeTypeOf('function');
+  await act(async () => { pollExecutable?.(); await Promise.resolve(); });
+  await waitFor(() => expect(button.className).toContain('workspace-slot__connect--offline'));
+  expect(document.querySelector('.workspace-slot__server-state')?.textContent).toContain('Windows EXE · parado');
+});
+
+it('corrects a stale Web preference for an EXE-only project and never searches localhost on click', async () => {
+  for (let index = 0; index < 6; index += 1) workspaceSlotsStore.close(index);
+  const registry = makeSnapshot();
+  const worktree = registry.projects[0]!.worktrees[0]!;
+  workspaceSlotsStore.assign(0, { projectId: 'project-qa', worktreeId: worktree.id, sessionId: null });
+  const executablePath = `${worktree.directory}\\bin\\Release\\game.exe`;
+  mocks.executableCandidates.mockResolvedValue([executablePath]);
+  mocks.runtimePreferences.set('project-qa:worktree-1', { mode: 'web', executablePath: null });
+  const props = {
+    snapshot: registry, providers: [], connectedProviders: [], connection: 'connected' as const, nativeAvailable: true,
+    onSend: vi.fn(async () => true), onCancel: vi.fn(async () => undefined),
+    onAnalyzeVisual: vi.fn(async () => { throw new Error('not used'); }), onLoadVisualAnalyses: vi.fn(async () => []),
+    onFocus: vi.fn(), onAddProject: vi.fn(), onSelectModel: vi.fn(),
+  };
+
+  render(<WorkspaceGrid {...props} />);
+  const button = screen.getByRole('button', { name: 'Conectar servidor da conversa 1' });
+  await waitFor(() => expect(button.hasAttribute('disabled')).toBe(false));
+  expect(mocks.runtimePreferences.get('project-qa:worktree-1')).toEqual({ mode: 'exe', executablePath });
+  fireEvent.click(button);
+
+  await waitFor(() => expect(mocks.startExecutable).toHaveBeenCalledWith(worktree.directory, executablePath));
+  expect(mocks.localhostCandidates).not.toHaveBeenCalled();
+  expect(mocks.connectLocalhost).not.toHaveBeenCalled();
+});
+
+it('keeps the saved Web choice for a hybrid project when both runtimes are available', async () => {
+  for (let index = 0; index < 6; index += 1) workspaceSlotsStore.close(index);
+  const registry = makeSnapshot();
+  const worktree = registry.projects[0]!.worktrees[0]!;
+  workspaceSlotsStore.assign(0, { projectId: 'project-qa', worktreeId: worktree.id, sessionId: null });
+  const executablePath = `${worktree.directory}\\bin\\Release\\game.exe`;
+  const webServer = { state: 'connected' as const, url: 'http://127.0.0.1:4173/', worktreePath: worktree.directory, scriptName: null, verifiedForWorktree: true, httpStatus: 200, error: null };
+  mocks.devScripts.mockResolvedValue({ packageDirectory: worktree.directory, packageManager: 'npm', scripts: [{ name: 'dev', packageManager: 'npm', packageDirectory: worktree.directory }] });
+  mocks.executableCandidates.mockResolvedValue([executablePath]);
+  mocks.runtimePreferences.set('project-qa:worktree-1', { mode: 'web', executablePath: null });
+  mocks.localhostCandidates.mockResolvedValue([{ ...webServer, url: webServer.url }]);
+  mocks.devServerStatus.mockResolvedValue(webServer);
+  const props = {
+    snapshot: registry, providers: [], connectedProviders: [], connection: 'connected' as const, nativeAvailable: true,
+    onSend: vi.fn(async () => true), onCancel: vi.fn(async () => undefined),
+    onAnalyzeVisual: vi.fn(async () => { throw new Error('not used'); }), onLoadVisualAnalyses: vi.fn(async () => []),
+    onFocus: vi.fn(), onAddProject: vi.fn(), onSelectModel: vi.fn(),
+  };
+
+  render(<WorkspaceGrid {...props} />);
+  const button = screen.getByRole('button', { name: 'Conectar servidor da conversa 1' });
+  await waitFor(() => expect(button.hasAttribute('disabled')).toBe(false));
+  fireEvent.click(button);
+
+  await waitFor(() => expect(mocks.connectLocalhost).toHaveBeenCalledWith(worktree.directory, webServer.url));
+  expect(mocks.startExecutable).not.toHaveBeenCalled();
+});
+
+it('asks which runtime and executable to use for a hybrid project, then saves the chosen worktree preference', async () => {
+  for (let index = 0; index < 6; index += 1) workspaceSlotsStore.close(index);
+  const registry = makeSnapshot();
+  const worktree = registry.projects[0]!.worktrees[0]!;
+  workspaceSlotsStore.assign(0, { projectId: 'project-qa', worktreeId: worktree.id, sessionId: null });
+  const firstExecutable = `${worktree.directory}\\bin\\one.exe`;
+  const preferredExecutable = `${worktree.directory}\\bin\\two.exe`;
+  mocks.devScripts.mockResolvedValue({ packageDirectory: worktree.directory, packageManager: 'npm', scripts: [{ name: 'dev', packageManager: 'npm', packageDirectory: worktree.directory }] });
+  mocks.executableCandidates.mockResolvedValue([firstExecutable, preferredExecutable]);
+  mocks.localhostCandidates.mockResolvedValue([]);
+  mocks.devServerStatus.mockResolvedValue(null);
+  const props = {
+    snapshot: registry, providers: [], connectedProviders: [], connection: 'connected' as const, nativeAvailable: true,
+    onSend: vi.fn(async () => true), onCancel: vi.fn(async () => undefined),
+    onAnalyzeVisual: vi.fn(async () => { throw new Error('not used'); }), onLoadVisualAnalyses: vi.fn(async () => []),
+    onFocus: vi.fn(), onAddProject: vi.fn(), onSelectModel: vi.fn(),
+  };
+  render(<WorkspaceGrid {...props} />);
+  const button = screen.getByRole('button', { name: 'Conectar servidor da conversa 1' });
+  await waitFor(() => expect(button.hasAttribute('disabled')).toBe(false));
+  fireEvent.click(button);
+  const dialog = await screen.findByRole('dialog', { name: 'Worktree - Workspace QA' });
+  expect((within(dialog).getByRole('combobox', { name: 'Destino do botão de conexão' }) as HTMLSelectElement).value).toBe('');
+  fireEvent.change(within(dialog).getByRole('combobox', { name: 'Destino do botão de conexão' }), { target: { value: 'exe' } });
+  fireEvent.click(within(dialog).getByRole('button', { name: 'Fechar Worktree - Workspace QA' }));
+  fireEvent.click(button);
+  expect(await screen.findByText(/contém vários executáveis/)).toBeTruthy();
+  const reopenedDialog = screen.getByRole('dialog', { name: 'Worktree - Workspace QA' });
+  fireEvent.change(within(reopenedDialog).getByRole('combobox', { name: 'Executável Windows' }), { target: { value: preferredExecutable } });
+  expect(mocks.runtimePreferences.get('project-qa:worktree-1')).toEqual({ mode: 'exe', executablePath: preferredExecutable });
+  fireEvent.click(within(reopenedDialog).getByRole('button', { name: 'Fechar Worktree - Workspace QA' }));
+  fireEvent.click(button);
+  await waitFor(() => expect(mocks.startExecutable).toHaveBeenCalledWith(worktree.directory, preferredExecutable));
+});
 
 it('shows one principal repository and keeps linked worktrees selectable with their original IDs', () => {
   for (let index = 0; index < 6; index += 1) workspaceSlotsStore.close(index);

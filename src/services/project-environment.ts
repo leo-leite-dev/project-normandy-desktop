@@ -1,5 +1,5 @@
 import { openCode } from './opencode';
-import type { FinishStagePlan, FinishStageProgress, ProjectDevScript, ProjectDevScriptsSnapshot, ProjectDevServerInfo, ProjectExecutableInfo, ProjectFileEntry, ProjectFileEntryKind, ProjectFileListing, ProjectLocalhostCandidate, ProjectPackageManager, ProjectPreviewImage, ProjectPreviewImagesListing, ProjectWorktree, ProjectWorktreeSnapshot } from '../types';
+import type { FinishStagePlan, FinishStageProgress, ProjectDevScript, ProjectDevScriptsSnapshot, ProjectDevServerInfo, ProjectExecutableInfo, ProjectFileEntry, ProjectFileEntryKind, ProjectFileListing, ProjectLocalhostCandidate, ProjectPackageManager, ProjectPreviewImage, ProjectPreviewImagesListing, ProjectRuntimeMode, ProjectRuntimePreference, ProjectWorktree, ProjectWorktreeSnapshot } from '../types';
 
 const MAX_WORKTREES = 256;
 const MAX_PATH_LENGTH = 32_768;
@@ -19,12 +19,22 @@ export function normalizedDirectory(path: string): string {
   return withoutVerbatim.toLocaleLowerCase();
 }
 
+export function currentLoopbackOrigin(): string | null {
+  try {
+    const url = new URL(window.location.origin);
+    return ['localhost', '127.0.0.1', '[::1]'].includes(url.hostname.toLocaleLowerCase()) ? url.origin : null;
+  } catch { return null; }
+}
+
 const projectAssetRoots = new Map<string, string>();
 const projectAssetRootListeners = new Set<(activeDirectory: string, assetDirectory: string) => void>();
 const projectLocalhostSelections = new Map<string, ProjectDevServerInfo>();
 const projectLocalhostDrafts = new Map<string, string>();
 const LOCALHOST_SELECTION_STORAGE_PREFIX = 'normandy:localhost-selection:';
 const LOCALHOST_DRAFT_STORAGE_PREFIX = 'normandy:localhost-draft:';
+const RUNTIME_PREFERENCE_STORAGE_PREFIX = 'normandy:runtime-preference:';
+const runtimePreferences = new Map<string, ProjectRuntimePreference>();
+const runtimePreferenceListeners = new Set<(projectId: string, worktreeId: string, preference: ProjectRuntimePreference) => void>();
 let appWorktreeSwitchLocked = false;
 const worktreeSwitchOperationLocks = new Set<string>();
 
@@ -392,6 +402,57 @@ function parseServerInfo(value: unknown): ProjectDevServerInfo {
   };
 }
 
+function runtimePreferenceKey(projectId: string, worktreeId: string): string {
+  return `${encodeURIComponent(projectId)}:${encodeURIComponent(worktreeId)}`;
+}
+
+function parseRuntimePreference(value: unknown): ProjectRuntimePreference | null {
+  const item = record(value);
+  if (!item || (item['mode'] !== 'web' && item['mode'] !== 'exe')) return null;
+  const executablePath = item['executablePath'];
+  if (executablePath !== null && (typeof executablePath !== 'string' || !executablePath.trim()
+    || executablePath.length > MAX_PATH_LENGTH || /[\u0000-\u001f\u007f]/.test(executablePath))) return null;
+  return { mode: item['mode'] as ProjectRuntimeMode, executablePath };
+}
+
+export function projectRuntimePreferenceFor(projectId: string, worktreeId: string): ProjectRuntimePreference | null {
+  if (!projectId || !worktreeId || projectId.length > 256 || worktreeId.length > 256) return null;
+  const key = runtimePreferenceKey(projectId, worktreeId);
+  const current = runtimePreferences.get(key);
+  if (current) return current;
+  try {
+    const serialized = localStorage.getItem(`${RUNTIME_PREFERENCE_STORAGE_PREFIX}${key}`);
+    if (!serialized) return null;
+    const parsed = parseRuntimePreference(JSON.parse(serialized));
+    if (parsed) runtimePreferences.set(key, parsed);
+    return parsed;
+  } catch { return null; }
+}
+
+export function rememberProjectRuntimePreference(projectId: string, worktreeId: string, preference: ProjectRuntimePreference): void {
+  if (!projectId || !worktreeId || projectId.length > 256 || worktreeId.length > 256) return;
+  const parsed = parseRuntimePreference(preference);
+  if (!parsed) return;
+  const key = runtimePreferenceKey(projectId, worktreeId);
+  runtimePreferences.set(key, parsed);
+  try { localStorage.setItem(`${RUNTIME_PREFERENCE_STORAGE_PREFIX}${key}`, JSON.stringify(parsed)); } catch { /* A seleção em memória ainda vale para a janela atual. */ }
+  for (const listener of runtimePreferenceListeners) listener(projectId, worktreeId, parsed);
+}
+
+export function clearProjectRuntimePreference(projectId: string, worktreeId: string): void {
+  if (!projectId || !worktreeId || projectId.length > 256 || worktreeId.length > 256) return;
+  const key = runtimePreferenceKey(projectId, worktreeId);
+  runtimePreferences.delete(key);
+  try { localStorage.removeItem(`${RUNTIME_PREFERENCE_STORAGE_PREFIX}${key}`); } catch { /* Ignora storage indisponível. */ }
+}
+
+export function subscribeProjectRuntimePreference(
+  listener: (projectId: string, worktreeId: string, preference: ProjectRuntimePreference) => void,
+): () => void {
+  runtimePreferenceListeners.add(listener);
+  return () => runtimePreferenceListeners.delete(listener);
+}
+
 function parseExecutableInfo(value: unknown): ProjectExecutableInfo {
   const item = record(value);
   if (!item || !['running', 'stopped', 'unavailable'].includes(String(item['state']))
@@ -402,6 +463,19 @@ function parseExecutableInfo(value: unknown): ProjectExecutableInfo {
     throw new Error('O estado do executável retornado pelo aplicativo está malformado.');
   }
   return item as unknown as ProjectExecutableInfo;
+}
+
+function parseExecutableCandidates(value: unknown): string[] {
+  if (!Array.isArray(value) || value.length > 64) throw new Error('A lista de executáveis da worktree está malformada.');
+  const candidates = value.map((item) => {
+    if (typeof item !== 'string' || !item.trim() || item.length > MAX_PATH_LENGTH || /[\u0000-\u001f\u007f]/.test(item)) return null;
+    const normalized = item.replaceAll('\\', '/');
+    const absolute = /^[a-zA-Z]:\//.test(normalized) || normalized.startsWith('//') || normalized.startsWith('/');
+    if (!absolute || normalized.split('/').includes('..')) return null;
+    return item;
+  });
+  if (candidates.some((item) => item === null)) throw new Error('Um caminho de executável retornado é inválido.');
+  return [...new Set(candidates as string[])];
 }
 
 function parseLocalhostCandidate(value: unknown): ProjectLocalhostCandidate | null {
@@ -460,6 +534,10 @@ export const projectEnvironment = {
   },
   async executableStatus(worktreeDirectory: string): Promise<ProjectExecutableInfo> {
     return parseExecutableInfo(await openCode.projectExecutableStatus(worktreeDirectory));
+  },
+  async executableCandidates(worktreeDirectory: string): Promise<string[]> {
+    if (!worktreeDirectory || worktreeDirectory.length > MAX_PATH_LENGTH) throw new Error('Selecione uma worktree válida para detectar executáveis.');
+    return parseExecutableCandidates(await openCode.projectExecutableCandidates(worktreeDirectory));
   },
   async stopExecutable(worktreeDirectory: string): Promise<ProjectExecutableInfo> {
     return parseExecutableInfo(await openCode.projectExecutableStop(worktreeDirectory));

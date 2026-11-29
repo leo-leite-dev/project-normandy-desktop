@@ -236,6 +236,7 @@ export const openCode = {
   projectExecutableStart: (worktreeDirectory: string, executablePath: string) => invoke<unknown>('project_executable_start', { worktreeDirectory, executablePath }),
   projectExecutableStatus: (worktreeDirectory: string) => invoke<unknown>('project_executable_status', { worktreeDirectory }),
   projectExecutableStop: (worktreeDirectory: string) => invoke<unknown>('project_executable_stop', { worktreeDirectory }),
+  projectExecutableCandidates: (worktreeDirectory: string) => invoke<unknown>('project_executable_candidates', { worktreeDirectory }),
   projectDevServerStatus: (directory: string, excludeUrl: string | null) =>
     invoke<unknown>('project_dev_server_status', { directory, excludeUrl }),
   projectLocalhostConnect: (directory: string, url: string) => invoke<unknown>('project_localhost_connect', { directory, url }),

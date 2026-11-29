@@ -4,9 +4,33 @@ import { afterEach, expect, it, vi } from 'vitest';
 const invokeMock = vi.hoisted(() => vi.fn());
 vi.mock('@tauri-apps/api/core', () => ({ invoke: invokeMock }));
 
-import { clearProjectLocalhostDraft, clearProjectLocalhostSelection, PROJECT_WORKTREE_SWITCH_LOCK_EVENT, PROJECT_WORKTREE_SELECT_EVENT, PROJECT_WORKTREE_SELECT_RESULT_EVENT, confirmWorktreeSwitch, parseFinishStagePlan, parseFinishStageProgress, parseProjectDevScripts, parseProjectPreviewsUiListing, parseProjectWorktreeSnapshot, projectEnvironment, projectLocalhostDraftFor, projectLocalhostSelectionFor, projectLocalhostUrlFor, projectWorktreeSwitchIsLocked, publishProjectWorktreeSwitchLock, publishProjectWorktreeSwitchOperationLock, rememberProjectLocalhostDraft, rememberProjectLocalhostSelection, requestProjectWorktreeSelection } from './project-environment';
+import { clearProjectLocalhostDraft, clearProjectLocalhostSelection, clearProjectRuntimePreference, PROJECT_WORKTREE_SWITCH_LOCK_EVENT, PROJECT_WORKTREE_SELECT_EVENT, PROJECT_WORKTREE_SELECT_RESULT_EVENT, confirmWorktreeSwitch, parseFinishStagePlan, parseFinishStageProgress, parseProjectDevScripts, parseProjectPreviewsUiListing, parseProjectWorktreeSnapshot, projectEnvironment, projectLocalhostDraftFor, projectLocalhostSelectionFor, projectLocalhostUrlFor, projectRuntimePreferenceFor, projectWorktreeSwitchIsLocked, publishProjectWorktreeSwitchLock, publishProjectWorktreeSwitchOperationLock, rememberProjectLocalhostDraft, rememberProjectLocalhostSelection, rememberProjectRuntimePreference, requestProjectWorktreeSelection, subscribeProjectRuntimePreference } from './project-environment';
 
-afterEach(() => { invokeMock.mockReset(); publishProjectWorktreeSwitchOperationLock('test:asset-delete', false); publishProjectWorktreeSwitchLock(false); clearProjectLocalhostSelection('C:/repo'); clearProjectLocalhostDraft('C:/repo'); });
+afterEach(() => { invokeMock.mockReset(); publishProjectWorktreeSwitchOperationLock('test:asset-delete', false); publishProjectWorktreeSwitchLock(false); clearProjectLocalhostSelection('C:/repo'); clearProjectLocalhostDraft('C:/repo'); clearProjectRuntimePreference('project-qa', 'worktree-qa'); });
+
+it('persists Web/EXE preference per project and worktree and notifies cards in this renderer', () => {
+  const changes: unknown[] = [];
+  const unsubscribe = subscribeProjectRuntimePreference((projectId, worktreeId, preference) => changes.push([projectId, worktreeId, preference]));
+  const preference = { mode: 'exe' as const, executablePath: 'C:\\repo\\release\\app.exe' };
+  rememberProjectRuntimePreference('project-qa', 'worktree-qa', preference);
+  expect(projectRuntimePreferenceFor('project-qa', 'worktree-qa')).toEqual(preference);
+  expect(localStorage.getItem('normandy:runtime-preference:project-qa:worktree-qa')).toBe(JSON.stringify(preference));
+  expect(projectRuntimePreferenceFor('project-qa', 'worktree-other')).toBeNull();
+  expect(changes).toEqual([['project-qa', 'worktree-qa', preference]]);
+  unsubscribe();
+  localStorage.setItem('normandy:runtime-preference:project-qa:worktree-qa', '{malformed');
+  clearProjectRuntimePreference('project-qa', 'worktree-qa');
+  localStorage.setItem('normandy:runtime-preference:project-qa:worktree-qa', JSON.stringify({ mode: 'exe', executablePath: 'C:\\repo\\bad\u0000path.exe' }));
+  expect(projectRuntimePreferenceFor('project-qa', 'worktree-qa')).toBeNull();
+});
+
+it('detects only validated executable paths returned by the native worktree scanner', async () => {
+  invokeMock.mockResolvedValue(['C:\\repo\\bin\\App.exe', '../outside.exe']);
+  await expect(projectEnvironment.executableCandidates('C:/repo')).rejects.toThrow(/caminho de executável/);
+  invokeMock.mockResolvedValue(['C:\\repo\\bin\\App.exe', 'C:\\repo\\bin\\App.exe']);
+  await expect(projectEnvironment.executableCandidates('C:/repo')).resolves.toEqual(['C:\\repo\\bin\\App.exe']);
+  expect(invokeMock).toHaveBeenLastCalledWith('project_executable_candidates', { worktreeDirectory: 'C:/repo' });
+});
 
 it('mantém o bloqueio de troca de worktree enquanto a exclusão de Assets aguarda confirmação', () => {
   const observed: boolean[] = [];

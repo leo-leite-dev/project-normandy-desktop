@@ -394,7 +394,7 @@ export class TaskCoordinator {
     if (event.eventTimestamp !== undefined) {
       this.updateOperation(context, operation.operationId, (current) => ({ ...current, lastEventTimestamp: event.eventTimestamp! }));
     }
-    const taskProgress = workspaceStateStore.get(context).sessionStates[event.sessionId]?.taskProgress ?? null;
+    const taskProgress = workspaceStateStore.getSessionTaskProgress(context, event.sessionId);
     if (taskProgress) this.updateOperation(context, operation.operationId, (current) => ({ ...current, progress: taskProgress }));
     if (event.eventType === 'transport.reconnecting') this.markMonitoringReady(context, operation.operationId, false);
     else if (event.eventType === 'transport.connected') this.markMonitoringReady(context, operation.operationId, true);
@@ -422,7 +422,7 @@ export class TaskCoordinator {
   }
 
   finishForRequest(context: WorkspaceContext, requestId: string, status: OperationReference['status'], error: string | null = null, assistantMessageId: string | null = null): void {
-    const operation = workspaceStateStore.get(context).operations.find((item) => item.requestId === requestId);
+    const operation = workspaceStateStore.getOperations(context).find((item) => item.requestId === requestId);
     if (operation) this.markStatus(context, operation.operationId, status, error, assistantMessageId);
   }
 
@@ -431,17 +431,17 @@ export class TaskCoordinator {
   }
 
   getActiveOperations(): OperationReference[] {
-    return workspaceStateStore.list().flatMap((workspace) => workspace.operations)
+    return workspaceStateStore.allOperations()
       .filter((operation) => ['preparing', 'running', 'unconfirmed', 'cancelling'].includes(operation.status))
       .sort((left, right) => left.startedAt - right.startedAt);
   }
 
   getOperation(context: WorkspaceContext, operationId: string): OperationReference | null {
-    return workspaceStateStore.get(context).operations.find((operation) => operation.operationId === operationId) ?? null;
+    return workspaceStateStore.getOperations(context).find((operation) => operation.operationId === operationId) ?? null;
   }
 
   snapshot(): { activeOperation: OperationReference | null; activeOperations: OperationReference[]; maxConcurrentOperations: number; operations: OperationReference[] } {
-    const operations = workspaceStateStore.list().flatMap((workspace) => workspace.operations)
+    const operations = workspaceStateStore.allOperations()
       .sort((left, right) => left.startedAt - right.startedAt);
     const activeOperations = this.getActiveOperations();
     return {
@@ -453,7 +453,7 @@ export class TaskCoordinator {
   }
 
   getOperationForSession(context: WorkspaceContext, sessionId: string, requestId?: string): OperationReference | null {
-    const operations = workspaceStateStore.get(context).operations.filter((operation) => operation.sessionId === sessionId);
+    const operations = workspaceStateStore.getOperations(context).filter((operation) => operation.sessionId === sessionId);
     if (requestId) {
       const exact = operations.find((operation) => operation.requestId === requestId);
       return exact ?? null;
@@ -462,7 +462,7 @@ export class TaskCoordinator {
   }
 
   getLatestOperationForSession(context: WorkspaceContext, sessionId: string): OperationReference | null {
-    return workspaceStateStore.get(context).operations.filter((operation) => operation.sessionId === sessionId).at(-1) ?? null;
+    return workspaceStateStore.getOperations(context).filter((operation) => operation.sessionId === sessionId).at(-1) ?? null;
   }
 
   isActiveFor(context: WorkspaceContext): boolean {
@@ -495,18 +495,16 @@ export class TaskCoordinator {
   projectStatuses(projectIds: readonly string[]): Record<string, OperationReference['status']> {
     const allowed = new Set(projectIds);
     const latest = new Map<string, OperationReference>();
-    for (const workspace of workspaceStateStore.list()) {
-      if (!workspace.context.projectId || !allowed.has(workspace.context.projectId)) continue;
-      for (const operation of workspace.operations) {
-        const previous = latest.get(operation.projectId!);
-        if (!previous || operation.startedAt >= previous.startedAt) latest.set(operation.projectId!, operation);
-      }
+    for (const operation of workspaceStateStore.allOperations()) {
+      if (!operation.projectId || !allowed.has(operation.projectId)) continue;
+      const previous = latest.get(operation.projectId);
+      if (!previous || operation.startedAt >= previous.startedAt) latest.set(operation.projectId, operation);
     }
     return Object.fromEntries([...latest].map(([projectId, operation]) => [projectId, operation.status]));
   }
 
   private updateOperation(context: WorkspaceContext, operationId: string, update: (operation: OperationReference) => OperationReference): void {
-    const current = workspaceStateStore.get(context).operations.find((operation) => operation.operationId === operationId);
+    const current = workspaceStateStore.getOperations(context).find((operation) => operation.operationId === operationId);
     if (!current) return;
     const status = update(current);
     if (status.status === current.status && status.monitoringReady === current.monitoringReady
@@ -514,15 +512,12 @@ export class TaskCoordinator {
       && status.progress === current.progress) return;
     // Store owns the snapshots; finishOperation keeps its status/error and timestamp contract.
     workspaceStateStore.patchWorkspace(context, {
-      operations: workspaceStateStore.get(context).operations.map((operation) => operation.operationId === operationId ? status : operation),
+      operations: workspaceStateStore.getOperations(context).map((operation) => operation.operationId === operationId ? status : operation),
     });
-    for (const [sessionId, session] of Object.entries(workspaceStateStore.get(context).sessionStates)) {
-      if (session.operations.some((operation) => operation.operationId === operationId)) {
-        workspaceStateStore.patchSession(context, sessionId, {
-          operations: session.operations.map((operation) => operation.operationId === operationId ? status : operation),
-        });
-        break;
-      }
+    if (status.sessionId && workspaceStateStore.getSessionOperations(context, status.sessionId).some((operation) => operation.operationId === operationId)) {
+      workspaceStateStore.patchSession(context, status.sessionId, {
+        operations: workspaceStateStore.getSessionOperations(context, status.sessionId).map((operation) => operation.operationId === operationId ? status : operation),
+      });
     }
   }
 }

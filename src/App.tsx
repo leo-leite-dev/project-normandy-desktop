@@ -376,12 +376,14 @@ function App() {
   const workspaceKey = workspaceContextKey(workspaceContext);
   const [hydratedWorkspaceKey, setHydratedWorkspaceKey] = useState<string | null>(workspaceKey);
   const [workspaceRevision, setWorkspaceRevision] = useState(0);
-  useEffect(() => workspaceStateStore.subscribe(() => setWorkspaceRevision((revision) => revision + 1)), []);
-  const workspaceState = useMemo(() => workspaceStateStore.get(workspaceContext), [workspaceContext, workspaceRevision]);
+  useEffect(() => workspaceStateStore.subscribeContext(workspaceContext, () => setWorkspaceRevision((revision) => revision + 1)), [workspaceContext, workspaceKey]);
+  const workspaceState = useMemo(() => workspaceStateStore.getSummary(workspaceContext), [workspaceContext, workspaceRevision]);
   const [sessions, setSessions] = useState<OpenCodeSession[]>(() => sessionMenuPreview ? [{ id: 'ses_visual_preview', title: 'Sessão de prévia do menu' }] : []);
   const [personalSessions, setPersonalSessions] = useState<OpenCodeSession[]>([]);
   const [sessionStatusRefreshNonce, setSessionStatusRefreshNonce] = useState(0);
   const [sessionId, setSessionId] = useState<string | null>(() => isActivityVisualPreview ? activityPreviewSession : questionFormPreviewRequested ? questionFormPreviewSession : null);
+  const workspaceSessionState = useMemo(() => workspaceStateStore.getForSession(workspaceContext, sessionId)
+    .sessionStates[sessionId ?? '__draft__'] ?? emptyWorkspaceSessionState(), [workspaceContext, sessionId, workspaceRevision]);
   const [activityPreviewSelectedOperationId, setActivityPreviewSelectedOperationId] = useState(activityPreviewOperations[0]?.operationId ?? null);
   const [pendingOperationNavigationId, setPendingOperationNavigationId] = useState<string | null>(null);
   const [messages, setMessages] = useState<ChatMessage[]>(() => isActivityVisualPreview ? makeActivityPreviewMessages(activityPreviewMode) : questionFormPreviewRequested ? [questionFormPreviewMessage] : isReportVisualPreview ? [sampleReportMessage] : []);
@@ -560,7 +562,7 @@ function App() {
   );
   const selectedModel = personalMode
     ? sessionId ? personalSelectedModels[sessionId] ?? personalDefaultModel : personalDefaultModel
-    : sessionId ? selectedModels[workspaceSessionKey(workspaceContext, sessionId)] ?? workspaceState.sessionStates[sessionId]?.selectedModel ?? contextualDefaultModel : contextualDefaultModel;
+    : sessionId ? selectedModels[workspaceSessionKey(workspaceContext, sessionId)] ?? workspaceSessionState.selectedModel ?? contextualDefaultModel : contextualDefaultModel;
   const mobileBridgeContextRef = useRef<MobileBridgeContextInput | null>(null);
   const mobileSendTargetRef = useRef<MobileSendTarget | null>(null);
   const mobileTargetStillCurrent = (target: MobileSendTarget) => {
@@ -1159,8 +1161,8 @@ function App() {
           pendingChatSubmissionRef.current.delete(pendingSubmissionKey);
           pendingSubmission.acknowledge();
         }
-        const storedSessionMessages = workspaceStateStore.get(eventWorkspace).sessionStates[payload.sessionId]?.messages;
-        if (storedSessionMessages) {
+        const storedSessionMessages = workspaceStateStore.getSessionMessages(eventWorkspace, payload.sessionId);
+        if (storedSessionMessages.length > 0) {
           workspaceStateStore.patchSession(eventWorkspace, payload.sessionId, {
             messages: associateLatestUserMessageWithRequest(storedSessionMessages, acceptedProgressRequestId, acceptedProgressAt),
           });
@@ -5408,7 +5410,7 @@ function App() {
           <AIOrchestratorControl
             context={workspaceContext}
             sessionId={sessionId}
-            executorAgentId={sessionId ? workspaceState.sessionStates[sessionId]?.agentId ?? workspaceState.defaultAgentId ?? 'build' : null}
+            executorAgentId={sessionId ? workspaceSessionState.agentId ?? workspaceState.defaultAgentId ?? 'build' : null}
             providers={providers}
             connectedProviderIds={connectedProviders}
             currentModel={selectedModel}

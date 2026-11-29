@@ -1142,7 +1142,7 @@ describe('anexos e comparação visual', () => {
     expect((screen.getByRole('button', { name: 'Mudar visual' }) as HTMLButtonElement).disabled).toBe(true);
   });
 
-  it('aplica Mudar visual fechando o modal sem enviar e preserva rota e rascunho no composer', async () => {
+  it('aplica Mudar visual fechando o modal sem enviar e mantém miniatura, rota e rascunho no composer', async () => {
     const assetId = 'a'.repeat(64);
     invokeMock.mockImplementation(async (command: string) => {
       if (command === 'project_worktrees') return worktreeSnapshot('C:/work/site');
@@ -1158,17 +1158,28 @@ describe('anexos e comparação visual', () => {
     fillVisualRoute('/area/objetivo');
     fireEvent.change(screen.getByLabelText('Selecionar imagens OBJETIVO'), { target: { files: [pngFile('objetivo.png')] } });
     await waitFor(() => expect(screen.getByText('objetivo.png')).toBeTruthy());
+    fireEvent.click(within(screen.getByRole('group', { name: 'Uso no Mudar visual para objetivo.png' })).getByRole('button', { name: 'Usar no projeto' }));
     fireEvent.change(screen.getByLabelText('Mensagem'), { target: { value: 'Ajuste a tela' } });
     fireEvent.click(screen.getByRole('button', { name: 'Aplicar' }));
     expect(screen.queryByRole('dialog', { name: 'Mudar visual' })).toBeNull();
     expect(screen.getByRole('button', { name: 'Mudar visual' }).getAttribute('aria-pressed')).toBe('true');
     expect(onSend).not.toHaveBeenCalled();
     expect(onWorkModeChange).not.toHaveBeenCalledWith('general');
+    expect(screen.getByLabelText('Ampliar objetivo.png')).toBeTruthy();
+    expect(screen.getByText('objetivo.png')).toBeTruthy();
+    expect((screen.getByLabelText('Rota da página') as HTMLInputElement).value).toBe('/area/objetivo');
+    expect(screen.getByDisplayValue('Ajuste a tela')).toBeTruthy();
+    expect(within(screen.getByRole('group', { name: 'Uso no Mudar visual para objetivo.png' })).getByRole('button', { name: 'Usar no projeto' }).getAttribute('aria-pressed')).toBe('true');
     fireEvent.click(screen.getByRole('button', { name: 'Mudar visual' }));
     expect((screen.getByLabelText('Rota da página') as HTMLInputElement).value).toBe('/area/objetivo');
     expect(screen.getByText('objetivo.png')).toBeTruthy();
     fireEvent.click(screen.getByRole('button', { name: 'Enviar mensagem' }));
-    await waitFor(() => expect(onSend).toHaveBeenCalledWith('Ajuste a tela', [expect.objectContaining({ filename: 'objetivo.png' })], expect.any(Function), 'visual', null, '/area/objetivo'));
+    await waitFor(() => expect(onSend).toHaveBeenCalledWith('Ajuste a tela', [expect.objectContaining({
+      filename: 'objetivo.png',
+      dataUrl: expect.stringContaining('data:image/png;base64,'),
+      visualAssetIntent: 'use_in_project',
+      usage: 'visual_reference',
+    })], expect.any(Function), 'visual', null, '/area/objetivo'));
   });
 
   it('fechar o modal Mudar visual pelo X não envia a tarefa', () => {

@@ -1,4 +1,4 @@
-import { describe, expect, it } from 'vitest';
+import { describe, expect, it, vi } from 'vitest';
 import { WorkspaceStateStore, workspaceContextKey, type WorkspaceContext } from './workspace-state';
 
 const context = (projectId: string, worktreeId: string, directory: string): WorkspaceContext => ({
@@ -6,6 +6,30 @@ const context = (projectId: string, worktreeId: string, directory: string): Work
 });
 
 describe('WorkspaceStateStore', () => {
+  it('notifies only the card context that changed and projects a single-session snapshot', () => {
+    const store = new WorkspaceStateStore();
+    const projectA = context('project-shared', 'tree-a', 'C:\\Projects\\A');
+    const projectB = context('project-shared', 'tree-b', 'C:\\Projects\\B');
+    const updatesA = vi.fn();
+    const updatesB = vi.fn();
+    const unsubscribeA = store.subscribeContext(projectA, updatesA);
+    const unsubscribeB = store.subscribeContext(projectB, updatesB);
+    store.patchSession(projectA, 'session-a', { messages: [{ id: 'message-a', sessionId: 'session-a', role: 'user', text: 'A', time: '10:00' }] });
+    expect(updatesA).toHaveBeenCalledTimes(1);
+    expect(updatesB).not.toHaveBeenCalled();
+
+    store.patchSession(projectA, 'session-b', { messages: [{ id: 'message-b', sessionId: 'session-b', role: 'user', text: 'B', time: '10:01' }] });
+    const snapshot = store.getForSession(projectA, 'session-a');
+    expect(Object.keys(snapshot.sessionStates)).toEqual(['session-a']);
+    expect(snapshot.sessionStates['session-a']?.messages).toHaveLength(1);
+    expect(store.getSummary(projectA).sessionStates).toEqual({});
+    store.patchSession(projectB, 'session-b', { draft: 'Contexto B' });
+    expect(updatesA).toHaveBeenCalledTimes(2);
+    expect(updatesB).toHaveBeenCalledTimes(1);
+    unsubscribeA();
+    unsubscribeB();
+  });
+
   it('keeps sessions, drafts, models, agents, messages and execution state isolated for A, B and C', () => {
     const store = new WorkspaceStateStore();
     const workspaces = [context('project-shared', 'tree-a', 'C:\\Projects\\A'), context('project-shared', 'tree-b', 'C:\\Projects\\B'), context('project-shared', 'tree-c', 'C:\\Projects\\C')];

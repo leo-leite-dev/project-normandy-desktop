@@ -145,7 +145,6 @@ const connectionLabel: Record<ConnectionState, string> = {
 
 interface VisualModePortalProps {
   open: boolean;
-  renderChildrenWhenClosed?: boolean;
   title: string;
   hint: string;
   onClose: () => void;
@@ -153,8 +152,8 @@ interface VisualModePortalProps {
   children: ReactNode;
 }
 
-function VisualModePortal({ open, renderChildrenWhenClosed = true, title, hint, onClose, onApply, children }: VisualModePortalProps) {
-  if (!open) return renderChildrenWhenClosed ? <>{children}</> : null;
+function VisualModePortal({ open, title, hint, onClose, onApply, children }: VisualModePortalProps) {
+  if (!open) return <>{children}</>;
   return createPortal(<div className="chat-visual-backdrop" role="presentation" onMouseDown={(event) => {
     if (event.target === event.currentTarget) onClose();
   }} onKeyDown={(event) => {
@@ -182,7 +181,7 @@ export function ChatPanel({ messages, connection, sending: appSending, canCancel
     ? JSON.stringify([workspaceContextKey(implicitWorkspace), activeSessionId ?? '__draft__'])
     : draftScopeKey;
   const draftStoreSessionId = draftStoreSessionKey ?? activeSessionId ?? '__draft__';
-  const visibleSessionState = workspaceStateStore.get(implicitWorkspace).sessionStates[activeSessionId ?? '__draft__'];
+  const visibleSessionState = workspaceStateStore.getForSession(implicitWorkspace, activeSessionId).sessionStates[activeSessionId ?? '__draft__'];
   const executionPresentation = useContext(ExecutionPresentationContext);
   const activeOperation = taskCoordinator.getActiveFor(implicitWorkspace);
   const operationBelongsHere = Boolean(activeOperation
@@ -206,7 +205,7 @@ export function ChatPanel({ messages, connection, sending: appSending, canCancel
     ?? (preferSessionState ? visibleSessionState?.executionStatus ?? 'idle' : appExecutionStatus);
   const error = executionPresentation.error
     ?? (preferSessionState ? visibleSessionState?.error ?? null : appError);
-  const [draft, setDraft] = useState(() => workspaceStateStore.get(implicitWorkspace).sessionStates[draftStoreSessionId]?.draft ?? '');
+  const [draft, setDraft] = useState(() => workspaceStateStore.getForSession(implicitWorkspace, draftStoreSessionKey ?? activeSessionId).sessionStates[draftStoreSessionId]?.draft ?? '');
   const [drawerCollapsed, setDrawerCollapsed] = useState(false);
   const draftScopeRef = useRef(implicitDraftScope);
   const draftScopeInitializedRef = useRef(false);
@@ -220,6 +219,8 @@ export function ChatPanel({ messages, connection, sending: appSending, canCancel
   const [objectiveReferences, setObjectiveReferences] = useState<ChatAttachment[]>([]);
   const [visualTargetRoute, setVisualTargetRoute] = useState('');
   const [visualSupportDismissed, setVisualSupportDismissed] = useState(false);
+  const composerSupportRef = useRef<HTMLDivElement>(null);
+  const scrollVisualAttachmentAfterApplyRef = useRef(false);
   const [visualTargetRouteErrorMessage, setVisualTargetRouteErrorMessage] = useState<string | null>(null);
   const objectiveReferencesRef = useRef<ChatAttachment[]>([]);
   const [assetScopeDirectory, setAssetScopeDirectory] = useState(() => projectAssetDirectoryFor(assetDirectory) ?? assetDirectory);
@@ -264,6 +265,16 @@ export function ChatPanel({ messages, connection, sending: appSending, canCancel
   visualCodeContextRef.current = visualCodeContextKey;
   const [draftBeforeContinuation, setDraftBeforeContinuation] = useState<{ draft: string; attachments: ChatAttachment[]; visualAnalysisAttachments: ChatAttachment[]; currentImage: ChatAttachment | null; targetImage: ChatAttachment | null; objectiveReferences: ChatAttachment[]; mode: 'simple' | 'compare' } | null>(null);
   useEffect(() => { setQuestionAnswerNotice(null); }, [activeSessionId]);
+  useLayoutEffect(() => {
+    if (!visualSupportDismissed || !scrollVisualAttachmentAfterApplyRef.current) return;
+    scrollVisualAttachmentAfterApplyRef.current = false;
+    const support = composerSupportRef.current;
+    const imageGrid = support?.querySelector<HTMLElement>('.objective-reference__grid');
+    if (!support || !imageGrid) return;
+    const supportBounds = support.getBoundingClientRect();
+    const imageBounds = imageGrid.getBoundingClientRect();
+    support.scrollTop = Math.max(0, support.scrollTop + imageBounds.bottom - supportBounds.bottom);
+  }, [visualSupportDismissed, objectiveReferences.length]);
   useEffect(() => {
     visualCodeHistoryRequest.current += 1;
     setVisualCodeAssociations(null);
@@ -278,7 +289,7 @@ export function ChatPanel({ messages, connection, sending: appSending, canCancel
     if (!draftScopeInitializedRef.current || draftScopeRef.current !== implicitDraftScope) {
       draftScopeInitializedRef.current = true;
       draftScopeRef.current = implicitDraftScope;
-      const storedSession = workspaceStateStore.get(implicitWorkspace).sessionStates[draftStoreSessionId];
+      const storedSession = workspaceStateStore.getForSession(implicitWorkspace, draftStoreSessionKey ?? activeSessionId).sessionStates[draftStoreSessionId];
       const storedDraft = storedSession?.draft ?? '';
       setDraft(draftValue ?? storedDraft);
       if (storedSession) {
@@ -1157,7 +1168,10 @@ export function ChatPanel({ messages, connection, sending: appSending, canCancel
   const visualSupportOpen = compact && workMode !== 'general' && !visualSupportDismissed && Boolean(onWorkModeChange);
   const visualSupportTitle = workMode === 'visual' ? 'Mudar visual' : 'Analisar visual';
   const closeVisualSupport = () => onWorkModeChange?.('general');
-  const applyVisualSupport = () => setVisualSupportDismissed(true);
+  const applyVisualSupport = () => {
+    scrollVisualAttachmentAfterApplyRef.current = objectiveReferences.length > 0;
+    setVisualSupportDismissed(true);
+  };
 
   return (
     <section className={`panel chat${compact ? ' chat--compact' : ''}${pendingQuestionForms.length > 0 ? ' chat--awaiting-question' : ''}${drawerCollapsed ? ' chat--drawer-collapsed' : ''}`} aria-label="Conversa com Normandy" onDragOver={(event) => { if (event.dataTransfer.types.includes('Files')) { event.preventDefault(); setDragTarget(workMode === 'visual_analysis' && attachmentMode === 'compare' ? (!currentImage ? 'current' : 'target') : null); } }} onDragLeave={(event) => { if (event.currentTarget === event.target) setDragTarget(null); }} onDrop={(event) => onDrop(event)}>
@@ -1199,8 +1213,8 @@ export function ChatPanel({ messages, connection, sending: appSending, canCancel
         </div>}
         </div>
         {showScrollToBottom && <button type="button" className="chat__scroll-to-bottom" aria-label="Voltar ao final da conversa" onClick={scrollConversationToBottom}><ArrowDown size={13} /> Voltar ao final</button>}
-         <VisualModePortal open={visualSupportOpen} renderChildrenWhenClosed={!compact} title={visualSupportTitle} hint="Configure a solicitação; ela só será enviada quando você enviar a mensagem." onClose={closeVisualSupport} onApply={applyVisualSupport}>
-       <div className="chat__composer-support">
+         <VisualModePortal open={visualSupportOpen} title={visualSupportTitle} hint="Configure a solicitação; ela só será enviada quando você enviar a mensagem." onClose={closeVisualSupport} onApply={applyVisualSupport}>
+       <div className="chat__composer-support" ref={composerSupportRef}>
        {pendingQuestionForms.length > 0 && <div className="chat-question-list">{pendingQuestionForms.map((form) => <ChatQuestionForm key={form.id} form={form} connected={connected || questionFormsConnected} canAbortExecution={canCancel} onReply={(answer) => onReplyToQuestionForm?.(form, answer) ?? Promise.reject(new Error('A integração Forms ainda não está disponível.'))} onCancel={() => onCancelQuestionForm?.(form) ?? Promise.reject(new Error('A integração Forms ainda não está disponível.'))} onAbortExecution={onCancel} />)}</div>}
        {(error || copyError) && <div className="inline-error" role="alert">{error ?? copyError}</div>}
        <div className="attachment-composer" aria-label="Anexos da mensagem">

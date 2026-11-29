@@ -8,6 +8,7 @@ vi.mock('@tauri-apps/api/core', () => ({ invoke: invokeMock }));
 vi.mock('@tauri-apps/api/event', () => ({ listen: listenMock }));
 
 import { clearProjectLocalhostDraft, clearProjectLocalhostSelection, PROJECT_WORKTREE_SELECT_EVENT, PROJECT_WORKTREE_SELECT_RESULT_EVENT, PROJECT_WORKTREE_SWITCH_LOCK_EVENT, projectLocalhostDraftFor, projectLocalhostSelectionFor } from '../services/project-environment';
+import type { ProjectRuntimePreference } from '../types';
 import { ProjectEnvironmentSection } from './ProjectEnvironmentSection';
 
 const mainWorktree = {
@@ -39,6 +40,36 @@ it('limita o resumo Servidor/Worktree a Projeto e Worktree sem remover conexões
   expect(screen.queryByRole('combobox', { name: 'Script de desenvolvimento' })).toBeNull();
   expect(screen.queryByRole('button', { name: 'Conectar' })).toBeNull();
   expect(screen.queryByRole('button', { name: 'Iniciar servidor' })).toBeNull();
+});
+
+it('expõe escolha Web/EXE e preferência entre executáveis no painel compacto híbrido sem criar outro botão de início', async () => {
+  invokeMock.mockImplementation(async (command: string) => {
+    if (command === 'project_worktrees') return { repositoryRoot: 'C:/repo', selectedDirectory: 'C:/repo', projectRelativePath: '', worktrees: [mainWorktree] };
+    if (command === 'project_dev_scripts') return { packageDirectory: 'C:/repo', packageManager: 'npm', scripts: [{ name: 'dev', packageManager: 'npm', packageDirectory: 'C:/repo' }] };
+    if (command === 'project_localhost_candidates') return [];
+    if (command === 'project_dev_server_status') return stoppedServer;
+    if (command === 'project_executable_status') return { state: 'stopped', executablePath: null, processId: null, exitCode: null, error: null };
+    throw new Error(`unexpected command ${command}`);
+  });
+  const onPreferenceChange = vi.fn<(preference: ProjectRuntimePreference) => void>();
+  const onWebServerStatusChange = vi.fn();
+  const candidates = ['C:/repo/bin/one.exe', 'C:/repo/bin/two.exe'];
+  const onRepositoryRootChanged = vi.fn();
+  const view = render(<ProjectEnvironmentSection activeDirectory="C:/repo" nativeAvailable summaryOnly strictWorktreeServer allowWorktreeSelection={false}
+    runtimeControl={{ kind: 'hybrid', requiresRuntimeChoice: true, preference: { mode: 'web', executablePath: null }, executableCandidates: candidates, executableScanError: null, onPreferenceChange, onWebServerStatusChange }}
+    onRepositoryRootChanged={onRepositoryRootChanged} />);
+
+  const runtimeMode = await screen.findByRole('combobox', { name: 'Destino do botão de conexão' }) as HTMLSelectElement;
+  expect(runtimeMode.value).toBe('');
+  expect(screen.getByText('Web + EXE', { exact: true })).toBeTruthy();
+  fireEvent.change(screen.getByRole('combobox', { name: 'Destino do botão de conexão' }), { target: { value: 'exe' } });
+  view.rerender(<ProjectEnvironmentSection activeDirectory="C:/repo" nativeAvailable summaryOnly strictWorktreeServer allowWorktreeSelection={false}
+    runtimeControl={{ kind: 'hybrid', requiresRuntimeChoice: false, preference: { mode: 'exe', executablePath: null }, executableCandidates: candidates, executableScanError: null, onPreferenceChange, onWebServerStatusChange }}
+    onRepositoryRootChanged={onRepositoryRootChanged} />);
+  fireEvent.change(screen.getByRole('combobox', { name: 'Executável Windows' }), { target: { value: candidates[1] } });
+  expect(onPreferenceChange).toHaveBeenNthCalledWith(1, { mode: 'exe', executablePath: null }, true);
+  expect(onPreferenceChange).toHaveBeenNthCalledWith(2, { mode: 'exe', executablePath: candidates[1] });
+  expect(screen.queryByRole('button', { name: 'Abrir executável' })).toBeNull();
 });
 
 it('mostra a worktree real e sinaliza alterações locais antes da troca', async () => {
@@ -89,8 +120,8 @@ it('mostra projeto principal, worktree ativa e lista mesmo com caixa/separadores
   expect(screen.getByText('Worktree ativa', { exact: true })).toBeTruthy();
   expect(screen.getByText('2 alterações', { exact: true })).toBeTruthy();
   expect(screen.getByRole('combobox', { name: 'Selecionar worktree' })).toBeTruthy();
-  expect(screen.getByRole('option', { name: /Pasta principal/ })).toBeTruthy();
-  expect(screen.getByRole('option', { name: /Worktree · feature/ })).toBeTruthy();
+  expect(screen.getByRole('option', { name: 'main' })).toBeTruthy();
+  expect(screen.getByRole('option', { name: 'feature · Repo-feature · sem alterações' })).toBeTruthy();
 });
 
 it('apresenta o erro real da descoberta Git e mantém os controles de localhost utilizáveis', async () => {

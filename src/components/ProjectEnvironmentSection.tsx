@@ -3,8 +3,8 @@ import { listen } from '@tauri-apps/api/event';
 import { open } from '@tauri-apps/plugin-dialog';
 import { useCallback, useEffect, useRef, useState } from 'react';
 import { RegisteredProjectServersInspector } from './RegisteredProjectServersInspector';
-import type { FinishStagePlan, FinishStageProgress, ProjectDevScript, ProjectDevServerInfo, ProjectExecutableInfo, ProjectLocalhostCandidate, ProjectWorktree, ProjectWorktreeSnapshot } from '../types';
-import { PROJECT_WORKTREE_SWITCH_LOCK_EVENT, clearProjectLocalhostDraft, clearProjectLocalhostSelection, normalizedDirectory, parseFinishStageProgress, projectEnvironment, projectLocalhostDraftFor, projectLocalhostSelectionFor, projectWorktreeSwitchIsLocked, rememberProjectLocalhostDraft, rememberProjectLocalhostSelection, requestProjectWorktreeSelection, setProjectFinishStageRunning } from '../services/project-environment';
+import type { FinishStagePlan, FinishStageProgress, ProjectDevScript, ProjectDevServerInfo, ProjectExecutableInfo, ProjectLocalhostCandidate, ProjectRuntimeMode, ProjectRuntimePreference, ProjectWorktree, ProjectWorktreeSnapshot } from '../types';
+import { PROJECT_WORKTREE_SWITCH_LOCK_EVENT, clearProjectLocalhostDraft, clearProjectLocalhostSelection, currentLoopbackOrigin, normalizedDirectory, parseFinishStageProgress, projectEnvironment, projectLocalhostDraftFor, projectLocalhostSelectionFor, projectWorktreeSwitchIsLocked, rememberProjectLocalhostDraft, rememberProjectLocalhostSelection, requestProjectWorktreeSelection, setProjectFinishStageRunning } from '../services/project-environment';
 
 interface Props {
   activeDirectory: string;
@@ -14,7 +14,18 @@ interface Props {
   allowWorktreeSelection?: boolean;
   strictWorktreeServer?: boolean;
   summaryOnly?: boolean;
+  runtimeControl?: WorkspaceRuntimeControl;
   onRepositoryRootChanged: (activeDirectory: string, repositoryRoot: string) => void;
+}
+
+export interface WorkspaceRuntimeControl {
+  kind: 'web' | 'exe' | 'hybrid' | 'unknown';
+  requiresRuntimeChoice: boolean;
+  preference: ProjectRuntimePreference;
+  executableCandidates: string[];
+  executableScanError: string | null;
+  onPreferenceChange: (preference: ProjectRuntimePreference, confirmRuntimeMode?: boolean) => void;
+  onWebServerStatusChange: (server: ProjectDevServerInfo) => void;
 }
 
 function worktreeStatus(worktree: ProjectWorktree): string {
@@ -73,13 +84,6 @@ function isCurrentNormandyOrigin(url: string): boolean {
   catch { return false; }
 }
 
-function currentLoopbackOrigin(): string | null {
-  try {
-    const url = new URL(window.location.origin);
-    return ['localhost', '127.0.0.1', '[::1]'].includes(url.hostname.toLocaleLowerCase()) ? url.origin : null;
-  } catch { return null; }
-}
-
 function errorMessage(reason: unknown, fallback: string): string {
   if (reason instanceof Error) return reason.message;
   return typeof reason === 'string' && reason.trim() ? reason : fallback;
@@ -92,7 +96,7 @@ function urlPort(value: string): string {
   } catch { return 'desconhecida'; }
 }
 
-export function ProjectEnvironmentSection({ activeDirectory, nativeAvailable, finishStageBlocked = false, compact = false, allowWorktreeSelection = true, strictWorktreeServer = false, summaryOnly = false, onRepositoryRootChanged }: Props) {
+export function ProjectEnvironmentSection({ activeDirectory, nativeAvailable, finishStageBlocked = false, compact = false, allowWorktreeSelection = true, strictWorktreeServer = false, summaryOnly = false, runtimeControl, onRepositoryRootChanged }: Props) {
   const [expanded, setExpanded] = useState(true);
   const [snapshot, setSnapshot] = useState<ProjectWorktreeSnapshot | null>(null);
   const [scripts, setScripts] = useState<ProjectDevScript[]>([]);
@@ -121,6 +125,9 @@ export function ProjectEnvironmentSection({ activeDirectory, nativeAvailable, fi
   const currentDirectory = useRef(activeDirectory);
   currentDirectory.current = activeDirectory;
   const activeWorktree = snapshot?.worktrees.find((item) => item.current) ?? null;
+  const selectedExecutableForRun = (runtimeControl?.preference.executablePath ?? selectedExecutablePath) || executable?.executablePath || '';
+  const canChooseRuntimeMode = runtimeControl?.kind === 'hybrid'
+    || (runtimeControl?.kind === 'web' && runtimeControl.preference.mode === 'exe');
 
   const refresh = useCallback(async () => {
     if (!nativeAvailable || !activeDirectory) {
@@ -166,7 +173,10 @@ export function ProjectEnvironmentSection({ activeDirectory, nativeAvailable, fi
        const autoDetectedUrl = nextServer.status === 'fulfilled' && nextServer.value.verifiedForWorktree ? nextServer.value.url : null;
        if (nextCandidates.status === 'fulfilled') setCandidates(nextCandidates.value.filter((candidate) => !isCurrentNormandyOrigin(candidate.url) && candidate.url !== autoDetectedUrl));
       else errors.push(nextCandidates.reason instanceof Error ? nextCandidates.reason.message : 'Não foi possível detectar servidores localhost.');
-       if (nextServer.status === 'fulfilled') setManagedServer(nextServer.value);
+        if (nextServer.status === 'fulfilled') {
+          setManagedServer(nextServer.value);
+          runtimeControl?.onWebServerStatusChange(nextServer.value);
+        }
        else errors.push(nextServer.reason instanceof Error ? nextServer.reason.message : 'Não foi possível consultar o servidor gerenciado.');
         const restoredManual = nextManualServer.status === 'fulfilled' ? nextManualServer.value : null;
         if (savedManualSelection?.url && restoredManual?.url
@@ -204,7 +214,7 @@ export function ProjectEnvironmentSection({ activeDirectory, nativeAvailable, fi
     } finally {
       if (isCurrentRequest()) setBusy(false);
     }
-  }, [activeDirectory, nativeAvailable, onRepositoryRootChanged, strictWorktreeServer]);
+  }, [activeDirectory, nativeAvailable, onRepositoryRootChanged, runtimeControl, strictWorktreeServer]);
 
   const refreshServer = useCallback(async () => {
     if (!nativeAvailable || !activeDirectory) return;
@@ -216,6 +226,7 @@ export function ProjectEnvironmentSection({ activeDirectory, nativeAvailable, fi
       const nextServer = await projectEnvironment.devServerStatus(activeDirectory, currentLoopbackOrigin());
       if (requestedDirectory !== currentDirectory.current) return;
       setManagedServer(nextServer);
+      runtimeControl?.onWebServerStatusChange(nextServer);
       const selectionDirectory = activeWorktree?.path ?? activeDirectory;
       const selectedManual = projectLocalhostSelectionFor(selectionDirectory);
       if (selectedManual && (!strictWorktreeServer || selectedManual.verifiedForWorktree)) {
@@ -244,7 +255,7 @@ export function ProjectEnvironmentSection({ activeDirectory, nativeAvailable, fi
     } finally {
       serverStatusInFlight.current.delete(requestKey);
     }
-  }, [activeDirectory, activeWorktree?.path, nativeAvailable, strictWorktreeServer]);
+  }, [activeDirectory, activeWorktree?.path, nativeAvailable, runtimeControl, strictWorktreeServer]);
 
   useEffect(() => {
     setSnapshot(null); setScripts([]); setCandidates([]); setManagedServer(null);
@@ -348,6 +359,7 @@ export function ProjectEnvironmentSection({ activeDirectory, nativeAvailable, fi
       clearProjectLocalhostDraft(selectionDirectory);
       setManualServer({ directory: selectionDirectory, info: connected });
       setUrlDraft(connected.url ?? url);
+      runtimeControl?.onWebServerStatusChange(connected);
     } catch (reason) {
       setError(errorMessage(reason, 'Não foi possível conectar ao localhost.'));
     } finally { setBusy(false); }
@@ -366,6 +378,7 @@ export function ProjectEnvironmentSection({ activeDirectory, nativeAvailable, fi
         setManualServer(null);
       }
       setManagedServer(started);
+      runtimeControl?.onWebServerStatusChange(started);
       if (started.url) setUrlDraft(started.url);
     } catch (reason) {
       setError(errorMessage(reason, 'Não foi possível iniciar o script de desenvolvimento.'));
@@ -378,7 +391,9 @@ export function ProjectEnvironmentSection({ activeDirectory, nativeAvailable, fi
     setBusy(true); setError(null);
     try {
       await projectEnvironment.stopDevServer(activeDirectory);
-      setManagedServer(await projectEnvironment.devServerStatus(activeDirectory));
+      const stopped = await projectEnvironment.devServerStatus(activeDirectory);
+      setManagedServer(stopped);
+      runtimeControl?.onWebServerStatusChange(stopped);
     } catch (reason) {
       setError(errorMessage(reason, 'Não foi possível encerrar o servidor iniciado pela Normandy.'));
     } finally { serverActionInFlight.current = false; setBusy(false); }
@@ -387,7 +402,10 @@ export function ProjectEnvironmentSection({ activeDirectory, nativeAvailable, fi
   async function chooseExecutable() {
     try {
       const selected = await open({ multiple: false, title: 'Selecionar executável Windows da worktree', filters: [{ name: 'Executável Windows', extensions: ['exe'] }] });
-      if (typeof selected === 'string') setSelectedExecutablePath(selected);
+      if (typeof selected === 'string') {
+        setSelectedExecutablePath(selected);
+        runtimeControl?.onPreferenceChange({ ...runtimeControl.preference, executablePath: selected });
+      }
     } catch (reason) { setError(errorMessage(reason, 'Não foi possível selecionar o executável.')); }
   }
 
@@ -514,14 +532,41 @@ export function ProjectEnvironmentSection({ activeDirectory, nativeAvailable, fi
           {!finishPlan && lastFinishResult && <small className={lastFinishResult.state === 'failed' ? 'finish-stage-result finish-stage-result--failed' : 'finish-stage-result'} role="status">{lastFinishResult.detail}</small>}
         </div>}
       </div>}
-      {!summaryOnly && activeWorktree && <div className="project-environment__block project-environment__executable">
-        <div className="project-environment__section-title"><Play size={12} /><strong>Executável Windows · processo local</strong><span className={`project-environment__chip project-environment__chip--${executable?.state ?? 'stopped'}`} role="status">{executable?.state === 'running' ? `Em execução · PID ${executable.processId}` : executable?.state === 'unavailable' ? 'Estado indisponível' : 'Parado'}</span></div>
-        <small className="project-environment__muted">Executa um .exe da worktree ativa; não é servidor web e não publica uma URL localhost.</small>
-        {executable?.executablePath && <code className="project-environment__path" title={executable.executablePath}>{executable.executablePath}</code>}
+      {activeWorktree && (!summaryOnly || runtimeControl) && <div className="project-environment__block project-environment__executable">
+        <div className="project-environment__section-title"><Play size={12} /><strong>Executável Windows · processo local</strong>{runtimeControl && <span className="project-environment__chip" title="Tipo de runtime detectado">{runtimeControl.kind === 'hybrid' ? 'Web + EXE' : runtimeControl.kind === 'web' ? 'Web' : runtimeControl.kind === 'exe' ? 'Windows EXE' : 'Runtime não detectado'}</span>}<span className={`project-environment__chip project-environment__chip--${executable?.state ?? 'stopped'}`} role="status">{executable?.state === 'running' ? `Em execução · PID ${executable.processId}` : executable?.state === 'unavailable' ? 'Estado indisponível' : 'Parado'}</span></div>
+        {canChooseRuntimeMode && runtimeControl && <label className="project-environment__field">Ao clicar no botão Conectar do card
+          <select aria-label="Destino do botão de conexão" value={runtimeControl.requiresRuntimeChoice ? '' : runtimeControl.preference.mode} disabled={busy || executable?.state === 'running'} onChange={(event) => {
+            if (event.currentTarget.value !== 'web' && event.currentTarget.value !== 'exe') return;
+            const mode = event.currentTarget.value as ProjectRuntimeMode;
+            runtimeControl.onPreferenceChange({ ...runtimeControl.preference, mode }, true);
+          }}>
+            {runtimeControl.requiresRuntimeChoice && <option value="" disabled>Escolha Web ou EXE</option>}
+            <option value="web">Web · conectar/iniciar servidor</option>
+            <option value="exe">Windows EXE · abrir executável</option>
+          </select>
+        </label>}
+        <small className="project-environment__muted">Executa somente após ação explícita no botão do card. O EXE não publica uma URL localhost.</small>
+        {selectedExecutableForRun && <code className="project-environment__path" title={selectedExecutableForRun}>{selectedExecutableForRun}</code>}
         {executable?.error && <small className="project-environment__error">{executable.error}</small>}
         {executable?.exitCode !== null && executable?.exitCode !== undefined && <small className="project-environment__muted">Processo encerrado · código {executable.exitCode}</small>}
-        <div className="project-environment__row"><input aria-label="Executável Windows" value={selectedExecutablePath || executable?.executablePath || ''} readOnly placeholder="Selecione um .exe desta worktree" /><button type="button" className="secondary-button" onClick={() => void chooseExecutable()} disabled={busy || !nativeAvailable || executable?.state === 'running'}><Folder size={12} /> Selecionar .exe</button></div>
-        <div className="project-environment__actions"><button type="button" className="secondary-button" onClick={() => void startExecutable()} disabled={busy || !selectedExecutablePath || executable?.state === 'running'}><Play size={12} /> Abrir executável</button>{executable?.state === 'running' && <button type="button" className="secondary-button" onClick={() => void stopExecutable()} disabled={busy}><Square size={12} /> Encerrar</button>}</div>
+        {runtimeControl?.executableScanError && <small className="project-environment__error" role="alert">{runtimeControl.executableScanError} Selecione manualmente um `.exe` regular dentro da worktree.</small>}
+        {runtimeControl && runtimeControl.executableCandidates.length === 0 && !runtimeControl.preference.executablePath && !runtimeControl.executableScanError
+          && <small className="project-environment__muted" role="status">Nenhum `.exe` foi encontrado automaticamente. Selecione-o manualmente para habilitar o botão do card.</small>}
+        {runtimeControl && runtimeControl.executableCandidates.length > 0
+          ? <label className="project-environment__field">Executável da worktree
+            <select aria-label="Executável Windows" value={runtimeControl.preference.executablePath ?? ''} disabled={busy || executable?.state === 'running'} onChange={(event) => {
+              runtimeControl.onPreferenceChange({ ...runtimeControl.preference, executablePath: event.currentTarget.value || null });
+            }}>
+              <option value="">{runtimeControl.executableCandidates.length > 1 ? 'Selecione antes de abrir' : 'Nenhum selecionado'}</option>
+              {runtimeControl.preference.executablePath && !runtimeControl.executableCandidates.includes(runtimeControl.preference.executablePath)
+                && <option value={runtimeControl.preference.executablePath}>{pathTail(runtimeControl.preference.executablePath)} · salvo</option>}
+              {runtimeControl.executableCandidates.map((candidate) => <option key={candidate} value={candidate}>{pathTail(candidate)}</option>)}
+            </select>
+          </label>
+          : <div className="project-environment__row"><input aria-label="Executável Windows" value={selectedExecutableForRun} readOnly placeholder="Selecione um .exe desta worktree" /><button type="button" className="secondary-button" onClick={() => void chooseExecutable()} disabled={busy || !nativeAvailable || executable?.state === 'running'}><Folder size={12} /> Selecionar .exe</button></div>}
+        {runtimeControl && <button type="button" className="secondary-button" onClick={() => void chooseExecutable()} disabled={busy || !nativeAvailable || executable?.state === 'running'}><Folder size={12} /> Procurar outro .exe…</button>}
+        {runtimeControl?.kind === 'exe' && !runtimeControl.preference.executablePath && runtimeControl.executableCandidates.length > 1 && <small className="project-environment__error" role="status">Há vários executáveis. Selecione um antes de abrir pelo botão do card.</small>}
+        <div className="project-environment__actions">{!summaryOnly && <button type="button" className="secondary-button" onClick={() => void startExecutable()} disabled={busy || !selectedExecutableForRun || executable?.state === 'running'}><Play size={12} /> Abrir executável</button>}{executable?.state === 'running' && <button type="button" className="secondary-button" onClick={() => void stopExecutable()} disabled={busy}><Square size={12} /> Encerrar</button>}</div>
       </div>}
       {!summaryOnly && <div className="project-environment__block">
         <div className="project-environment__section-title">

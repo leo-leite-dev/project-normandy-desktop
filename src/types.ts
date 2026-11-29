@@ -534,6 +534,12 @@ export interface ProjectExecutableInfo {
   error: string | null;
 }
 
+export type ProjectRuntimeMode = 'web' | 'exe';
+export interface ProjectRuntimePreference {
+  mode: ProjectRuntimeMode;
+  executablePath: string | null;
+}
+
 export interface FinishStageFile {
   path: string;
   status: string;

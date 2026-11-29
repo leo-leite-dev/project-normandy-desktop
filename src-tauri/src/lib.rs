@@ -11910,6 +11910,7 @@ pub fn run() {
             project_executable::project_executable_start,
             project_executable::project_executable_status,
             project_executable::project_executable_stop,
+            project_executable::project_executable_candidates,
             project_environment::project_dev_server_status,
             project_environment::project_localhost_connect,
             project_environment::project_localhost_open,

@@ -3,23 +3,27 @@ import { createPortal } from 'react-dom';
 import { Camera, CheckCircle2, CircleDashed, CircleX, ExternalLink, ListTodo, LoaderCircle, Plus, RefreshCw, Server, Wifi, WifiOff, X } from 'lucide-react';
 import { ChatPanel } from './ChatPanel';
 import { ProjectPreviewsGallery } from './ProjectPreviewsGallery';
-import { ProjectEnvironmentSection } from './ProjectEnvironmentSection';
+import { ProjectEnvironmentSection, type WorkspaceRuntimeControl } from './ProjectEnvironmentSection';
 import { TaskProgressPanel } from './TaskProgressPanel';
 import { chatMessagesFromHistory, reconcileConversationHistory } from '../services/conversation';
 import { modelSelectionFromHistory, openCode, type ModelSelection, type Provider } from '../services/opencode';
 import { CONTINUATION_PROMPT } from '../services/opencode-events';
 import {
   clearProjectLocalhostDraft,
+  currentLoopbackOrigin,
   projectEnvironment,
   projectLocalhostSelectionFor,
+  projectRuntimePreferenceFor,
   rememberProjectLocalhostSelection,
+  rememberProjectRuntimePreference,
+  subscribeProjectRuntimePreference,
 } from '../services/project-environment';
 import { taskCoordinator } from '../services/task-coordinator';
 import { workspaceContextKey, workspaceSessionKey, workspaceStateStore, type OperationReference, type SendCellTarget, type WorkspaceContext } from '../services/workspace-state';
 import type { OpenCodeFormAnswer, OpenCodePendingForm } from '../services/opencode-forms';
 import { MAX_WORKSPACE_SLOTS, workspaceSlotsStore, type WorkspaceSlotAssignment, type WorkspaceSlotState } from '../services/workspace-slots';
 import { resolveProjectModelPreference, sameModelSelection } from '../services/model-preferences';
-import type { ChatAttachment, ChatWorkMode, ConnectionState, ProjectDevServerInfo, ProjectVisualAnalysis, SessionExecutionStatus } from '../types';
+import type { ChatAttachment, ChatWorkMode, ConnectionState, ProjectDevServerInfo, ProjectExecutableInfo, ProjectRuntimeMode, ProjectRuntimePreference, ProjectVisualAnalysis, SessionExecutionStatus } from '../types';
 import {
   workspaceProjectGroups,
   workspaceWorktreeOptionValue,
@@ -29,6 +33,9 @@ import {
 } from '../services/project-registry';
 
 const WORKSPACE_LOG_REFRESH_INTERVAL_MS = 30_000;
+const WORKSPACE_SESSION_POLL_INTERVAL_MS = 30_000;
+const WORKSPACE_SERVER_STATUS_INTERVAL_MS = 60_000;
+const NOOP_REPOSITORY_ROOT_CHANGE = (_activeDirectory: string, _repositoryRoot: string): void => undefined;
 
 interface Props {
   snapshot: ProjectRegistrySnapshot | null;
@@ -115,7 +122,7 @@ function serverLabelForCard(server: ProjectDevServerInfo | null, rememberedUrl?:
   if (!server) return 'indisponível';
   if (server.state === 'connected') return 'connected';
   if (server.state === 'running') return 'running';
-  if (server.state === 'starting') return 'verificando';
+  if (server.state === 'starting') return 'iniciando';
   if (server.state === 'unassociated') {
     const sameRememberedEndpoint = Boolean(
       server.url && rememberedUrl && (() => {
@@ -135,17 +142,31 @@ function serverLabelForCard(server: ProjectDevServerInfo | null, rememberedUrl?:
   return server.state;
 }
 
+function emptyExecutableInfo(): ProjectExecutableInfo {
+  return { state: 'stopped', executablePath: null, processId: null, exitCode: null, error: null };
+}
+
+interface WorkspaceRuntimeProfile {
+  kind: WorkspaceRuntimeControl['kind'];
+  requiresRuntimeChoice: boolean;
+  executableCandidates: string[];
+  executableScanError: string | null;
+  preference: ProjectRuntimePreference;
+  executable: ProjectExecutableInfo;
+  loading: boolean;
+}
+
 function useSlotSnapshot() {
   return useSyncExternalStore(workspaceSlotsStore.subscribe.bind(workspaceSlotsStore), workspaceSlotsStore.get.bind(workspaceSlotsStore));
 }
 
-function useWorkspaceSnapshot(context: WorkspaceContext) {
+function useWorkspaceSnapshot(context: WorkspaceContext, sessionId: string | null) {
   const key = workspaceContextKey(context);
-  const [workspace, setWorkspace] = useState(() => workspaceStateStore.get(context));
+  const [workspace, setWorkspace] = useState(() => workspaceStateStore.getForSession(context, sessionId));
   useEffect(() => {
-    setWorkspace(workspaceStateStore.get(context));
-    return workspaceStateStore.subscribe(() => setWorkspace(workspaceStateStore.get(context)));
-  }, [context, key]);
+    setWorkspace(workspaceStateStore.getForSession(context, sessionId));
+    return workspaceStateStore.subscribeContext(context, () => setWorkspace(workspaceStateStore.getForSession(context, sessionId)));
+  }, [context, key, sessionId]);
   return workspace;
 }
 
@@ -178,8 +199,10 @@ function WorkspaceSlotCard({ index, slot, project, projectGroup, projectGroups, 
   props: Props;
 }) {
   const context = useMemo(() => contextProp, [contextProp.instance, contextProp.projectId, contextProp.worktreeId, contextProp.directory]);
-  const workspace = useWorkspaceSnapshot(context);
+  const runtimeProjectId = context.projectId ?? project.id;
+  const runtimeWorktreeId = context.worktreeId ?? slot.worktreeId;
   const sessionId = slot.sessionId;
+  const workspace = useWorkspaceSnapshot(context, sessionId);
   const session = sessionId ? workspace.sessionStates[sessionId] : undefined;
   const selectedModel = session?.selectedModel
     ?? (sessionId ? workspace.defaultModel : workspace.sessionStates.__draft__?.selectedModel ?? workspace.defaultModel);
@@ -189,6 +212,10 @@ function WorkspaceSlotCard({ index, slot, project, projectGroup, projectGroups, 
   const [serverConnectMessage, setServerConnectMessage] = useState('');
   const [serverLabel, setServerLabel] = useState('verificando');
   const [serverInfo, setServerInfo] = useState<ProjectDevServerInfo | null>(null);
+  const [runtimeProfile, setRuntimeProfile] = useState<WorkspaceRuntimeProfile>(() => ({
+    kind: 'unknown', requiresRuntimeChoice: false, executableCandidates: [], executableScanError: null, preference: projectRuntimePreferenceFor(runtimeProjectId, runtimeWorktreeId)
+      ?? { mode: 'web', executablePath: null }, executable: emptyExecutableInfo(), loading: true,
+  }));
   const [pendingForms, setPendingForms] = useState<OpenCodePendingForm[]>([]);
   const [cellProviders, setCellProviders] = useState(props.providers);
   const [cellConnectedProviders, setCellConnectedProviders] = useState(props.connectedProviders ?? []);
@@ -226,20 +253,111 @@ function WorkspaceSlotCard({ index, slot, project, projectGroup, projectGroups, 
     return () => { current = false; };
   }, [context, props.connection, props.nativeAvailable, props.providers, props.connectedProviders, sessionId]);
 
-  const refreshCell = useCallback(async () => {
+  useEffect(() => subscribeProjectRuntimePreference((projectId, worktreeId, preference) => {
+    if (projectId === runtimeProjectId && worktreeId === runtimeWorktreeId) {
+      setRuntimeProfile((current) => ({ ...current, preference }));
+    }
+  }), [runtimeProjectId, runtimeWorktreeId]);
+
+  useEffect(() => {
+    let current = true;
+    setRuntimeProfile((previous) => ({ ...previous, loading: true, executable: emptyExecutableInfo() }));
+    if (!props.nativeAvailable) {
+      setRuntimeProfile({ kind: 'unknown', requiresRuntimeChoice: false, executableCandidates: [], executableScanError: null, preference: { mode: 'web', executablePath: null }, executable: emptyExecutableInfo(), loading: false });
+      return () => { current = false; };
+    }
+    void Promise.allSettled([
+      projectEnvironment.devScripts(context.directory),
+      projectEnvironment.executableCandidates(context.directory),
+      projectEnvironment.executableStatus(context.directory),
+    ]).then(([scriptsResult, candidatesResult, executableResult]) => {
+      if (!current) return;
+      const scripts = scriptsResult.status === 'fulfilled' ? scriptsResult.value.scripts : [];
+      const executableCandidates = candidatesResult.status === 'fulfilled' ? candidatesResult.value : [];
+      const executableScanError = candidatesResult.status === 'rejected'
+        ? candidatesResult.reason instanceof Error ? candidatesResult.reason.message : 'Não foi possível enumerar os executáveis desta worktree.'
+        : null;
+      const executable = executableResult.status === 'fulfilled' ? executableResult.value : emptyExecutableInfo();
+      const hasWeb = scripts.length > 0 || Boolean(projectLocalhostSelectionFor(context.directory)?.url);
+      const hasExecutable = executableCandidates.length > 0 || Boolean(executable.executablePath);
+      const kind: WorkspaceRuntimeProfile['kind'] = hasWeb && hasExecutable ? 'hybrid'
+        : hasWeb ? 'web' : hasExecutable ? 'exe' : 'unknown';
+      const savedPreference = projectRuntimePreferenceFor(runtimeProjectId, runtimeWorktreeId);
+      const requiresRuntimeChoice = kind === 'hybrid' && !savedPreference;
+      const detectedMode: ProjectRuntimeMode = kind === 'exe' ? 'exe' : 'web';
+      const preference = kind === 'hybrid' && savedPreference
+        ? { ...savedPreference, executablePath: savedPreference.executablePath ?? (executableCandidates.length === 1 ? executableCandidates[0]! : executable.executablePath) }
+        : kind === 'exe'
+          ? { mode: 'exe' as const, executablePath: savedPreference?.executablePath ?? (executableCandidates.length === 1 ? executableCandidates[0]! : executable.executablePath) }
+          : kind === 'web'
+            ? { mode: 'web' as const, executablePath: null }
+            : savedPreference ?? { mode: detectedMode, executablePath: executableCandidates.length === 1 ? executableCandidates[0]! : executable.executablePath };
+      if (savedPreference && (preference.mode !== savedPreference.mode || preference.executablePath !== savedPreference.executablePath)) {
+        rememberProjectRuntimePreference(runtimeProjectId, runtimeWorktreeId, preference);
+      }
+      setRuntimeProfile({ kind, requiresRuntimeChoice, executableCandidates, executableScanError, preference, executable, loading: false });
+    });
+    return () => { current = false; };
+  }, [context, props.nativeAvailable, runtimeProjectId, runtimeWorktreeId]);
+
+  useEffect(() => {
+    if (!props.nativeAvailable || runtimeProfile.executable.state !== 'running') return undefined;
+    let current = true;
+    const timer = window.setInterval(() => {
+      void projectEnvironment.executableStatus(context.directory).then((executable) => {
+        if (current) setRuntimeProfile((profile) => ({ ...profile, executable }));
+      }).catch(() => undefined);
+    }, 1_000);
+    return () => { current = false; window.clearInterval(timer); };
+  }, [context.directory, props.nativeAvailable, runtimeProfile.executable.state]);
+
+  const updateRuntimePreference = useCallback((preference: ProjectRuntimePreference, confirmRuntimeMode = false) => {
+    setServerConnectMessage('');
+    const savedPreference = projectRuntimePreferenceFor(runtimeProjectId, runtimeWorktreeId);
+    const requiresRuntimeChoice = (runtimeProfile.requiresRuntimeChoice
+      || (runtimeProfile.kind === 'web' && Boolean(preference.executablePath) && !savedPreference)) && !confirmRuntimeMode;
+    const effectivePreference = runtimeProfile.kind === 'unknown' && preference.executablePath
+      ? { ...preference, mode: 'exe' as const } : preference;
+    setRuntimeProfile((current) => ({
+      ...current,
+      kind: preference.executablePath && current.kind === 'unknown' ? 'exe'
+        : preference.executablePath && current.kind === 'web' ? 'hybrid' : current.kind,
+      preference: effectivePreference,
+      requiresRuntimeChoice,
+    }));
+    if (!requiresRuntimeChoice) rememberProjectRuntimePreference(runtimeProjectId, runtimeWorktreeId, effectivePreference);
+  }, [runtimeProfile.kind, runtimeProfile.requiresRuntimeChoice, runtimeProjectId, runtimeWorktreeId]);
+  const updateWebServerStatus = useCallback((server: ProjectDevServerInfo) => {
+    setServerInfo(server);
+    setServerLabel(serverLabelForCard(server, projectLocalhostSelectionFor(context.directory)?.url));
+    const hasWeb = Boolean(server.url && ['connected', 'running'].includes(server.state))
+      || Boolean(projectLocalhostSelectionFor(context.directory)?.url);
+    setRuntimeProfile((current) => {
+      const hasExecutable = current.executableCandidates.length > 0 || Boolean(current.executable.executablePath);
+      const kind: WorkspaceRuntimeProfile['kind'] = hasWeb && hasExecutable ? 'hybrid'
+        : hasWeb ? 'web' : hasExecutable ? 'exe' : current.kind;
+      const requiresRuntimeChoice = kind === 'hybrid' && !projectRuntimePreferenceFor(runtimeProjectId, runtimeWorktreeId)
+        ? true : current.requiresRuntimeChoice;
+      return kind === current.kind && requiresRuntimeChoice === current.requiresRuntimeChoice
+        ? current : { ...current, kind, requiresRuntimeChoice };
+    });
+  }, [context.directory, runtimeProjectId, runtimeWorktreeId]);
+
+  const refreshServerStatus = useCallback(async () => {
     if (!props.nativeAvailable) {
       setServerLabel('prévia web');
       setServerInfo(null);
       return;
     }
-    const serverStatus = projectEnvironment.devServerStatus(context.directory).catch(() => null);
+    const serverStatus = projectEnvironment.devServerStatus(context.directory, currentLoopbackOrigin()).catch(() => null);
     const server = await serverStatus;
     const rememberedServer = projectLocalhostSelectionFor(context.directory);
     setServerLabel(serverLabelForCard(server, rememberedServer?.url));
     setServerInfo(server ?? null);
-    if (!sessionId) {
-      return;
-    }
+  }, [context.directory, props.nativeAvailable]);
+
+  const refreshCell = useCallback(async () => {
+    if (!props.nativeAvailable || !sessionId) return;
     if (props.connection !== 'connected') {
       setRefreshError(null);
       return;
@@ -247,7 +365,7 @@ function WorkspaceSlotCard({ index, slot, project, projectGroup, projectGroups, 
     try {
       const snapshot = await openCode.workspaceSessionSnapshot(context.directory, sessionId);
       const { messages, activityHistory: events, pendingForms: forms, sessionActive } = snapshot;
-      const current = workspaceStateStore.get(context).sessionStates[sessionId];
+      const current = workspaceStateStore.getForSession(context, sessionId).sessionStates[sessionId];
       const activeOperation = taskCoordinator.getOperationForSession(context, sessionId);
       const latestHistoricalModel = [...messages].reverse().find((entry) => {
         if (!entry || typeof entry !== 'object') return false;
@@ -285,10 +403,29 @@ function WorkspaceSlotCard({ index, slot, project, projectGroup, projectGroups, 
   }, [context, props.connection, props.nativeAvailable, sessionId]);
 
   useEffect(() => {
-    void refreshCell();
-    const timer = window.setInterval(() => { void refreshCell(); }, WORKSPACE_LOG_REFRESH_INTERVAL_MS);
+    void refreshServerStatus();
+    if (!props.nativeAvailable) return undefined;
+    const timer = window.setInterval(() => { void refreshServerStatus(); }, WORKSPACE_SERVER_STATUS_INTERVAL_MS);
     return () => window.clearInterval(timer);
-  }, [refreshCell]);
+  }, [props.nativeAvailable, refreshServerStatus]);
+
+  const sessionNeedsPolling = Boolean(activeModal === 'logs' || pendingForms.length > 0 || session?.sending
+    || ['preparing', 'checking_session', 'waiting_model', 'running', 'running_tool', 'testing', 'awaiting_authorization', 'awaiting_input', 'processing', 'cancelling', 'reconnecting'].includes(session?.executionStatus ?? 'idle'));
+  useEffect(() => {
+    if (!props.nativeAvailable || !sessionId) return undefined;
+    if (!sessionNeedsPolling) return undefined;
+    const delay = activeModal === 'logs' ? WORKSPACE_LOG_REFRESH_INTERVAL_MS : WORKSPACE_SESSION_POLL_INTERVAL_MS;
+    const timer = window.setInterval(() => { void refreshCell(); }, delay);
+    return () => window.clearInterval(timer);
+  }, [activeModal, props.nativeAvailable, refreshCell, sessionId, sessionNeedsPolling]);
+
+  useEffect(() => {
+    if (props.nativeAvailable && sessionId) void refreshCell();
+  }, [props.nativeAvailable, refreshCell, sessionId]);
+
+  useEffect(() => {
+    if (activeModal === 'logs' && props.nativeAvailable && sessionId) void refreshCell();
+  }, [activeModal, props.nativeAvailable, refreshCell, sessionId]);
 
   useEffect(() => {
     if (!props.nativeAvailable || !sessionId || session?.executionStatus !== 'checking_session') return undefined;
@@ -352,13 +489,46 @@ function WorkspaceSlotCard({ index, slot, project, projectGroup, projectGroups, 
     props.onFocus(slot.projectId, slot.worktreeId);
   }, [context, props.onFocus, sessionId, slot.projectId, slot.worktreeId]);
   const connectProjectServer = useCallback(async () => {
-    if (!props.nativeAvailable || connectingServer) return;
+    if (!props.nativeAvailable || connectingServer || runtimeProfile.loading) return;
+    if (runtimeProfile.requiresRuntimeChoice) {
+      setServerConnectMessage('Projeto híbrido detectado. Escolha Web ou EXE no painel Servidor / Worktree para definir o destino deste botão.');
+      setActiveModal('server');
+      return;
+    }
+    if (runtimeProfile.preference.mode === 'exe') {
+      if (runtimeProfile.executable.state === 'running') return;
+      const executablePath = runtimeProfile.preference.executablePath;
+      if (!executablePath) {
+        setServerConnectMessage(runtimeProfile.executableScanError
+          ? `A detecção automática de .exe falhou: ${runtimeProfile.executableScanError} Selecione o executável manualmente no painel Servidor / Worktree.`
+          : runtimeProfile.executableCandidates.length > 1
+            ? 'Este projeto contém vários executáveis. Selecione o preferido no painel Servidor / Worktree antes de abrir.'
+            : 'Nenhum .exe foi encontrado automaticamente. Selecione um executável desta worktree no painel Servidor / Worktree antes de abrir.');
+        setActiveModal('server');
+        return;
+      }
+      setConnectingServer(true);
+      setServerConnectMessage('Iniciando o executável selecionado…');
+      try {
+        const executable = await projectEnvironment.startExecutable(context.directory, executablePath);
+        const executablePreference = { ...runtimeProfile.preference, mode: 'exe' as const, executablePath };
+        setRuntimeProfile((current) => ({ ...current, executable, preference: executablePreference, requiresRuntimeChoice: false }));
+        rememberProjectRuntimePreference(runtimeProjectId, runtimeWorktreeId, executablePreference);
+        setServerConnectMessage('');
+      } catch (reason) {
+        setServerConnectMessage(reason instanceof Error ? reason.message : 'Não foi possível abrir o executável selecionado.');
+        setActiveModal('server');
+      } finally {
+        setConnectingServer(false);
+      }
+      return;
+    }
     setConnectingServer(true);
     setServerConnectMessage('Procurando frontend verificado…');
     try {
       const [candidateResult, statusResult] = await Promise.allSettled([
-        projectEnvironment.localhostCandidates(context.directory),
-        projectEnvironment.devServerStatus(context.directory),
+        projectEnvironment.localhostCandidates(context.directory, currentLoopbackOrigin()),
+        projectEnvironment.devServerStatus(context.directory, currentLoopbackOrigin()),
       ]);
       const candidates = candidateResult.status === 'fulfilled'
         ? candidateResult.value.filter((candidate) => candidate.verifiedForWorktree
@@ -388,7 +558,8 @@ function WorkspaceSlotCard({ index, slot, project, projectGroup, projectGroups, 
       }
       rememberProjectLocalhostSelection(context.directory, connected);
       clearProjectLocalhostDraft(context.directory);
-       setServerLabel(serverLabelForCard(connected));
+      rememberProjectRuntimePreference(runtimeProjectId, runtimeWorktreeId, { ...runtimeProfile.preference, mode: 'web' });
+      setServerLabel(serverLabelForCard(connected));
       setServerInfo(connected);
       setServerConnectMessage('');
     } catch (reason) {
@@ -397,17 +568,30 @@ function WorkspaceSlotCard({ index, slot, project, projectGroup, projectGroups, 
     } finally {
       setConnectingServer(false);
     }
-  }, [connectingServer, context.directory, props.nativeAvailable]);
-  const serverChecking = serverLabel === 'verificando';
-  const serverOnline = Boolean(serverInfo && serverInfo.verifiedForWorktree
-    && (serverInfo.state === 'connected' || serverInfo.state === 'running'));
+  }, [connectingServer, context.directory, props.nativeAvailable, runtimeProfile, runtimeProjectId, runtimeWorktreeId]);
+  const executableMode = runtimeProfile.preference.mode === 'exe';
+  const serverChecking = runtimeProfile.loading || connectingServer || (!executableMode && ['verificando', 'iniciando'].includes(serverLabel));
+  const serverOnline = executableMode
+    ? runtimeProfile.executable.state === 'running'
+    : Boolean(serverInfo && serverInfo.verifiedForWorktree
+      && (serverInfo.state === 'connected' || serverInfo.state === 'running')
+      && serverInfo.httpStatus !== null && serverInfo.httpStatus >= 200 && serverInfo.httpStatus < 300);
   const serverTone: 'checking' | 'online' | 'offline' | 'unavailable' | 'unassociated' | 'ambiguous' = serverChecking ? 'checking'
     : serverOnline ? 'online'
-      : serverInfo?.state === 'unavailable' ? 'unavailable'
+      : executableMode ? runtimeProfile.executable.state === 'unavailable' ? 'unavailable' : 'offline'
+        : serverInfo?.state === 'unavailable' ? 'unavailable'
         : serverInfo?.state === 'unassociated' ? 'unassociated'
           : serverInfo?.state === 'ambiguous' ? 'ambiguous' : 'offline';
-  const connectionTooltip = serverOnline && serverInfo?.url ? `Frontend conectado à worktree: ${serverInfo.url}` : null;
-  const openableServerUrl = serverOnline && serverInfo?.url
+  const displayedServerLabel = runtimeProfile.loading ? 'Detectando Web/EXE…'
+    : connectingServer ? executableMode ? 'Windows EXE · iniciando' : 'Conectando frontend…'
+      : executableMode
+        ? runtimeProfile.executable.state === 'running' ? `Windows EXE · PID ${runtimeProfile.executable.processId}`
+          : runtimeProfile.executable.state === 'unavailable' ? 'EXE · estado indisponível' : 'Windows EXE · parado'
+        : serverLabel === 'iniciando' ? 'Servidor Web · iniciando' : serverLabel;
+  const connectionTooltip = executableMode
+    ? serverOnline ? `Executável em execução: ${runtimeProfile.executable.executablePath ?? runtimeProfile.preference.executablePath ?? ''}` : 'Iniciar o executável escolhido nesta worktree'
+    : serverOnline && serverInfo?.url ? `Frontend conectado à worktree: ${serverInfo.url}` : null;
+  const openableServerUrl = !executableMode && serverOnline && serverInfo?.url
     && serverInfo.httpStatus !== null && serverInfo.httpStatus >= 200 && serverInfo.httpStatus < 300
     ? serverInfo.url : null;
   const openProjectFrontend = useCallback(async () => {
@@ -553,6 +737,15 @@ function WorkspaceSlotCard({ index, slot, project, projectGroup, projectGroups, 
     : activeModal === 'screenshots' ? `Previews / Screenshots · ${projectTitle}`
       : activeModal === 'tasks' ? `Tasks · ${projectTitle}`
         : activeModal === 'logs' ? `Logs / Terminal · ${projectTitle}` : '';
+  const runtimeControl = useMemo<WorkspaceRuntimeControl>(() => ({
+    kind: runtimeProfile.kind,
+    requiresRuntimeChoice: runtimeProfile.requiresRuntimeChoice,
+    preference: runtimeProfile.preference,
+    executableCandidates: runtimeProfile.executableCandidates,
+    executableScanError: runtimeProfile.executableScanError,
+    onPreferenceChange: updateRuntimePreference,
+    onWebServerStatusChange: updateWebServerStatus,
+  }), [runtimeProfile.executableCandidates, runtimeProfile.executableScanError, runtimeProfile.kind, runtimeProfile.preference, runtimeProfile.requiresRuntimeChoice, updateRuntimePreference, updateWebServerStatus]);
 
   return <>
   <article className="workspace-slot" onFocus={() => {
@@ -567,7 +760,7 @@ function WorkspaceSlotCard({ index, slot, project, projectGroup, projectGroups, 
         <span title={context.directory}>{projectTitle}</span>
         <small className={`workspace-slot__server-state workspace-slot__server-state--${serverTone}`}>
           <i className="workspace-slot__server-state__icon" aria-hidden="true">{serverChecking ? <LoaderCircle size={11} className="spin" /> : serverOnline ? <Wifi size={11} /> : <WifiOff size={11} />}</i>
-          Frontend do projeto · {serverLabel}
+          {executableMode ? displayedServerLabel : `Frontend do projeto · ${displayedServerLabel}`}
         </small>
       </div>
       <label><span>Projeto</span><select aria-label={`Projeto do card ${index + 1}`} value={projectGroup?.principal.id ?? project.id} onChange={(event) => {
@@ -604,7 +797,7 @@ function WorkspaceSlotCard({ index, slot, project, projectGroup, projectGroups, 
         <option value="">Nova sessão</option>{workspace.sessions.map((item) => <option key={item.id} value={item.id}>{item.title || item.id}</option>)}
       </select></label>
       <div className="workspace-slot__actions">
-        <button type="button" className={`workspace-slot__connect workspace-slot__connect--${serverTone}`} title={connectionTooltip ?? 'Conectar ao servidor verificado desta worktree'} aria-label={`Conectar servidor da conversa ${index + 1}`} disabled={!props.nativeAvailable || connectingServer} onClick={() => void connectProjectServer()}>{connectingServer ? '…' : serverOnline ? <Wifi size={13} /> : <WifiOff size={13} />}</button>
+        <button type="button" className={`workspace-slot__connect workspace-slot__connect--${serverTone}`} data-runtime-kind={runtimeProfile.kind} data-runtime-mode={runtimeProfile.preference.mode} title={connectionTooltip ?? (executableMode ? 'Abrir o executável selecionado nesta worktree' : 'Conectar ao servidor verificado desta worktree')} aria-label={`Conectar servidor da conversa ${index + 1}`} disabled={!props.nativeAvailable || connectingServer || runtimeProfile.loading} onClick={() => void connectProjectServer()}>{serverChecking ? <LoaderCircle size={13} className="spin" /> : serverOnline ? <Wifi size={13} /> : <WifiOff size={13} />}</button>
         <button type="button" title={openableServerUrl ? `Abrir ${openableServerUrl} no navegador` : 'Nenhum frontend local conectado para abrir'} aria-label={`Abrir frontend local da conversa ${index + 1}`} disabled={!openableServerUrl} onClick={() => void openProjectFrontend()}><ExternalLink size={13} /></button>
         <button type="button" title="Abrir o resumo de Servidor / Worktree desta conversa" aria-label={`Painel Servidor e Worktree da conversa ${index + 1}`} aria-haspopup="dialog" onClick={() => { focusCard(); setServerConnectMessage(''); setActiveModal('server'); }}><Server size={15} /> Servidor / Worktree</button>
         <button type="button" title="Abrir Previews / Screenshots desta conversa" aria-label={`Painel Screenshots da conversa ${index + 1}`} aria-haspopup="dialog" onClick={() => setActiveModal('screenshots')}><Camera size={15} /> Screenshots</button>
@@ -615,7 +808,7 @@ function WorkspaceSlotCard({ index, slot, project, projectGroup, projectGroups, 
       <div className="workspace-slot__conversation">{chat}</div>
   </article>
   {activeModal && <WorkspaceAuxiliaryModal title={modalTitle} onClose={() => setActiveModal(null)}>
-    {activeModal === 'server' && <>{serverConnectMessage && <p className="workspace-auxiliary-modal__status" role="status">{serverConnectMessage}</p>}<ProjectEnvironmentSection key={context.directory} activeDirectory={context.directory} nativeAvailable={props.nativeAvailable} compact strictWorktreeServer summaryOnly allowWorktreeSelection={false} onRepositoryRootChanged={() => undefined} /></>}
+      {activeModal === 'server' && <>{serverConnectMessage && <p className="workspace-auxiliary-modal__status" role="status">{serverConnectMessage}</p>}<ProjectEnvironmentSection key={context.directory} activeDirectory={context.directory} nativeAvailable={props.nativeAvailable} compact strictWorktreeServer summaryOnly allowWorktreeSelection={false} runtimeControl={runtimeControl} onRepositoryRootChanged={NOOP_REPOSITORY_ROOT_CHANGE} /></>}
     {activeModal === 'screenshots' && <ProjectPreviewsGallery directory={context.directory} nativeAvailable={props.nativeAvailable} personal={false} />}
     {activeModal === 'tasks' && <TaskProgressPanel progress={session?.taskProgress ?? { steps: [], since: 0, updatedAt: null }} executionStatus={status} sessionId={sessionId} connection={props.connection} />}
     {activeModal === 'logs' && logsSection}

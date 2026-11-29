@@ -122,9 +122,32 @@ function emptyWorkspace(context: WorkspaceContext): WorkspaceState {
   };
 }
 
+function cloneSessionState(session: WorkspaceSessionState): WorkspaceSessionState {
+  return {
+    ...session,
+    messages: [...session.messages],
+    composer: {
+      ...session.composer,
+      attachments: [...session.composer.attachments],
+      visualAnalysisAttachments: [...session.composer.visualAnalysisAttachments],
+      objectiveReferences: [...session.composer.objectiveReferences],
+    },
+    activities: [...session.activities],
+    events: [...session.events],
+    visualPreviews: [...session.visualPreviews],
+    operations: [...session.operations],
+  };
+}
+
+function viewSessionState(session: WorkspaceSessionState): WorkspaceSessionState {
+  // Store updates replace arrays; rendering a card can share these read-only views without copying history.
+  return { ...session, composer: { ...session.composer } };
+}
+
 export class WorkspaceStateStore {
   private readonly workspaces = new Map<string, WorkspaceState>();
   private readonly listeners = new Set<() => void>();
+  private readonly contextListeners = new Map<string, Set<() => void>>();
 
   reset(): void {
     this.workspaces.clear();
@@ -148,8 +171,24 @@ export class WorkspaceStateStore {
     return () => this.listeners.delete(listener);
   }
 
-  private notify(): void {
+  subscribeContext(context: WorkspaceContext, listener: () => void): () => void {
+    const key = workspaceContextKey(context);
+    const listeners = this.contextListeners.get(key) ?? new Set<() => void>();
+    listeners.add(listener);
+    this.contextListeners.set(key, listeners);
+    return () => {
+      listeners.delete(listener);
+      if (listeners.size === 0) this.contextListeners.delete(key);
+    };
+  }
+
+  private notify(context?: WorkspaceContext): void {
     for (const listener of this.listeners) listener();
+    const notifyContext = (listeners: Set<() => void> | undefined) => {
+      if (listeners) for (const listener of listeners) listener();
+    };
+    if (context) notifyContext(this.contextListeners.get(workspaceContextKey(context)));
+    else for (const listeners of this.contextListeners.values()) notifyContext(listeners);
   }
 
   get(context: WorkspaceContext): WorkspaceState {
@@ -159,15 +198,52 @@ export class WorkspaceStateStore {
       context: { ...state.context },
       sessions: [...state.sessions],
       operations: [...state.operations],
-      sessionStates: Object.fromEntries(Object.entries(state.sessionStates).map(([id, session]) => [id, {
-        ...session,
-        messages: [...session.messages],
-        composer: { ...session.composer, attachments: [...session.composer.attachments], visualAnalysisAttachments: [...session.composer.visualAnalysisAttachments], objectiveReferences: [...session.composer.objectiveReferences] },
-        activities: [...session.activities],
-        events: [...session.events],
-        visualPreviews: [...session.visualPreviews],
-        operations: [...session.operations],
-      }])),
+      sessionStates: Object.fromEntries(Object.entries(state.sessionStates).map(([id, session]) => [id, cloneSessionState(session)])),
+    };
+  }
+
+  getSummary(context: WorkspaceContext): WorkspaceState {
+    const state = this.workspaces.get(workspaceContextKey(context)) ?? emptyWorkspace(context);
+    return {
+      ...state,
+      context: { ...state.context },
+      // These arrays are immutable-by-convention and replaced by patchWorkspace.
+      sessions: state.sessions,
+      operations: state.operations,
+      sessionStates: {},
+    };
+  }
+
+  getOperations(context: WorkspaceContext): OperationReference[] {
+    return [...(this.workspaces.get(workspaceContextKey(context))?.operations ?? [])];
+  }
+
+  allOperations(): OperationReference[] {
+    return [...this.workspaces.values()].flatMap((workspace) => workspace.operations);
+  }
+
+  getSessionOperations(context: WorkspaceContext, sessionId: string): OperationReference[] {
+    return [...(this.workspaces.get(workspaceContextKey(context))?.sessionStates[sessionId]?.operations ?? [])];
+  }
+
+  getSessionMessages(context: WorkspaceContext, sessionId: string): ChatMessage[] {
+    return [...(this.workspaces.get(workspaceContextKey(context))?.sessionStates[sessionId]?.messages ?? [])];
+  }
+
+  getSessionTaskProgress(context: WorkspaceContext, sessionId: string): TaskProgressSnapshot | null {
+    return this.workspaces.get(workspaceContextKey(context))?.sessionStates[sessionId]?.taskProgress ?? null;
+  }
+
+  getForSession(context: WorkspaceContext, sessionId: string | null): WorkspaceState {
+    const state = this.workspaces.get(workspaceContextKey(context)) ?? emptyWorkspace(context);
+    const key = sessionId ?? '__draft__';
+    const session = state.sessionStates[key];
+    return {
+      ...state,
+      context: { ...state.context },
+      sessions: state.sessions,
+      operations: state.operations,
+      sessionStates: session ? { [key]: viewSessionState(session) } : {},
     };
   }
 
@@ -180,7 +256,7 @@ export class WorkspaceStateStore {
     const previous = this.workspaces.get(key) ?? emptyWorkspace(context);
     const next = { ...previous, ...patch, context: { ...context }, updatedAt: Date.now() };
     this.workspaces.set(key, next);
-    this.notify();
+    this.notify(context);
     return this.get(context);
   }
 
@@ -200,7 +276,7 @@ export class WorkspaceStateStore {
       sessionStates: { ...workspace.sessionStates, [sessionId]: next },
       updatedAt: Date.now(),
     });
-    this.notify();
+    this.notify(context);
     return { ...next, messages: [...next.messages], activities: [...next.activities], events: [...next.events], operations: [...next.operations] };
   }
 
@@ -278,7 +354,7 @@ export class WorkspaceStateStore {
   }
 
   recordRuntimeEvent(context: WorkspaceContext, event: OpenCodeRuntimeEvent): void {
-    const previous = this.get(context).sessionStates[event.sessionId] ?? emptyWorkspaceSessionState();
+    const previous = this.workspaces.get(workspaceContextKey(context))?.sessionStates[event.sessionId] ?? emptyWorkspaceSessionState();
     if (previous.events.some((item) => item.eventId === event.eventId)) return;
     const events = [...previous.events, event].slice(-2_000);
     const latestOperation = [...previous.operations]

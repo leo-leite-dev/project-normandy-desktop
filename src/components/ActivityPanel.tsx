@@ -410,7 +410,7 @@ export function ActivityPanel({ activities, status, activeSessionId, permissionB
       worktreeId: operation.worktreeId,
       directory: operation.directory,
     } as const;
-    const workspace = workspaceStateStore.get(context);
+    const workspace = workspaceStateStore.getSummary(context);
     const sessionTitle = operation.sessionId
       ? workspace.sessions.find((session) => session.id === operation.sessionId)?.title
       : null;
