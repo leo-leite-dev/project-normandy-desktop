@@ -1,8 +1,9 @@
 import { Check, ChevronDown, ExternalLink, Folder, GitBranch, GitPullRequest, LoaderCircle, Play, RefreshCw, Square, Wifi, X } from 'lucide-react';
 import { listen } from '@tauri-apps/api/event';
+import { open } from '@tauri-apps/plugin-dialog';
 import { useCallback, useEffect, useRef, useState } from 'react';
 import { RegisteredProjectServersInspector } from './RegisteredProjectServersInspector';
-import type { FinishStagePlan, FinishStageProgress, ProjectDevScript, ProjectDevServerInfo, ProjectLocalhostCandidate, ProjectWorktree, ProjectWorktreeSnapshot } from '../types';
+import type { FinishStagePlan, FinishStageProgress, ProjectDevScript, ProjectDevServerInfo, ProjectExecutableInfo, ProjectLocalhostCandidate, ProjectWorktree, ProjectWorktreeSnapshot } from '../types';
 import { PROJECT_WORKTREE_SWITCH_LOCK_EVENT, clearProjectLocalhostDraft, clearProjectLocalhostSelection, normalizedDirectory, parseFinishStageProgress, projectEnvironment, projectLocalhostDraftFor, projectLocalhostSelectionFor, projectWorktreeSwitchIsLocked, rememberProjectLocalhostDraft, rememberProjectLocalhostSelection, requestProjectWorktreeSelection, setProjectFinishStageRunning } from '../services/project-environment';
 
 interface Props {
@@ -100,6 +101,8 @@ export function ProjectEnvironmentSection({ activeDirectory, nativeAvailable, fi
   const [manualServer, setManualServer] = useState<{ directory: string; info: ProjectDevServerInfo } | null>(null);
   const [urlDraft, setUrlDraft] = useState('');
   const [selectedScript, setSelectedScript] = useState('');
+  const [selectedExecutablePath, setSelectedExecutablePath] = useState('');
+  const [executable, setExecutable] = useState<ProjectExecutableInfo | null>(null);
   const [busy, setBusy] = useState(false);
   const [switchBusy, setSwitchBusy] = useState(false);
   const [operationInProgress, setOperationInProgress] = useState(projectWorktreeSwitchIsLocked);
@@ -195,6 +198,8 @@ export function ProjectEnvironmentSection({ activeDirectory, nativeAvailable, fi
          setUrlDraft((current) => current === nextServer.value.url ? '' : current);
        }
       if (nextScripts.status === 'fulfilled') setSelectedScript((current) => nextScripts.value.scripts.some((item) => item.name === current) ? current : nextScripts.value.scripts[0]?.name ?? '');
+       const nextExecutable = await projectEnvironment.executableStatus(serverSelectionDirectory).catch(() => null);
+       if (nextExecutable) setExecutable(nextExecutable);
       if (errors.length > 0) setError(errors.join(' '));
     } finally {
       if (isCurrentRequest()) setBusy(false);
@@ -250,6 +255,16 @@ export function ProjectEnvironmentSection({ activeDirectory, nativeAvailable, fi
     if (expanded) void refresh();
     else requestId.current += 1;
   }, [expanded, refresh]);
+
+  useEffect(() => {
+    if (!expanded || executable?.state !== 'running' || !activeWorktree?.path) return;
+    const timer = window.setInterval(() => {
+      void projectEnvironment.executableStatus(activeWorktree.path).then(setExecutable).catch((reason: unknown) => {
+        setError(errorMessage(reason, 'Não foi possível acompanhar o executável.'));
+      });
+    }, 1_000);
+    return () => window.clearInterval(timer);
+  }, [expanded, executable?.state, activeWorktree?.path]);
 
   useEffect(() => {
     if (!expanded || !managedServer || !['starting', 'running'].includes(managedServer.state)) return;
@@ -369,6 +384,29 @@ export function ProjectEnvironmentSection({ activeDirectory, nativeAvailable, fi
     } finally { serverActionInFlight.current = false; setBusy(false); }
   }
 
+  async function chooseExecutable() {
+    try {
+      const selected = await open({ multiple: false, title: 'Selecionar executável Windows da worktree', filters: [{ name: 'Executável Windows', extensions: ['exe'] }] });
+      if (typeof selected === 'string') setSelectedExecutablePath(selected);
+    } catch (reason) { setError(errorMessage(reason, 'Não foi possível selecionar o executável.')); }
+  }
+
+  async function startExecutable() {
+    if (!activeWorktree || !selectedExecutablePath || executable?.state === 'running') return;
+    setBusy(true); setError(null);
+    try { setExecutable(await projectEnvironment.startExecutable(activeWorktree.path, selectedExecutablePath)); }
+    catch (reason) { setError(errorMessage(reason, 'Não foi possível abrir o executável selecionado.')); }
+    finally { setBusy(false); }
+  }
+
+  async function stopExecutable() {
+    if (!activeWorktree) return;
+    setBusy(true); setError(null);
+    try { setExecutable(await projectEnvironment.stopExecutable(activeWorktree.path)); }
+    catch (reason) { setError(errorMessage(reason, 'Não foi possível encerrar o executável.')); }
+    finally { setBusy(false); }
+  }
+
   async function openLocal() {
     if (!server?.url) return;
     setBusy(true); setError(null);
@@ -459,7 +497,7 @@ export function ProjectEnvironmentSection({ activeDirectory, nativeAvailable, fi
           {snapshot.worktrees.map((worktree) => {
             const isRepositoryRoot = normalizedDirectory(worktree.path) === normalizedDirectory(snapshot.repositoryRoot);
             return <option key={worktree.path} value={worktree.projectDirectory} title={`${worktree.path} · ${worktreeStatus(worktree)}`} disabled={worktree.prunable || worktree.locked || !worktree.projectDirectoryAvailable}>
-              {isRepositoryRoot ? 'Pasta principal' : 'Worktree'} · {worktree.branch ?? 'HEAD destacado'} · {pathTail(worktree.path)} · {worktreeStatusShort(worktree)}
+               {isRepositoryRoot && worktree.branch === 'main' ? 'main' : `${worktree.branch ?? 'HEAD destacado'} · ${pathTail(worktree.path)} · ${worktreeStatusShort(worktree)}`}
             </option>;
           })}
           </select>
@@ -475,6 +513,15 @@ export function ProjectEnvironmentSection({ activeDirectory, nativeAvailable, fi
           {finishError && !finishPlan && <small className="project-environment__error" role="alert">{finishError}</small>}
           {!finishPlan && lastFinishResult && <small className={lastFinishResult.state === 'failed' ? 'finish-stage-result finish-stage-result--failed' : 'finish-stage-result'} role="status">{lastFinishResult.detail}</small>}
         </div>}
+      </div>}
+      {!summaryOnly && activeWorktree && <div className="project-environment__block project-environment__executable">
+        <div className="project-environment__section-title"><Play size={12} /><strong>Executável Windows · processo local</strong><span className={`project-environment__chip project-environment__chip--${executable?.state ?? 'stopped'}`} role="status">{executable?.state === 'running' ? `Em execução · PID ${executable.processId}` : executable?.state === 'unavailable' ? 'Estado indisponível' : 'Parado'}</span></div>
+        <small className="project-environment__muted">Executa um .exe da worktree ativa; não é servidor web e não publica uma URL localhost.</small>
+        {executable?.executablePath && <code className="project-environment__path" title={executable.executablePath}>{executable.executablePath}</code>}
+        {executable?.error && <small className="project-environment__error">{executable.error}</small>}
+        {executable?.exitCode !== null && executable?.exitCode !== undefined && <small className="project-environment__muted">Processo encerrado · código {executable.exitCode}</small>}
+        <div className="project-environment__row"><input aria-label="Executável Windows" value={selectedExecutablePath || executable?.executablePath || ''} readOnly placeholder="Selecione um .exe desta worktree" /><button type="button" className="secondary-button" onClick={() => void chooseExecutable()} disabled={busy || !nativeAvailable || executable?.state === 'running'}><Folder size={12} /> Selecionar .exe</button></div>
+        <div className="project-environment__actions"><button type="button" className="secondary-button" onClick={() => void startExecutable()} disabled={busy || !selectedExecutablePath || executable?.state === 'running'}><Play size={12} /> Abrir executável</button>{executable?.state === 'running' && <button type="button" className="secondary-button" onClick={() => void stopExecutable()} disabled={busy}><Square size={12} /> Encerrar</button>}</div>
       </div>}
       {!summaryOnly && <div className="project-environment__block">
         <div className="project-environment__section-title">

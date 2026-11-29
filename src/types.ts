@@ -526,6 +526,14 @@ export interface ProjectDevServerInfo {
   logs?: string | null;
 }
 
+export interface ProjectExecutableInfo {
+  state: 'running' | 'stopped' | 'unavailable';
+  executablePath: string | null;
+  processId: number | null;
+  exitCode: number | null;
+  error: string | null;
+}
+
 export interface FinishStageFile {
   path: string;
   status: string;

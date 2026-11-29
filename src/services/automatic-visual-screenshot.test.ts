@@ -1,5 +1,6 @@
 // @vitest-environment jsdom
 import { beforeEach, expect, it, vi } from 'vitest';
+import type { ChatAttachment, ChatMessage } from '../types';
 
 const { environment, rememberedSelection } = vi.hoisted(() => ({
   environment: {
@@ -25,7 +26,7 @@ vi.mock('./visual-preview', () => ({
   visualScreenshotRoute: () => '/',
 }));
 
-import { captureAutomaticVisualScreenshot } from './automatic-visual-screenshot';
+import { attachScreenshotToAssistantResponse, automaticScreenshotRequestKey, captureAutomaticVisualScreenshot } from './automatic-visual-screenshot';
 
 const worktree = {
   path: 'C:/repo/worktree', current: true, locked: false, prunable: false, projectDirectoryAvailable: true,
@@ -111,4 +112,50 @@ it('não inicia serviço se a descoberta de listeners falhar e não puder exclui
   await expect(captureAutomaticVisualScreenshot('C:/repo', 'Capturar', 'request-5'))
     .rejects.toThrow('nenhum processo será iniciado ou reiniciado automaticamente');
   expect(environment.startDevServer).not.toHaveBeenCalled();
+});
+
+it('anexa a captura ao AssistantMessageId correlacionado por sessão e RequestId, sem duplicar', () => {
+  const requestId = 'request-capture-1';
+  const sessionId = 'session-project-a';
+  const attachment: ChatAttachment = {
+    id: 'automatic-screenshot:project-a:session-project-a:request-capture-1',
+    filename: 'capture.png', mime: 'image/png', size: 10, dataUrl: 'data:image/png;base64,AAAA', role: null,
+  };
+  const messages: ChatMessage[] = [
+    { id: requestId, sessionId, role: 'user', requestId, text: 'Atualize a tela', time: '10:00' },
+    { id: 'assistant-intermediate', sessionId, role: 'assistant', requestId, text: 'Progresso', time: '10:01' },
+    { id: 'assistant-other-session', sessionId: 'session-project-b', role: 'assistant', requestId, text: 'Outra conversa', time: '10:02' },
+  ];
+  const correlatedResponse: ChatMessage = {
+    id: 'assistant-final', sessionId, role: 'assistant', requestId, text: 'Pronto', time: '10:03',
+  };
+
+  const once = attachScreenshotToAssistantResponse(messages, sessionId, requestId, attachment, correlatedResponse);
+  const twice = attachScreenshotToAssistantResponse(once, sessionId, requestId, attachment, correlatedResponse);
+
+  expect(once.find((message) => message.id === 'assistant-final')?.attachments).toEqual([attachment]);
+  expect(once.find((message) => message.id === 'assistant-intermediate')?.attachments).toBeUndefined();
+  expect(once.find((message) => message.id === 'assistant-other-session')?.attachments).toBeUndefined();
+  expect(twice.find((message) => message.id === 'assistant-final')?.attachments).toEqual([attachment]);
+  expect(twice.filter((message) => message.id === 'assistant-final')).toHaveLength(1);
+  expect(automaticScreenshotRequestKey('project-a', sessionId, requestId))
+    .not.toBe(automaticScreenshotRequestKey('project-a', 'session-project-b', requestId));
+});
+
+it('recusa uma resposta correlacionada de outra sessão em vez de anexar à mensagem local', () => {
+  const requestId = 'request-capture-2';
+  const attachment: ChatAttachment = {
+    id: 'automatic-screenshot:project-a:session-project-a:request-capture-2',
+    filename: 'capture.png', mime: 'image/png', size: 10, dataUrl: 'data:image/png;base64,AAAA', role: null,
+  };
+  const message: ChatMessage = {
+    id: 'assistant-local', sessionId: 'session-project-a', role: 'assistant', requestId, text: 'Local', time: '10:00',
+  };
+  const foreignResponse: ChatMessage = {
+    id: 'assistant-foreign', sessionId: 'session-project-b', role: 'assistant', requestId, text: 'Foreign', time: '10:00',
+  };
+
+  const result = attachScreenshotToAssistantResponse([message], 'session-project-a', requestId, attachment, foreignResponse);
+
+  expect(result[0]).toEqual(message);
 });

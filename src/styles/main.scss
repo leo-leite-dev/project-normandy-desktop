@@ -2750,6 +2750,7 @@ button:focus-visible, textarea:focus-visible { outline: 2px solid var(--cyan); o
 .chat-visual-modal__header strong { color: #d8edf9; font-size: 15px; font-weight: 620; }
 .chat-visual-modal__header small { color: #7fa5bb; font-size: 11px; }
 .chat-visual-modal__body { display: flex; min-width: 0; min-height: 0; flex: 1 1 auto; flex-direction: column; gap: 8px; overflow: auto; padding: 14px 16px 18px; overscroll-behavior: contain; scrollbar-width: thin; scrollbar-color: #2f6d90 rgba(6, 20, 32, .7); }
+.chat-visual-modal__actions { display: flex; flex: 0 0 auto; justify-content: flex-end; padding: 10px 16px; border-top: 1px solid #1c4058; }
 .chat-visual-modal__body .chat__composer-support { display: flex; flex: 0 0 auto; flex-direction: column; gap: 8px; max-height: none; overflow: visible; }
 .chat-visual-modal__body::-webkit-scrollbar { width: 10px; }
 .chat-visual-modal__body::-webkit-scrollbar-track { background: rgba(6, 20, 32, .7); border-radius: 10px; }
@@ -2762,4 +2763,5 @@ button:focus-visible, textarea:focus-visible { outline: 2px solid var(--cyan); o
   .chat-visual-modal__header { padding: 10px 12px; }
   .chat-visual-modal__header strong { font-size: 14px; }
   .chat-visual-modal__body { padding: 10px; }
+  .chat-visual-modal__actions { padding: 8px 10px; }
 }

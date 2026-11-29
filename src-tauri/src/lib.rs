@@ -29,6 +29,7 @@ mod opencode_v2;
 mod orchestrator_run_store;
 mod project_assets;
 mod project_environment;
+mod project_executable;
 mod project_finish_stage;
 mod project_registry;
 mod project_source_index;
@@ -11775,6 +11776,7 @@ pub fn run() {
         .manage(project_service)
         .manage(personal_service)
         .manage(project_environment::ProjectEnvironmentService::default())
+        .manage(project_executable::ProjectExecutableService::default())
         .manage(project_finish_stage::ProjectFinishStageService::default())
         .manage(project_registry::ProjectRegistryService::default())
         .manage(mobile_bridge::MobileBridge::default())
@@ -11896,6 +11898,7 @@ pub fn run() {
             project_environment::project_screenshots_list,
             project_environment::project_screenshot_capture,
             project_environment::project_screenshot_capture_manual,
+            project_environment::project_screenshot_read_manual,
             project_environment::project_screenshot_compare,
             visual_qa_capture::visual_qa_windows,
             visual_qa_capture::visual_qa_authorize_window,
@@ -11904,6 +11907,9 @@ pub fn run() {
             project_environment::project_dev_scripts,
             project_environment::project_localhost_candidates,
             project_environment::project_dev_server_start,
+            project_executable::project_executable_start,
+            project_executable::project_executable_status,
+            project_executable::project_executable_stop,
             project_environment::project_dev_server_status,
             project_environment::project_localhost_connect,
             project_environment::project_localhost_open,
@@ -12552,6 +12558,7 @@ mod tests {
             .manage(OpenCodeService::default())
             .manage(PersonalOpenCodeService::default())
             .manage(project_environment::ProjectEnvironmentService::default())
+            .manage(project_executable::ProjectExecutableService::default())
             .manage(project_finish_stage::ProjectFinishStageService::default())
             .plugin(tauri_plugin_dialog::init())
             .plugin(tauri_plugin_opener::init())

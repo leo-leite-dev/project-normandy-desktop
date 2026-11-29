@@ -77,15 +77,12 @@ function worktreeSelectionValue(group: WorkspaceProjectGroup, projectId: string,
 function principalWorktreeLabel(group: WorkspaceProjectGroup): string {
   if (group.principalWorktree.status === 'prunable') return 'Principal · prunable';
   if (group.principalWorktree.status === 'historical') return 'Principal · ausente/histórica';
-  return group.isGitRepository ? 'Principal (main)' : 'Pasta do projeto';
+  return group.isGitRepository ? 'main' : 'Pasta do projeto';
 }
 
-function worktreeLabel(directory: string, project: ProjectRecord, principal: ProjectRecord, status: 'active' | 'historical' | 'prunable'): string {
+function worktreeLabel(directory: string, status: 'active' | 'historical' | 'prunable'): string {
   const name = directory.split(/[\\/]/).filter(Boolean).at(-1) ?? directory;
-  const label = project.id === principal.id || name.toLowerCase() === project.name.toLowerCase()
-    ? name
-    : `${name} · ${project.name}`;
-  return status === 'active' ? label : `${label} · ${status === 'prunable' ? 'prunable' : 'ausente/histórica'}`;
+  return status === 'active' ? name : `${name} · ${status === 'prunable' ? 'prunable' : 'ausente/histórica'}`;
 }
 
 function operationStatusIcon(status: OperationReference['status'] | 'waiting' | 'awaiting_authorization') {
@@ -596,7 +593,7 @@ function WorkspaceSlotCard({ index, slot, project, projectGroup, projectGroups, 
           if (nextContext && workspaceStateStore.get(nextContext).selectedSessionId !== nextSessionId) workspaceStateStore.patchWorkspace(nextContext, { selectedSessionId: nextSessionId });
           props.onFocus(next.project.id, next.worktree.id);
         }
-      }}>{projectGroup && <option value="" disabled={projectGroup.principalWorktree.status !== 'active'}>{principalWorktreeLabel(projectGroup)}</option>}{(projectGroup?.secondaryWorktrees ?? []).map(({ project: owner, worktree, status: worktreeStatus }) => <option key={workspaceWorktreeOptionValue(owner.id, worktree.id)} value={workspaceWorktreeOptionValue(owner.id, worktree.id)} disabled={worktreeStatus !== 'active'}>{worktreeLabel(worktree.directory, owner, projectGroup?.principal ?? project, worktreeStatus)}</option>)}</select></label>
+       }}>{projectGroup && <option value="" disabled={projectGroup.principalWorktree.status !== 'active'}>{principalWorktreeLabel(projectGroup)}</option>}{(projectGroup?.secondaryWorktrees ?? []).filter(({ status }) => status === 'active').map(({ project: owner, worktree }) => <option key={workspaceWorktreeOptionValue(owner.id, worktree.id)} value={workspaceWorktreeOptionValue(owner.id, worktree.id)}>{worktreeLabel(worktree.directory, 'active')}</option>)}</select></label>
       <label><span>Sessão</span><select aria-label={`Sessão do card ${index + 1}`} value={sessionId ?? ''} onChange={(event) => {
         const nextSessionId = event.currentTarget.value || null;
         if (nextSessionId === slot.sessionId && workspace.selectedSessionId === nextSessionId) return;
@@ -703,9 +700,8 @@ export function WorkspaceGrid(props: Props) {
             setEmptySelections((current) => ({ ...current, [index]: { projectId: next.project.id, worktreeId: next.worktree.id } }));
           }}><option value="" disabled={projectGroupsByProjectId.get(emptySelections[index]?.projectId ?? '')?.principalWorktree.status !== 'active'}>{projectGroupsByProjectId.get(emptySelections[index]?.projectId ?? '')
             ? principalWorktreeLabel(projectGroupsByProjectId.get(emptySelections[index]?.projectId ?? '')!)
-            : 'Pasta principal'}</option>{projectGroupsByProjectId.get(emptySelections[index]?.projectId ?? '')?.secondaryWorktrees.map(({ project, worktree, status }) => {
-            const group = projectGroupsByProjectId.get(project.id);
-            return <option key={workspaceWorktreeOptionValue(project.id, worktree.id)} value={workspaceWorktreeOptionValue(project.id, worktree.id)} disabled={status !== 'active'}>{worktreeLabel(worktree.directory, project, group?.principal ?? project, status)}</option>;
+            : 'Pasta principal'}</option>{projectGroupsByProjectId.get(emptySelections[index]?.projectId ?? '')?.secondaryWorktrees.filter(({ status }) => status === 'active').map(({ project, worktree, status }) => {
+            return <option key={workspaceWorktreeOptionValue(project.id, worktree.id)} value={workspaceWorktreeOptionValue(project.id, worktree.id)}>{worktreeLabel(worktree.directory, status)}</option>;
           })}</select></label>
           <button type="button" disabled={!emptySelections[index]?.projectId || !emptySelections[index]?.worktreeId} onClick={() => {
             const selection = emptySelections[index];

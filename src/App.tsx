@@ -25,7 +25,7 @@ import type { ImageGeneratorSelection, ModelSelection, Provider, ProviderAccount
 import { CONTINUATION_PROMPT, executionStatusFromRuntimeEvent, executionStatusLabel, mergeSessionActivity, reconcileQuestionActivity, unsupportedQuestionExpired } from './services/opencode-events';
 import { acceptTaskProgressRequest, continueTaskProgressForSession, latestAssistantMessage, latestUserMessage, mergeTaskProgressBySession, preferNewerTaskProgress, replayTaskProgressForRequest, resetTaskProgressForSession, settleTaskProgress, taskProgressContinuationFromHistory, taskProgressFromEvents, taskProgressOutcomeFromHistory, taskProgressTaskStartFromHistory, taskProgressTerminalTimestampFromHistory } from './services/task-progress';
 import { isProgrammingConclusion, preserveCapturedTaskChanges, taskChangeRequestIdsFromHistory, taskChangeRequiresVisualCapture, taskConclusionStatus, taskConclusionsFromHistory } from './services/task-conclusions';
-import { automaticScreenshotRequestKey, captureAutomaticVisualScreenshot } from './services/automatic-visual-screenshot';
+import { attachScreenshotToAssistantResponse, automaticScreenshotRequestKey, captureAutomaticVisualScreenshot } from './services/automatic-visual-screenshot';
 import { listenForProjectScreenshotAnalysis } from './services/project-screenshot-analysis';
 import { instructionAgentEvidenceFromHistory } from './services/instruction-context';
 import { isSessionExecutionMutationLocked, openCodeSessionDisplayState, reconcileSessionsFromServer, updateSessionActiveFromQuery, updateSessionExecutionFromEvent } from './services/session-status';
@@ -315,6 +315,8 @@ function App() {
   const nativeTestProject = import.meta.env.DEV
     ? new URLSearchParams(window.location.search).get('native-test-project')?.trim()
     : undefined;
+  const nativeTestWorktreeSync = import.meta.env.DEV
+    && new URLSearchParams(window.location.search).get('native-test-worktree-sync') === '1';
   const isReportVisualPreview = import.meta.env.DEV && new URLSearchParams(window.location.search).get('visual-test') === 'ai-report';
   const isReportDialogPreview = isReportVisualPreview && new URLSearchParams(window.location.search).get('report-dialog') === '1';
   const isOpenAIIdentityVisualPreview = import.meta.env.DEV && new URLSearchParams(window.location.search).get('visual-test') === 'openai-identity';
@@ -715,6 +717,24 @@ function App() {
     }).finally(() => { if (active) setProjectRegistryBusy(false); });
     return () => { active = false; };
   }, []);
+  useEffect(() => {
+    const projectId = projectRegistrySnapshot?.selectedProjectId;
+    if (!isTauri() || (nativeTestProject && !nativeTestWorktreeSync) || !projectId) return;
+    let active = true;
+    let inFlight = false;
+    const refreshAvailability = async () => {
+      if (inFlight) return;
+      inFlight = true;
+      try {
+        const snapshot = await projectRegistry.syncWorktrees(projectId);
+        if (active) setProjectRegistrySnapshot(snapshot);
+      } catch (reason) {
+        if (active) setProjectRegistryError(`A disponibilidade das worktrees não pôde ser atualizada: ${friendlyError(reason)}`);
+      } finally { inFlight = false; }
+    };
+    const timer = window.setInterval(() => { void refreshAvailability(); }, 10_000);
+    return () => { active = false; window.clearInterval(timer); };
+  }, [nativeTestProject, nativeTestWorktreeSync, projectRegistrySnapshot?.selectedProjectId]);
   useEffect(() => { publishProjectWorktreeSwitchLock(worktreeSwitchLocked); }, [worktreeSwitchLocked]);
   useEffect(() => {
     function handleWorktreeSelection(event: Event) {
@@ -2639,6 +2659,7 @@ function App() {
     requestId: string,
     record: TaskChangeRecord,
     prompt: string,
+    correlatedResponse: ChatMessage | null,
   ): Promise<void> {
     if (!record.projectId || record.sessionId !== targetSessionId || record.requestId !== requestId
       || !taskChangeRequiresVisualCapture(record)) return;
@@ -2648,6 +2669,26 @@ function App() {
     updateAutomaticScreenshotActivity(directory, targetSessionId, requestId, 'running', 'Diff real de arquivos visuais detectado; validando a worktree e reutilizando ou iniciando somente os serviços locais necessários.');
     try {
       const result = await captureAutomaticVisualScreenshot(directory, prompt, requestId);
+      const dataUrl = await openCode.projectScreenshotReadManual(result.worktreeDirectory, result.route, result.filename);
+      const attachment: ChatAttachment = {
+        id: `automatic-screenshot:${record.projectId}:${targetSessionId}:${requestId}`,
+        filename: result.filename,
+        mime: 'image/png',
+        size: Math.floor((dataUrl.length - dataUrl.indexOf(',') - 1) * 3 / 4),
+        dataUrl,
+        role: null,
+      };
+      const context = projectWorkspaceContextForDirectory(projectRegistrySnapshotRef.current, directory);
+      const session = workspaceStateStore.get(context).sessionStates[targetSessionId];
+      if (session) {
+        const nextMessages = attachScreenshotToAssistantResponse(
+          session.messages, targetSessionId, requestId, attachment, correlatedResponse,
+        );
+        workspaceStateStore.patchSession(context, targetSessionId, { messages: nextMessages });
+        if (activeSessionRef.current === targetSessionId && normalizedDirectory(projectRef.current) === normalizedDirectory(directory)) {
+          setMessages(nextMessages);
+        }
+      }
       updateAutomaticScreenshotActivity(directory, targetSessionId, requestId, 'completed', `Captura real salva em screenshots/${result.projectRelativePath} e na biblioteca compartilhada.`, `screenshots/${result.projectRelativePath}`);
     } catch (reason) {
       const detail = reason instanceof Error ? reason.message : 'A captura real não pôde ser concluída.';
@@ -2690,7 +2731,9 @@ function App() {
         const requestMessage = chatMessagesFromHistory(history, targetSessionId)
           .find((message) => message.role === 'user'
             && (message.id === automaticScreenshotRequestId || message.requestId === automaticScreenshotRequestId));
-        void captureTaskVisualChange(directory, targetSessionId, automaticScreenshotRequestId, changeRecord, requestMessage?.text ?? '');
+        const correlatedResponse = assistantResponseFromHistory(history, targetSessionId, automaticScreenshotRequestId);
+        void captureTaskVisualChange(directory, targetSessionId, automaticScreenshotRequestId, changeRecord,
+          requestMessage?.text ?? '', correlatedResponse);
       }
     }
     const operations = activityHistory.reduce<SessionActivity[]>(

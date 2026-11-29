@@ -1,5 +1,5 @@
 import { openCode } from './opencode';
-import type { FinishStagePlan, FinishStageProgress, ProjectDevScript, ProjectDevScriptsSnapshot, ProjectDevServerInfo, ProjectFileEntry, ProjectFileEntryKind, ProjectFileListing, ProjectLocalhostCandidate, ProjectPackageManager, ProjectPreviewImage, ProjectPreviewImagesListing, ProjectWorktree, ProjectWorktreeSnapshot } from '../types';
+import type { FinishStagePlan, FinishStageProgress, ProjectDevScript, ProjectDevScriptsSnapshot, ProjectDevServerInfo, ProjectExecutableInfo, ProjectFileEntry, ProjectFileEntryKind, ProjectFileListing, ProjectLocalhostCandidate, ProjectPackageManager, ProjectPreviewImage, ProjectPreviewImagesListing, ProjectWorktree, ProjectWorktreeSnapshot } from '../types';
 
 const MAX_WORKTREES = 256;
 const MAX_PATH_LENGTH = 32_768;
@@ -392,6 +392,18 @@ function parseServerInfo(value: unknown): ProjectDevServerInfo {
   };
 }
 
+function parseExecutableInfo(value: unknown): ProjectExecutableInfo {
+  const item = record(value);
+  if (!item || !['running', 'stopped', 'unavailable'].includes(String(item['state']))
+    || !(item['executablePath'] === null || (typeof item['executablePath'] === 'string' && item['executablePath'].length <= MAX_PATH_LENGTH))
+    || !(item['processId'] === null || (typeof item['processId'] === 'number' && Number.isSafeInteger(item['processId']) && item['processId'] > 0))
+    || !(item['exitCode'] === null || (typeof item['exitCode'] === 'number' && Number.isSafeInteger(item['exitCode'])))
+    || !(item['error'] === null || (typeof item['error'] === 'string' && item['error'].length <= 2000))) {
+    throw new Error('O estado do executável retornado pelo aplicativo está malformado.');
+  }
+  return item as unknown as ProjectExecutableInfo;
+}
+
 function parseLocalhostCandidate(value: unknown): ProjectLocalhostCandidate | null {
   const item = record(value);
   if (!item || typeof item['url'] !== 'string' || item['url'].length > 2048
@@ -442,6 +454,15 @@ export const projectEnvironment = {
   },
   async devServerStatus(directory: string, excludeUrl: string | null = null): Promise<ProjectDevServerInfo> {
     return parseServerInfo(await openCode.projectDevServerStatus(directory, excludeUrl));
+  },
+  async startExecutable(worktreeDirectory: string, executablePath: string): Promise<ProjectExecutableInfo> {
+    return parseExecutableInfo(await openCode.projectExecutableStart(worktreeDirectory, executablePath));
+  },
+  async executableStatus(worktreeDirectory: string): Promise<ProjectExecutableInfo> {
+    return parseExecutableInfo(await openCode.projectExecutableStatus(worktreeDirectory));
+  },
+  async stopExecutable(worktreeDirectory: string): Promise<ProjectExecutableInfo> {
+    return parseExecutableInfo(await openCode.projectExecutableStop(worktreeDirectory));
   },
   captureScreenshot: (directory: string, url: string, route: string, page: string, date: string, phase: 'antes' | 'depois', interactiveAuth = false): Promise<void> =>
     openCode.projectScreenshotCapture(directory, url, route, page, date, phase, interactiveAuth),

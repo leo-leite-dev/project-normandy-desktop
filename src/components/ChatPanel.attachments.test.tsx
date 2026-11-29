@@ -1142,6 +1142,44 @@ describe('anexos e comparação visual', () => {
     expect((screen.getByRole('button', { name: 'Mudar visual' }) as HTMLButtonElement).disabled).toBe(true);
   });
 
+  it('aplica Mudar visual fechando o modal sem enviar e preserva rota e rascunho no composer', async () => {
+    const assetId = 'a'.repeat(64);
+    invokeMock.mockImplementation(async (command: string) => {
+      if (command === 'project_worktrees') return worktreeSnapshot('C:/work/site');
+      if (command === 'project_asset_import') return {
+        assetId, profileId: 'project', projectId: 'project-hash', filename: 'objetivo.png', mime: 'image/png',
+        size: 10, sha256: assetId, addedAt: 1, available: true, fileAvailable: true, referenceCount: 0, exports: [],
+      };
+      throw new Error(`unexpected command ${command}`);
+    });
+    const onSend = vi.fn().mockResolvedValue(true);
+    const onWorkModeChange = vi.fn();
+    render(<ChatPanel {...baseProps} compact workMode="visual" assetDirectory="C:/work/site" onSend={onSend} onWorkModeChange={onWorkModeChange} />);
+    fillVisualRoute('/area/objetivo');
+    fireEvent.change(screen.getByLabelText('Selecionar imagens OBJETIVO'), { target: { files: [pngFile('objetivo.png')] } });
+    await waitFor(() => expect(screen.getByText('objetivo.png')).toBeTruthy());
+    fireEvent.change(screen.getByLabelText('Mensagem'), { target: { value: 'Ajuste a tela' } });
+    fireEvent.click(screen.getByRole('button', { name: 'Aplicar' }));
+    expect(screen.queryByRole('dialog', { name: 'Mudar visual' })).toBeNull();
+    expect(screen.getByRole('button', { name: 'Mudar visual' }).getAttribute('aria-pressed')).toBe('true');
+    expect(onSend).not.toHaveBeenCalled();
+    expect(onWorkModeChange).not.toHaveBeenCalledWith('general');
+    fireEvent.click(screen.getByRole('button', { name: 'Mudar visual' }));
+    expect((screen.getByLabelText('Rota da página') as HTMLInputElement).value).toBe('/area/objetivo');
+    expect(screen.getByText('objetivo.png')).toBeTruthy();
+    fireEvent.click(screen.getByRole('button', { name: 'Enviar mensagem' }));
+    await waitFor(() => expect(onSend).toHaveBeenCalledWith('Ajuste a tela', [expect.objectContaining({ filename: 'objetivo.png' })], expect.any(Function), 'visual', null, '/area/objetivo'));
+  });
+
+  it('fechar o modal Mudar visual pelo X não envia a tarefa', () => {
+    const onSend = vi.fn();
+    const onWorkModeChange = vi.fn();
+    render(<ChatPanel {...baseProps} compact workMode="visual" onSend={onSend} onWorkModeChange={onWorkModeChange} />);
+    fireEvent.click(screen.getByRole('button', { name: 'Fechar Mudar visual' }));
+    expect(onWorkModeChange).toHaveBeenCalledWith('general');
+    expect(onSend).not.toHaveBeenCalled();
+  });
+
   it('aceita imagem colada pelo clipboard como anexo da sessão', async () => {
     render(<ChatPanel {...baseProps} />);
     fireEvent.paste(screen.getByLabelText('Mensagem'), {

@@ -274,13 +274,13 @@ it('shows one principal repository and keeps linked worktrees selectable with th
   expect(projectPicker.options[0]?.textContent).toBe('Normandy Desktop');
   expect(projectPicker.value).toBe(main.id);
   expect(toolbarProjectPicker.options).toHaveLength(2);
-  expect(worktreePicker.options).toHaveLength(4);
+  expect(worktreePicker.options).toHaveLength(3);
   expect(worktreePicker.value).toBe('');
-  expect(worktreePicker.options[0]?.textContent).toBe('Principal (main)');
+  expect(worktreePicker.options[0]?.textContent).toBe('main');
   expect([...worktreePicker.options].filter((option) => option.value).map((option) => option.textContent)).toEqual([
-    'Normandy-Mobile-Bridge · ausente/histórica', 'Normandy-Visual-QA', 'Normandy-Mobile-Android',
+    'Normandy-Visual-QA', 'Normandy-Mobile-Android',
   ]);
-  expect(worktreePicker.options[1]?.disabled).toBe(true);
+  expect(main.worktrees[1]).toEqual(expect.objectContaining({ id: 'worktree-mobile-bridge', selectedSessionId: 'ses-mobile-bridge' }));
 
   fireEvent.change(worktreePicker, { target: { value: workspaceWorktreeOptionValue(visualQa.id, 'worktree-visual-qa') } });
   expect(workspaceSlotsStore.get().slots[0]).toEqual({
@@ -300,10 +300,9 @@ it('shows one principal repository and keeps linked worktrees selectable with th
   const emptyWorktreePicker = screen.getByRole('combobox', { name: 'Worktree para slot 2' }) as HTMLSelectElement;
   expect(emptyProjectPicker.options).toHaveLength(2);
   fireEvent.change(emptyProjectPicker, { target: { value: main.id } });
-  expect(emptyWorktreePicker.options).toHaveLength(4);
-  expect(emptyWorktreePicker.options[0]?.textContent).toBe('Principal (main)');
-  fireEvent.change(emptyWorktreePicker, { target: { value: workspaceWorktreeOptionValue(main.id, 'worktree-mobile-bridge') } });
-  expect(emptyWorktreePicker.value).toBe('');
+  expect(emptyWorktreePicker.options).toHaveLength(3);
+  expect(emptyWorktreePicker.options[0]?.textContent).toBe('main');
+  expect([...emptyWorktreePicker.options].some((option) => option.value === workspaceWorktreeOptionValue(main.id, 'worktree-mobile-bridge'))).toBe(false);
   expect(workspaceSlotsStore.get().slots[1]).toBeNull();
   fireEvent.change(emptyWorktreePicker, { target: { value: workspaceWorktreeOptionValue(mobileAndroid.id, 'worktree-mobile-android') } });
   const secondEmptySlot = screen.getByText('Slot 2 livre').closest('article');

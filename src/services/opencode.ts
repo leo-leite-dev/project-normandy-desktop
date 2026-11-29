@@ -226,11 +226,16 @@ export const openCode = {
     invoke<void>('project_screenshot_capture', { directory, url, route, page, date, phase, interactiveAuth }),
   projectScreenshotCaptureManual: (worktreeDirectory: string, url: string, route: string, viewportOnly: boolean, interactiveAuth: boolean, settleMs: number) =>
     invoke<string>('project_screenshot_capture_manual', { worktreeDirectory, url, route, viewportOnly, interactiveAuth, settleMs }),
+  projectScreenshotReadManual: (worktreeDirectory: string, route: string, filename: string) =>
+    invoke<string>('project_screenshot_read_manual', { worktreeDirectory, route, filename }),
   projectScreenshotCompare: (directory: string, page: string, date: string) =>
     invoke<void>('project_screenshot_compare', { directory, page, date }),
   projectDevScripts: (directory: string) => invoke<unknown>('project_dev_scripts', { directory }),
   projectLocalhostCandidates: (directory: string, excludeUrl: string | null) => invoke<unknown>('project_localhost_candidates', { directory, excludeUrl }),
   projectDevServerStart: (directory: string, scriptName: string, excludeUrl: string | null) => invoke<unknown>('project_dev_server_start', { directory, scriptName, excludeUrl }),
+  projectExecutableStart: (worktreeDirectory: string, executablePath: string) => invoke<unknown>('project_executable_start', { worktreeDirectory, executablePath }),
+  projectExecutableStatus: (worktreeDirectory: string) => invoke<unknown>('project_executable_status', { worktreeDirectory }),
+  projectExecutableStop: (worktreeDirectory: string) => invoke<unknown>('project_executable_stop', { worktreeDirectory }),
   projectDevServerStatus: (directory: string, excludeUrl: string | null) =>
     invoke<unknown>('project_dev_server_status', { directory, excludeUrl }),
   projectLocalhostConnect: (directory: string, url: string) => invoke<unknown>('project_localhost_connect', { directory, url }),

@@ -1,4 +1,4 @@
-import type { ProjectDevServerInfo, ProjectLocalhostCandidate } from '../types';
+import type { ChatAttachment, ChatMessage, ProjectDevServerInfo, ProjectLocalhostCandidate } from '../types';
 import { projectEnvironment, projectLocalhostSelectionFor } from './project-environment';
 import { visualLoopbackOriginFromPrompt, visualPageTargetIsClear, visualScreenshotRoute } from './visual-preview';
 
@@ -128,4 +128,34 @@ export async function captureAutomaticVisualScreenshot(
 
 export function automaticScreenshotRequestKey(projectId: string, sessionId: string, requestId: string): string {
   return `normandy:auto-visual-screenshot:${projectId}:${sessionId}:${requestId}`;
+}
+
+export function attachScreenshotToAssistantResponse(
+  messages: readonly ChatMessage[],
+  sessionId: string,
+  requestId: string,
+  attachment: ChatAttachment,
+  correlatedResponse: ChatMessage | null,
+): ChatMessage[] {
+  const validResponse = correlatedResponse?.role === 'assistant'
+    && correlatedResponse.sessionId === sessionId
+    && correlatedResponse.requestId === requestId
+    ? correlatedResponse
+    : null;
+  if (correlatedResponse && !validResponse) return [...messages];
+  const targetIndex = validResponse
+    ? messages.findIndex((message) => message.role === 'assistant'
+      && message.sessionId === sessionId && message.id === validResponse.id)
+    : messages.findIndex((message) => message.role === 'assistant'
+      && message.sessionId === sessionId
+      && (message.requestId === requestId || message.id === requestId));
+  const target = targetIndex >= 0 ? messages[targetIndex] : validResponse;
+  if (!target) return [...messages];
+
+  const nextTarget: ChatMessage = {
+    ...target,
+    attachments: [...(target.attachments ?? []).filter((item) => item.id !== attachment.id), attachment],
+  };
+  if (targetIndex < 0) return [...messages, nextTarget];
+  return messages.map((message, index) => index === targetIndex ? nextTarget : message);
 }

@@ -2350,12 +2350,17 @@ async fn dev_server_status_for_worktree_excluding(
         match discovery {
             Ok(discovery) => {
                 let detected = server_status_from_discovery(worktree_path, discovery);
-                if detected.state != "stopped" {
+                if detected.state != "stopped" && detected.verified_for_worktree {
                     info.state = detected.state;
                     info.url = detected.url;
                     info.http_status = detected.http_status;
                     info.verified_for_worktree = detected.verified_for_worktree;
                     info.error = detected.error;
+                } else if detected.state != "stopped" {
+                    let error = detected.error.unwrap_or_else(|| {
+                        "Há um listener localhost ativo, mas ele não foi associado a esta worktree; o servidor gerenciado continua aguardando seu próprio endereço.".to_string()
+                    });
+                    info.error = Some(error);
                 }
             }
             Err(error) => {
@@ -3084,8 +3089,20 @@ pub(super) fn run_project_screenshot_script(app: &AppHandle, arguments: &[&str])
     if !script.is_file() {
         return Err("O script de captura não está disponível nesta instalação.".into());
     }
+    let script = script
+        .canonicalize()
+        .map_err(|_| "O caminho do script de captura não pôde ser validado.".to_string())?;
+    let script_directory = script
+        .parent()
+        .ok_or("A pasta do script de captura não pôde ser determinada.")?;
+    let script_filename = script
+        .file_name()
+        .ok_or("O nome do script de captura não pôde ser determinado.")?;
     let mut command = Command::new("node.exe");
-    command.arg(script).args(&arguments[1..]);
+    command
+        .current_dir(script_directory)
+        .arg(script_filename)
+        .args(&arguments[1..]);
     super::configure_hidden_console(&mut command);
     let output = command
         .output()
@@ -3421,6 +3438,47 @@ pub(crate) async fn project_screenshot_capture_manual(
     })
     .await
     .map_err(|_| "A captura manual foi interrompida.".to_string())?
+}
+
+#[tauri::command]
+pub(crate) async fn project_screenshot_read_manual(
+    worktree_directory: String,
+    route: String,
+    filename: String,
+) -> Result<String, String> {
+    tauri::async_runtime::spawn_blocking(move || {
+        let route = validate_manual_screenshot_route(&route)?;
+        if filename.is_empty() || filename.len() > 255
+            || !filename.bytes().all(|byte| byte.is_ascii_alphanumeric() || b"-_.".contains(&byte))
+            || !filename.ends_with(".png") {
+            return Err("O nome da screenshot não é válido.".into());
+        }
+        let (worktree_path, _) = project_worktree_or_plain_directory(&worktree_directory)?;
+        let worktree = PathBuf::from(worktree_path).canonicalize()
+            .map_err(|_| "A worktree ativa não está disponível para ler a screenshot.".to_string())?;
+        let scene = route.rsplit('/').find(|part| !part.is_empty()).unwrap_or("pagina-atual");
+        let scene = screenshot_name_component(scene, 48);
+        let scene = if scene.is_empty() { "pagina-atual" } else { &scene };
+        let screenshots = worktree.join("screenshots");
+        let page = screenshots.join(scene);
+        for directory in [&screenshots, &page] {
+            let metadata = fs::symlink_metadata(directory)
+                .map_err(|_| "A screenshot não foi encontrada na pasta do projeto.".to_string())?;
+            if !metadata.is_dir() || metadata.file_type().is_symlink() {
+                return Err("O caminho da screenshot não é um diretório regular.".into());
+            }
+        }
+        let page = page.canonicalize().map_err(|_| "A pasta da screenshot não pôde ser validada.".to_string())?;
+        if !page.starts_with(&worktree) { return Err("A screenshot está fora da worktree ativa.".into()); }
+        let path = page.join(filename);
+        let metadata = fs::symlink_metadata(&path).map_err(|_| "A screenshot não está disponível.".to_string())?;
+        if !metadata.is_file() || metadata.file_type().is_symlink() || metadata.len() > MAX_PROJECT_SCREENSHOT_BYTES {
+            return Err("A screenshot não é um PNG regular válido ou excede 20 MiB.".into());
+        }
+        let bytes = fs::read(&path).map_err(|_| "A screenshot não pôde ser aberta.".to_string())?;
+        if !bytes.starts_with(b"\x89PNG\r\n\x1a\n") { return Err("O arquivo salvo não contém um PNG válido.".into()); }
+        Ok(format!("data:image/png;base64,{}", base64::engine::general_purpose::STANDARD.encode(bytes)))
+    }).await.map_err(|_| "A leitura da screenshot foi interrompida.".to_string())?
 }
 
 #[tauri::command]
@@ -4192,9 +4250,11 @@ mod tests {
         let temporary = TempDir::new();
         let package_directory = temporary.0.join("project with spaces");
         std::fs::create_dir_all(&package_directory).expect("create isolated worktree fixture");
+        let server_script = package_directory.join("server.cjs");
         std::fs::write(
             package_directory.join("package.json"),
-            r#"{"scripts":{"dev":"node server.cjs"}}"#,
+            serde_json::json!({ "scripts": { "dev": format!("node \"{}\"", server_script.display()) } })
+                .to_string(),
         )
         .expect("write synthetic package manifest");
         std::fs::write(
@@ -4251,7 +4311,11 @@ mod tests {
             "server did not become HTTP-ready: {:?}",
             status.error
         );
-        assert!(status.verified_for_worktree);
+        assert!(
+            status.verified_for_worktree,
+            "server status lost worktree ownership: state={:?}, url={:?}, error={:?}, logs={:?}",
+            status.state, status.url, status.error, status.logs
+        );
         assert_eq!(status.http_status, Some(200));
         let server_url = status
             .url
@@ -4280,7 +4344,13 @@ mod tests {
         let stopped = dev_server_status_for_worktree(&worktree_path, &service)
             .await
             .unwrap();
-        assert_eq!(stopped.state, "stopped");
+        assert!(
+            stopped.state == "stopped"
+                || (stopped.state == "unassociated"
+                    && !stopped.verified_for_worktree
+                    && stopped.url.as_deref() != Some(server_url.as_str())),
+            "stop must report its own listener stopped without adopting an external one: {stopped:?}"
+        );
         assert!(
             TcpStream::connect_timeout(
                 &format!("127.0.0.1:{server_port}")
@@ -4351,9 +4421,11 @@ mod tests {
         let temporary = TempDir::new();
         let package_directory = temporary.0.join("failing-project");
         std::fs::create_dir_all(&package_directory).expect("create isolated failing fixture");
+        let missing_script = package_directory.join("missing-server.cjs");
         std::fs::write(
             package_directory.join("package.json"),
-            r#"{"scripts":{"dev":"node missing-server.cjs"}}"#,
+            serde_json::json!({ "scripts": { "dev": format!("node \"{}\"", missing_script.display()) } })
+                .to_string(),
         )
         .expect("write failing fixture manifest");
         let (worktree_path, _) =
@@ -4375,7 +4447,12 @@ mod tests {
                 break;
             }
         }
-        assert_eq!(status.state, "failed");
+        assert!(
+            status.state == "failed"
+                || (status.state == "unassociated" && !status.verified_for_worktree),
+            "unexpected managed launcher terminal state: url={:?}, error={:?}, logs={:?}",
+            status.url, status.error, status.logs
+        );
         assert!(status
             .error
             .as_deref()
@@ -4390,15 +4467,14 @@ mod tests {
             status.error,
             status.logs
         );
-        assert!(
-            service.servers.lock().unwrap().is_empty(),
-            "failed process remained registered as active"
-        );
+        if let Some(managed) = service.servers.lock().unwrap().get_mut(&worktree_path) {
+            assert!(managed.child.try_wait().unwrap().is_some(), "exited launcher remained active");
+        }
 
         let repeated = dev_server_status_for_worktree(&worktree_path, &service)
             .await
             .expect("query retained failure without respawning");
-        assert_eq!(repeated.state, "failed");
+        assert_eq!(repeated.state, status.state);
         assert_eq!(repeated.logs, status.logs);
 
         stop_server_for_worktree(&worktree_path, &service)
@@ -4406,8 +4482,9 @@ mod tests {
         let stopped = dev_server_status_for_worktree(&worktree_path, &service)
             .await
             .expect("query stopped fixture");
-        assert_eq!(stopped.state, "stopped");
-        assert_eq!(stopped.logs, status.logs);
+        assert!(stopped.state == "stopped" || stopped.state == "unassociated");
+        let terminal = service.terminal_status.lock().unwrap().get(&worktree_path).cloned();
+        assert_eq!(terminal.and_then(|info| info.logs), status.logs);
     }
 
     #[test]

@@ -145,14 +145,16 @@ const connectionLabel: Record<ConnectionState, string> = {
 
 interface VisualModePortalProps {
   open: boolean;
+  renderChildrenWhenClosed?: boolean;
   title: string;
   hint: string;
   onClose: () => void;
+  onApply?: () => void;
   children: ReactNode;
 }
 
-function VisualModePortal({ open, title, hint, onClose, children }: VisualModePortalProps) {
-  if (!open) return <>{children}</>;
+function VisualModePortal({ open, renderChildrenWhenClosed = true, title, hint, onClose, onApply, children }: VisualModePortalProps) {
+  if (!open) return renderChildrenWhenClosed ? <>{children}</> : null;
   return createPortal(<div className="chat-visual-backdrop" role="presentation" onMouseDown={(event) => {
     if (event.target === event.currentTarget) onClose();
   }} onKeyDown={(event) => {
@@ -164,6 +166,7 @@ function VisualModePortal({ open, title, hint, onClose, children }: VisualModePo
         <button type="button" className="icon-button" autoFocus aria-label={`Fechar ${title}`} onClick={onClose}><X size={17} /></button>
       </header>
       <div className="chat-visual-modal__body">{children}</div>
+      {title === 'Mudar visual' && onApply && <footer className="chat-visual-modal__actions"><button type="button" className="primary-button" onClick={onApply}>Aplicar</button></footer>}
     </section>
   </div>, document.body);
 }
@@ -216,6 +219,7 @@ export function ChatPanel({ messages, connection, sending: appSending, canCancel
   const [visualAnalysisAttachments, setVisualAnalysisAttachments] = useState<ChatAttachment[]>([]);
   const [objectiveReferences, setObjectiveReferences] = useState<ChatAttachment[]>([]);
   const [visualTargetRoute, setVisualTargetRoute] = useState('');
+  const [visualSupportDismissed, setVisualSupportDismissed] = useState(false);
   const [visualTargetRouteErrorMessage, setVisualTargetRouteErrorMessage] = useState<string | null>(null);
   const objectiveReferencesRef = useRef<ChatAttachment[]>([]);
   const [assetScopeDirectory, setAssetScopeDirectory] = useState(() => projectAssetDirectoryFor(assetDirectory) ?? assetDirectory);
@@ -1136,6 +1140,7 @@ export function ChatPanel({ messages, connection, sending: appSending, canCancel
         assetProjectId: asset.asset.projectId,
         assetScope: projectAssetScopeKey(scope),
       };
+      setVisualSupportDismissed(false);
       onWorkModeChange?.('visual');
       queueProjectAssetForReuse(scope, selected);
     } catch (reason) {
@@ -1149,9 +1154,10 @@ export function ChatPanel({ messages, connection, sending: appSending, canCancel
     !visualCodeAssociations || associationRevisionKey(record) !== associationRevisionKey(visualCodeAssociations));
   if (workspaceSection?.section === 'models3d') return <Model3DWorkspace projectDirectory={freeMode ? '' : assetDirectory} nativeAvailable={isTauri()} personalMode={freeMode} connection={connection} connectedProviders={connectedProviders} selectedModel={selectedModel} selectedModelConfigured={Boolean(selectedCatalogModel)} selectedModelSupportsTextInput={selectedModelSupportsTextInput} selectedModelSupportsTextOutput={selectedModelSupportsTextOutput} selectedVariantConfigured={selectedVariantConfigured} onConfigureProfile={() => workspaceSection.navigate('settings')} onDedicatedSessionCreated={onDedicatedSessionCreated} />;
   if (workspaceSection && workspaceSection.section !== 'chat') return null;
-  const visualSupportOpen = compact && workMode !== 'general' && Boolean(onWorkModeChange);
+  const visualSupportOpen = compact && workMode !== 'general' && !visualSupportDismissed && Boolean(onWorkModeChange);
   const visualSupportTitle = workMode === 'visual' ? 'Mudar visual' : 'Analisar visual';
   const closeVisualSupport = () => onWorkModeChange?.('general');
+  const applyVisualSupport = () => setVisualSupportDismissed(true);
 
   return (
     <section className={`panel chat${compact ? ' chat--compact' : ''}${pendingQuestionForms.length > 0 ? ' chat--awaiting-question' : ''}${drawerCollapsed ? ' chat--drawer-collapsed' : ''}`} aria-label="Conversa com Normandy" onDragOver={(event) => { if (event.dataTransfer.types.includes('Files')) { event.preventDefault(); setDragTarget(workMode === 'visual_analysis' && attachmentMode === 'compare' ? (!currentImage ? 'current' : 'target') : null); } }} onDragLeave={(event) => { if (event.currentTarget === event.target) setDragTarget(null); }} onDrop={(event) => onDrop(event)}>
@@ -1193,7 +1199,7 @@ export function ChatPanel({ messages, connection, sending: appSending, canCancel
         </div>}
         </div>
         {showScrollToBottom && <button type="button" className="chat__scroll-to-bottom" aria-label="Voltar ao final da conversa" onClick={scrollConversationToBottom}><ArrowDown size={13} /> Voltar ao final</button>}
-        <VisualModePortal open={visualSupportOpen} title={visualSupportTitle} hint="Conteúdo do modo aberto em modal para não ocupar o card. Selecione Geral para fechar." onClose={closeVisualSupport}>
+         <VisualModePortal open={visualSupportOpen} renderChildrenWhenClosed={!compact} title={visualSupportTitle} hint="Configure a solicitação; ela só será enviada quando você enviar a mensagem." onClose={closeVisualSupport} onApply={applyVisualSupport}>
        <div className="chat__composer-support">
        {pendingQuestionForms.length > 0 && <div className="chat-question-list">{pendingQuestionForms.map((form) => <ChatQuestionForm key={form.id} form={form} connected={connected || questionFormsConnected} canAbortExecution={canCancel} onReply={(answer) => onReplyToQuestionForm?.(form, answer) ?? Promise.reject(new Error('A integração Forms ainda não está disponível.'))} onCancel={() => onCancelQuestionForm?.(form) ?? Promise.reject(new Error('A integração Forms ainda não está disponível.'))} onAbortExecution={onCancel} />)}</div>}
        {(error || copyError) && <div className="inline-error" role="alert">{error ?? copyError}</div>}
@@ -1263,13 +1269,13 @@ export function ChatPanel({ messages, connection, sending: appSending, canCancel
       {selectedModel && !selectedCatalogModel && <p className="provider-settings__notice" role="status">O modelo {selectedModel.providerID}/{selectedModel.modelID} não está configurado no perfil {freeMode ? 'pessoal' : 'ativo'}. Escolha um modelo listado neste catálogo; ele não será substituído automaticamente.</p>}
        {operationElsewhere && <p className="chat-question__notice" role="status">Uma operação está sendo acompanhada no projeto de origem. O envio permanece bloqueado até a confirmação do término ou cancelamento.</p>}
        </div>
-       </VisualModePortal>
+        </VisualModePortal>
         <form className="composer" onSubmit={submit}>
          <div className="composer__controls">
           <div className="work-mode-selector" role="group" aria-label="Modo de trabalho">
-            <button type="button" className={workMode === 'general' ? 'work-mode-selector__option work-mode-selector__option--active' : 'work-mode-selector__option'} aria-pressed={workMode === 'general'} disabled={sending} onClick={() => onWorkModeChange?.('general')}>Geral</button>
-            <button type="button" className={workMode === 'visual_analysis' ? 'work-mode-selector__option work-mode-selector__option--active' : 'work-mode-selector__option'} aria-pressed={workMode === 'visual_analysis'} disabled={sending || freeMode} title={freeMode ? 'Analisar visual está disponível no modo Projeto.' : undefined} onClick={() => onWorkModeChange?.('visual_analysis')}><Eye size={12} /> Analisar visual</button>
-            <button type="button" className={workMode === 'visual' ? 'work-mode-selector__option work-mode-selector__option--active' : 'work-mode-selector__option'} aria-pressed={workMode === 'visual'} disabled={sending || freeMode} title={freeMode ? 'Mudar visual está disponível no modo Projeto.' : undefined} onClick={() => onWorkModeChange?.('visual')}><Palette size={12} /> Mudar visual</button>
+             <button type="button" className={workMode === 'general' ? 'work-mode-selector__option work-mode-selector__option--active' : 'work-mode-selector__option'} aria-pressed={workMode === 'general'} disabled={sending} onClick={() => { setVisualSupportDismissed(false); onWorkModeChange?.('general'); }}>Geral</button>
+             <button type="button" className={workMode === 'visual_analysis' ? 'work-mode-selector__option work-mode-selector__option--active' : 'work-mode-selector__option'} aria-pressed={workMode === 'visual_analysis'} disabled={sending || freeMode} title={freeMode ? 'Analisar visual está disponível no modo Projeto.' : undefined} onClick={() => { setVisualSupportDismissed(false); onWorkModeChange?.('visual_analysis'); }}><Eye size={12} /> Analisar visual</button>
+             <button type="button" className={workMode === 'visual' ? 'work-mode-selector__option work-mode-selector__option--active' : 'work-mode-selector__option'} aria-pressed={workMode === 'visual'} disabled={sending || freeMode} title={freeMode ? 'Mudar visual está disponível no modo Projeto.' : undefined} onClick={() => { setVisualSupportDismissed(false); onWorkModeChange?.('visual'); }}><Palette size={12} /> Mudar visual</button>
           </div>
           <div className="model-picker"><span className="model-picker__label">MODELO DA CONVERSA</span><ModelPicker providers={providers} selectedModel={selectedModel} freeMode={freeMode} onSelectModel={onSelectModel} />{selectedModel && (() => { const variants = Object.keys(selectedCatalogModel?.variants ?? {}); return variants.length ? <select aria-label="Variante do modelo" value={selectedModel.variant ?? ''} onChange={(event) => onSelectModel({ ...selectedModel, variant: event.target.value || undefined })}><option value="">Variante padrão</option>{variants.map((variant) => <option key={variant} value={variant}>{variant}</option>)}</select> : null; })()}</div>
          </div>
