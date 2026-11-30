@@ -1,11 +1,13 @@
 import assert from 'node:assert/strict';
 import { existsSync } from 'node:fs';
 import { spawn, spawnSync } from 'node:child_process';
+import { randomUUID } from 'node:crypto';
 import { mkdir, mkdtemp, rm, writeFile } from 'node:fs/promises';
 import { createServer } from 'node:net';
 import os from 'node:os';
 import path from 'node:path';
 import { fileURLToPath } from 'node:url';
+import { QaProcessExecution, readTaskSnapshotWithinTimeout, stopTrackedQaProcess } from './qa-process-lifecycle.mjs';
 
 const root = path.resolve(path.dirname(fileURLToPath(import.meta.url)), '..');
 if (process.env.NORMANDY_PRODUCTION_EXE?.trim()) {
@@ -41,8 +43,11 @@ const devUrl = `http://127.0.0.1:${vitePort}/`;
 const screenshotDirectory = path.join(root, 'screenshots', 'multiproject-workspace');
 const openRpScreenshotDirectory = path.join(screenshotDirectory, 'openrp-original-server-diagnostic');
 let mockProcess;
+let mockExecution;
 let frontendProcess;
+let frontendExecution;
 let tauriProcess;
+let tauriExecution;
 let cdpSocket;
 let cdpNextId = 1;
 const cdpPending = new Map();
@@ -146,32 +151,33 @@ async function releaseMock(tree) {
 }
 
 async function stopTauri() {
-  if (!tauriProcess || tauriProcess.exitCode !== null) return;
-  if (cdpSocket?.readyState === WebSocket.OPEN) {
+  if (!tauriProcess) return;
+  if (tauriProcess.exitCode === null && cdpSocket?.readyState === WebSocket.OPEN) {
+    const snapshot = await readTaskSnapshotWithinTimeout(() => invoke('opencode_task_operation_snapshot'));
+    if (!snapshot || !tauriExecution?.markTasksIdle(snapshot)) {
+      console.warn('Instância QA preservada: não foi possível confirmar que todas as tarefas OpenCode terminaram.');
+      return;
+    }
     const closedNatively = await evaluate(`window.__TAURI_INTERNALS__.invoke('plugin:window|close', { label: 'main' })
       .then(() => true).catch(() => false)`).catch(() => false);
     if (!closedNatively) await cdpCommand('Page.close').catch(() => undefined);
-    await new Promise((resolve) => {
-      if (tauriProcess.exitCode !== null) return resolve();
-      tauriProcess.once('exit', resolve);
-      setTimeout(resolve, 4_000).unref();
-    });
-    if (tauriProcess.exitCode !== null) {
-      tauriProcess = undefined;
-      return;
-    }
+    await waitForTauriExit(4_000);
   }
-  if (process.platform === 'win32') {
-    spawnSync('taskkill.exe', ['/PID', String(tauriProcess.pid), '/T', '/F'], { windowsHide: true, stdio: 'ignore' });
-  } else {
-    tauriProcess.kill('SIGTERM');
-  }
-  await new Promise((resolve) => {
+  if (tauriProcess.exitCode === null && tauriExecution?.terminateRootAfterIdleConfirmation()) await waitForTauriExit(5_000);
+  const rootExited = tauriExecution?.markRootExited(tauriProcess) ?? false;
+  const cleanup = rootExited ? tauriExecution.cleanupFinalizedProcesses() : { cleaned: false, reason: 'processo-raiz-ainda-ativo' };
+  if (cleanup.cleaned) console.log(`Limpeza QA confirmada (run ${cleanup.runId}, PID raiz ${cleanup.rootPid}, descendentes encerrados ${cleanup.terminated}).`);
+  else console.warn(`Limpeza QA preservada (run ${tauriExecution?.runId ?? 'indisponível'}): ${JSON.stringify(cleanup)}.`);
+  if (rootExited) tauriProcess = undefined;
+}
+
+function waitForTauriExit(timeoutMs) {
+  return new Promise((resolve) => {
     if (tauriProcess.exitCode !== null) return resolve();
-    tauriProcess.once('exit', resolve);
-    setTimeout(resolve, 5_000).unref();
+    const timer = setTimeout(resolve, timeoutMs);
+    timer.unref();
+    tauriProcess.once('exit', () => { clearTimeout(timer); resolve(); });
   });
-  tauriProcess = undefined;
 }
 
 async function connectToTauriWindow() {
@@ -736,6 +742,7 @@ async function main() {
   const frontendScript = path.join(repoA, `normandy-qa-frontend-${fixtureId}.cjs`);
   await writeFile(frontendScript, `const http = require('node:http');\nhttp.createServer((_request, response) => { response.writeHead(200, { 'content-type': 'text/html; charset=utf-8' }); response.end('<!doctype html><html><body>Normandy worktree frontend fixture</body></html>'); }).listen(${frontendPort}, '127.0.0.1');\n`);
   frontendProcess = spawn(process.execPath, [frontendScript], { cwd: repoA, stdio: 'ignore', windowsHide: true });
+  frontendExecution = new QaProcessExecution(frontendProcess.pid, `${fixtureId}-frontend`);
   await waitFor('frontend fixture da worktree A pronto', async () => fetch(`http://127.0.0.1:${frontendPort}/`).then((response) => ({ ok: response.ok, text: response.text() })).then(async ({ ok, text }) => ({ ok, text: await text })),
     (result) => result.ok && result.text.includes('Normandy worktree frontend fixture'), 10_000);
   runGit(['init', '--bare', bareP2], fixtureParent);
@@ -789,8 +796,10 @@ async function main() {
     },
     model: 'normandy-mock/phase4b2-mock',
   });
+  mockExecution = new QaProcessExecution(mockProcess.pid, `${fixtureId}-mock`);
   function launchTauriApp() {
-    return spawn(process.execPath, [
+    const executionId = randomUUID();
+    const child = spawn(process.execPath, [
       'scripts/tauri-qa.mjs', path.relative(root, config), String(vitePort), String(cdpPort),
     ], {
       cwd: root,
@@ -802,10 +811,13 @@ async function main() {
         NORMANDY_PHASE3_MOCK_PORT: String(mockPort),
         OPENCODE_CONFIG_CONTENT: configContent,
         WEBVIEW2_ADDITIONAL_BROWSER_ARGUMENTS: `--remote-debugging-address=127.0.0.1 --remote-debugging-port=${cdpPort}`,
+        NORMANDY_QA_EXECUTION_ID: executionId,
       },
       stdio: 'inherit',
       windowsHide: true,
     });
+    tauriExecution = new QaProcessExecution(child.pid, executionId);
+    return child;
   }
   tauriProcess = launchTauriApp();
   await connectToTauriWindow();
@@ -1542,6 +1554,7 @@ async function main() {
   assert.equal(registry.openProjectTabs.filter((tab) => tab.projectId === projectP1).length, 2, 'As duas worktrees de P1 não permanecem abertas.');
   const finalSnapshot = await invoke('opencode_task_operation_snapshot');
   assert.equal(finalSnapshot.activeOperations.length, 0, 'Operações ativas restaram ao final.');
+  assert.ok(tauriExecution.markTasksIdle(finalSnapshot), 'Não foi possível provar zero tarefas ativas no ciclo QA.');
   assert.equal(await toolbarCounter(), '3/6 cards', 'A contagem final de cards difere de 3/6.');
   const visualModeModal = await captureVisualModeModalScreenshots();
   console.log(`Captura Tauri real do modal de Mudar visual: ${JSON.stringify(visualModeModal)}`);
@@ -1573,24 +1586,31 @@ try {
 } finally {
   await stopTauri();
   if (cdpSocket?.readyState === WebSocket.OPEN) cdpSocket.close();
-  if (mockProcess && mockProcess.exitCode === null) mockProcess.kill('SIGTERM');
-  if (frontendProcess && frontendProcess.exitCode === null) {
-    if (process.platform === 'win32') spawnSync('taskkill.exe', ['/PID', String(frontendProcess.pid), '/T', '/F'], { windowsHide: true, stdio: 'ignore' });
-    else frontendProcess.kill('SIGTERM');
+  if (mockProcess) {
+    const cleanup = await stopTrackedQaProcess(mockExecution, mockProcess, tauriExecution?.isClean === true);
+    if (!cleanup.cleaned) console.warn(`Mock QA preservado (run ${mockExecution?.runId ?? 'indisponível'}): ${JSON.stringify(cleanup)}.`);
   }
-  if (fixtureWorktreeAdded) {
-    spawnSync('git', ['-C', bareP1, 'worktree', 'remove', '--force', repoA], { windowsHide: true, stdio: 'ignore' });
-    spawnSync('git', ['-C', bareP1, 'worktree', 'remove', '--force', repoB], { windowsHide: true, stdio: 'ignore' });
+  if (frontendProcess) {
+    const cleanup = await stopTrackedQaProcess(frontendExecution, frontendProcess, tauriExecution?.isClean === true);
+    if (!cleanup.cleaned) console.warn(`Frontend fixture preservado (run ${frontendExecution?.runId ?? 'indisponível'}): ${JSON.stringify(cleanup)}.`);
   }
-  await rm(config, { force: true });
-  if (qaRootsOwned) {
-    for (const directory of qaDataRoots) {
-      try {
-        await rm(directory, { recursive: true, force: true });
-      } catch (error) {
-        console.warn(`AVISO: perfil QA ${directory} não pôde ser removido (${error instanceof Error ? error.message : error}); conforme autorização, não haverá nova tentativa de limpeza.`);
+  if (tauriExecution?.isClean) {
+    if (fixtureWorktreeAdded) {
+      spawnSync('git', ['-C', bareP1, 'worktree', 'remove', '--force', repoA], { windowsHide: true, stdio: 'ignore' });
+      spawnSync('git', ['-C', bareP1, 'worktree', 'remove', '--force', repoB], { windowsHide: true, stdio: 'ignore' });
+    }
+    await rm(config, { force: true });
+    if (qaRootsOwned) {
+      for (const directory of qaDataRoots) {
+        try {
+          await rm(directory, { recursive: true, force: true });
+        } catch (error) {
+          console.warn(`Perfil QA ${directory} não pôde ser removido (${error instanceof Error ? error.message : error}); será preservado.`);
+        }
       }
     }
+    await rm(fixtureParent, { recursive: true, force: true });
+  } else {
+    console.warn(`Fixtures, configuração e perfil QA preservados porque a árvore da execução não foi finalizada com segurança: ${fixtureParent}`);
   }
-  await rm(fixtureParent, { recursive: true, force: true });
 }

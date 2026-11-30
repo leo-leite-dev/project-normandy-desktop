@@ -5,6 +5,7 @@ import path from 'node:path';
 import { spawn } from 'node:child_process';
 import process from 'node:process';
 import { fileURLToPath } from 'node:url';
+import { QaProcessExecution, readTaskSnapshotWithinTimeout } from './qa-process-lifecycle.mjs';
 
 const root = path.resolve(path.dirname(fileURLToPath(import.meta.url)), '..');
 const cli = path.join(root, 'node_modules', '@tauri-apps', 'cli', 'tauri.js');
@@ -16,6 +17,7 @@ const vitePort = 1462;
 const cdpPort = 9364;
 const createdFixtureFiles = [];
 let child;
+let childExecution;
 let socket;
 let target;
 let nextId = 1;
@@ -108,6 +110,7 @@ async function main() {
     },
     stdio: 'inherit',
   });
+  childExecution = new QaProcessExecution(child.pid, `layout-qa-${process.pid}`);
   const page = await waitForTarget();
   target = page;
   socket = new WebSocket(page.webSocketDebuggerUrl);
@@ -217,16 +220,26 @@ async function main() {
 try {
   await main();
 } finally {
-  try { if (socket?.readyState === WebSocket.OPEN) await evaluate(`window.__TAURI_INTERNALS__.invoke('plugin:window|close', { label: 'main' }).catch(() => false)`); } catch { /* O fechamento do QA não deve mascarar o resultado do layout. */ }
+  let idleConfirmed = false;
+  try {
+    if (socket?.readyState === WebSocket.OPEN) {
+      const snapshot = await readTaskSnapshotWithinTimeout(() => invoke('opencode_task_operation_snapshot'));
+      idleConfirmed = childExecution?.markTasksIdle(snapshot) ?? false;
+      if (idleConfirmed) await evaluate(`window.__TAURI_INTERNALS__.invoke('plugin:window|close', { label: 'main' }).catch(() => false)`);
+      else console.warn('Janela QA preservada porque existem tarefas OpenCode ativas ou não verificáveis.');
+    }
+  } catch { /* Falha de consulta bloqueia encerramento forçado e preserva a árvore. */ }
   try { socket?.close(); } catch { /* Conexão já finalizada. */ }
-  if (child && child.exitCode === null && child.signalCode === null) {
-    await new Promise((resolve) => {
-      const timer = setTimeout(() => {
-        spawn('taskkill.exe', ['/PID', String(child.pid), '/T', '/F'], { stdio: 'ignore' }).once('exit', resolve);
-      }, 3_000);
-      child.once('exit', () => { clearTimeout(timer); resolve(); });
-    });
+  if (child && idleConfirmed && child.exitCode === null && child.signalCode === null) {
+    await Promise.race([new Promise((resolve) => child.once('exit', resolve)), new Promise((resolve) => setTimeout(resolve, 3_000))]);
+    if (child.exitCode === null && child.signalCode === null) childExecution?.terminateRootAfterIdleConfirmation();
   }
-  if (createdFixtureFiles.length === 30) rmSync(fixtureDirectory, { recursive: true, force: true });
-  if (existsSync(configPath)) rmSync(configPath, { force: true });
+  const rootExited = childExecution?.markRootExited(child) ?? false;
+  if (rootExited) {
+    const cleanup = childExecution.cleanupFinalizedProcesses();
+    if (cleanup.cleaned) {
+      if (createdFixtureFiles.length === 30) rmSync(fixtureDirectory, { recursive: true, force: true });
+      if (existsSync(configPath)) rmSync(configPath, { force: true });
+    } else console.warn(`Fixture/profile QA preservado: ${JSON.stringify(cleanup)}.`);
+  } else console.warn('Fixture, configuração e perfil WebView2 QA preservados: ciclo de processo não finalizado com segurança.');
 }

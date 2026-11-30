@@ -1,9 +1,10 @@
-import { spawn, spawnSync } from 'node:child_process';
+import { spawn } from 'node:child_process';
 import { createServer } from 'node:net';
 import path from 'node:path';
 import { fileURLToPath } from 'node:url';
 import { setTimeout as delay } from 'node:timers/promises';
 import { chromium } from 'playwright';
+import { QaProcessExecution, readTaskSnapshotWithinTimeout } from './qa-process-lifecycle.mjs';
 
 const root = path.resolve(path.dirname(fileURLToPath(import.meta.url)), '..');
 const cli = path.join(root, 'node_modules', '@tauri-apps', 'cli', 'tauri.js');
@@ -28,8 +29,10 @@ const child = spawn(process.execPath, [cli, 'dev', '--config', configPath], {
   stdio: 'inherit',
   windowsHide: true,
 });
+const execution = new QaProcessExecution(child.pid, `native-integration-${child.pid}`);
 let browser;
 let closedByWindow = false;
+let tasksIdle = false;
 try {
   let ready = false;
   for (let attempt = 0; attempt < 1_200; attempt += 1) {
@@ -71,14 +74,24 @@ try {
   await page.locator('button.topbar__settings').click();
   await page.getByRole('heading', { name: 'Normandy QA' }).waitFor({ timeout: 15_000 });
   console.log(JSON.stringify({ nativeTauri: true, ipc: 'passed', qaConfigured: ipc.qa.configured, projectRegisteredInIsolatedProfile: true, personalProfileHidesProjectBridge, projectProfileShowsBridge: true, newProjectDefault, expectedModel: 'gpt-6-luna', inference: 'not run' }));
-  await page.keyboard.press('Alt+F4');
-  closedByWindow = true;
-  await Promise.race([new Promise((resolve) => child.once('exit', resolve)), delay(15_000)]);
 } finally {
+  try {
+    const page = browser?.contexts()[0]?.pages()[0];
+    const snapshot = await readTaskSnapshotWithinTimeout(() => page?.evaluate(() => window.__TAURI_INTERNALS__.invoke('opencode_task_operation_snapshot')));
+    tasksIdle = execution.markTasksIdle(snapshot);
+  } catch { /* Falha em consultar tarefas bloqueia o encerramento forçado. */ }
+  if (tasksIdle && browser?.contexts()[0]?.pages()[0]) {
+    await browser.contexts()[0].pages()[0].keyboard.press('Alt+F4').catch(() => undefined);
+    closedByWindow = true;
+  } else if (!tasksIdle) console.warn('Tauri QA preservado porque não foi possível confirmar que não há tarefas ativas.');
   if (browser) await browser.close().catch(() => undefined);
-  if (child.exitCode === null) {
-    const result = spawnSync('taskkill.exe', ['/PID', String(child.pid), '/T', '/F'], { stdio: 'ignore', windowsHide: true });
-    if (result.error) child.kill();
+  if (tasksIdle && child.exitCode === null) await Promise.race([new Promise((resolve) => child.once('exit', resolve)), delay(15_000)]);
+  if (tasksIdle && child.exitCode === null && child.signalCode === null) execution.terminateRootAfterIdleConfirmation();
+  if (execution.markRootExited(child)) {
+    const cleanup = execution.cleanupFinalizedProcesses();
+    if (!cleanup.cleaned) console.warn(`Árvore QA preservada: ${JSON.stringify(cleanup)}.`);
+  } else if (tasksIdle) console.warn('Árvore Tauri QA preservada: processo raiz ainda não concluiu o ciclo.');
+  if (!closedByWindow && tasksIdle && child.exitCode !== null) {
+    console.error('Native QA process exited after a failed smoke run; its exact owned descendants were reconciled by run identity.');
   }
-  if (!closedByWindow && child.exitCode === null) console.error('Native QA process tree was stopped after a failed smoke run.');
 }
