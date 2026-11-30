@@ -172,6 +172,7 @@ export function Model3DWorkspace({ projectDirectory, nativeAvailable, personalMo
   const modelInputRef = useRef<HTMLInputElement>(null);
   const additionalReferenceInputRef = useRef<HTMLInputElement>(null);
   const libraryRequestRef = useRef(0);
+  const previousSelectedItemIdRef = useRef<string | null>(null);
   const generationOperationRef = useRef<string | null>(null);
   const generationItemRef = useRef<string | null>(null);
   const [items, setItems] = useState<Studio3DLibraryItem[]>([]);
@@ -509,11 +510,13 @@ export function Model3DWorkspace({ projectDirectory, nativeAvailable, personalMo
     setError(null);
     try {
       const nextItems = listStudio3DItems();
-      const nextAssets = nativeAvailable ? await projectAssets.list(personalScope) : [];
+      const needsPersonalAssets = nextItems.some((item) => item.referenceAssetIds.length > 0 || item.modelFiles.length > 0);
       if (request !== libraryRequestRef.current) return;
       setItems(nextItems);
-      setPersonalAssets(nextAssets);
       setSelectedItemId((current) => current && nextItems.some((item) => item.id === current) ? current : nextItems[0]?.id ?? null);
+      const nextAssets = nativeAvailable && needsPersonalAssets ? await projectAssets.list(personalScope) : [];
+      if (request !== libraryRequestRef.current) return;
+      setPersonalAssets(nextAssets);
     } catch (reason) {
       if (request !== libraryRequestRef.current) return;
       setError(reason instanceof Error ? reason.message : String(reason));
@@ -523,7 +526,9 @@ export function Model3DWorkspace({ projectDirectory, nativeAvailable, personalMo
   }, [nativeAvailable]);
 
   useEffect(() => {
-    setShowCreationForm(false);
+    const previousItemId = previousSelectedItemIdRef.current;
+    previousSelectedItemIdRef.current = selectedItem?.id ?? null;
+    if (previousItemId && previousItemId !== selectedItem?.id) setShowCreationForm(false);
     setSelectedModelAssetId((current) => current && selectedItem?.modelFiles.some((modelFile) => modelFile.assetId === current)
       ? current : selectedItem?.modelFiles[0]?.assetId ?? null);
     setModelPreview(null);

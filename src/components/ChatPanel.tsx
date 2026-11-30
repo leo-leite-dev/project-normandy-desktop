@@ -1,5 +1,5 @@
 import { ArrowDown, ArrowUp, Bot, BrainCircuit, Check, ChevronDown, ChevronLeft, ChevronRight, Clipboard, Clock3, Eye, FileText, Flag, ImagePlus, LoaderCircle, Palette, Paperclip, Plus, RotateCcw, Square, Terminal, UserRound, X, ZoomIn } from 'lucide-react';
-import { useContext, useEffect, useLayoutEffect, useRef, useState, type ClipboardEvent, type DragEvent, type FormEvent, type ReactNode } from 'react';
+import { lazy, Suspense, useContext, useEffect, useLayoutEffect, useRef, useState, type ClipboardEvent, type DragEvent, type FormEvent, type ReactNode } from 'react';
 import { createPortal } from 'react-dom';
 import ReactMarkdown from 'react-markdown';
 import remarkGfm from 'remark-gfm';
@@ -21,12 +21,12 @@ import { parseOpenCodeQuestions } from '../services/opencode-question';
 import type { OpenCodeFormAnswer, OpenCodePendingForm } from '../services/opencode-forms';
 import { ChatQuestionForm } from './ChatQuestionForm';
 import { ExecutionPresentationContext, WorkspaceSectionContext } from './WorkspaceSectionContext';
-import { Model3DWorkspace } from './Model3DWorkspace';
-import { ProjectAssetsSection } from './ProjectAssetsSection';
 import { workspaceContextKey, workspaceStateStore, type WorkspaceContext } from '../services/workspace-state';
 import { taskCoordinator } from '../services/task-coordinator';
 
 const MIN_DRAFT_HEIGHT = 52;
+const LazyModel3DWorkspace = lazy(() => import('./Model3DWorkspace').then((module) => ({ default: module.Model3DWorkspace })));
+const LazyProjectAssetsSection = lazy(() => import('./ProjectAssetsSection').then((module) => ({ default: module.ProjectAssetsSection })));
 
 function maxDraftHeight() {
   return Math.max(MIN_DRAFT_HEIGHT, Math.min(480, Math.floor(window.innerHeight * 0.45)));
@@ -170,7 +170,7 @@ function VisualModePortal({ open, title, hint, onClose, onApply, children }: Vis
   </div>, document.body);
 }
 
-export function ChatPanel({ messages, connection, sending: appSending, canCancel: appCanCancel, error: appError, onSend, onCancel, demoLabel, openReportOnMount, providers, connectedProviders = [], selectedModel, onSelectModel, executionLabel, executionStatus: appExecutionStatus, freeMode, personalPortraitUrl, canPrepareContinuation, onPrepareContinuation, draftPrefill, onDraftPrefillConsumed, draftScopeKey = 'legacy', draftStoreSessionKey, draftValue, onDraftChange, assetDirectory = '', currentActivity = null, pendingQuestionForms = [], questionFormsEnabled = false, questionFormsConnected = false, onReplyToQuestionForm, onCancelQuestionForm, workMode = 'general', onWorkModeChange, activeSessionId = null, onAnalyzeVisual, onLoadVisualAnalyses, externalVisualAnalysis = null, onClearExternalVisualAnalysis, onDedicatedSessionCreated, workspaceContextOverride, compact = false, onOpenLogs, logsRefreshedAt = null }: Props) {
+function ChatPanelActive({ messages, connection, sending: appSending, canCancel: appCanCancel, error: appError, onSend, onCancel, demoLabel, openReportOnMount, providers, connectedProviders: _connectedProviders = [], selectedModel, onSelectModel, executionLabel, executionStatus: appExecutionStatus, freeMode, personalPortraitUrl, canPrepareContinuation, onPrepareContinuation, draftPrefill, onDraftPrefillConsumed, draftScopeKey = 'legacy', draftStoreSessionKey, draftValue, onDraftChange, assetDirectory = '', currentActivity = null, pendingQuestionForms = [], questionFormsEnabled = false, questionFormsConnected = false, onReplyToQuestionForm, onCancelQuestionForm, workMode = 'general', onWorkModeChange, activeSessionId = null, onAnalyzeVisual, onLoadVisualAnalyses, externalVisualAnalysis = null, onClearExternalVisualAnalysis, onDedicatedSessionCreated: _onDedicatedSessionCreated, workspaceContextOverride, compact = false, onOpenLogs, logsRefreshedAt = null }: Props) {
   const workspaceSection = useContext(WorkspaceSectionContext);
   const implicitWorkspace = workspaceContextOverride ?? workspaceSection?.workspaceContext ?? workspaceStateStore.resolveContext(freeMode
     ? { instance: 'personal', projectId: null, worktreeId: null, directory: '' }
@@ -359,9 +359,6 @@ export function ChatPanel({ messages, connection, sending: appSending, canCancel
   const activeSimpleAttachments = workMode === 'visual_analysis' ? visualAnalysisAttachments : attachments;
   const selectedProvider = selectedModel ? providers.find((provider) => provider.id === selectedModel.providerID) : undefined;
   const selectedCatalogModel = selectedProvider?.models?.[selectedModel?.modelID ?? ''];
-  const selectedModelSupportsTextInput = Boolean(selectedModel && modelSupportsAttachments(selectedModel.providerID, selectedModel.modelID, providers, false));
-  const selectedModelSupportsTextOutput = Boolean(selectedModel && modelSupportsTextOutput(selectedModel.providerID, selectedModel.modelID, providers));
-  const selectedVariantConfigured = !selectedModel?.variant || Object.prototype.hasOwnProperty.call(selectedCatalogModel?.variants ?? {}, selectedModel.variant);
   const selectableModels = providers.filter((provider) => Object.keys(provider.models ?? {}).length > 0);
   const comparisonAttachments = [currentImage, targetImage].filter((item): item is ChatAttachment => item !== null);
   const pendingAttachments = workMode === 'visual'
@@ -1163,7 +1160,6 @@ export function ChatPanel({ messages, connection, sending: appSending, canCancel
 
   const priorVisualCodeAssociations = visualCodeAssociationHistory?.filter((record) =>
     !visualCodeAssociations || associationRevisionKey(record) !== associationRevisionKey(visualCodeAssociations));
-  if (workspaceSection?.section === 'models3d') return <Model3DWorkspace projectDirectory={freeMode ? '' : assetDirectory} nativeAvailable={isTauri()} personalMode={freeMode} connection={connection} connectedProviders={connectedProviders} selectedModel={selectedModel} selectedModelConfigured={Boolean(selectedCatalogModel)} selectedModelSupportsTextInput={selectedModelSupportsTextInput} selectedModelSupportsTextOutput={selectedModelSupportsTextOutput} selectedVariantConfigured={selectedVariantConfigured} onConfigureProfile={() => workspaceSection.navigate('settings')} onDedicatedSessionCreated={onDedicatedSessionCreated} />;
   if (workspaceSection && workspaceSection.section !== 'chat') return null;
   const visualSupportOpen = compact && workMode !== 'general' && !visualSupportDismissed && Boolean(onWorkModeChange);
   const visualSupportTitle = workMode === 'visual' ? 'Mudar visual' : 'Analisar visual';
@@ -1349,11 +1345,37 @@ export function ChatPanel({ messages, connection, sending: appSending, canCancel
        {freeMode && personalAssetsOpen && <div className="asset-preview-backdrop" role="presentation" onMouseDown={(event) => { if (event.target === event.currentTarget) setPersonalAssetsOpen(false); }}>
         <section className="personal-assets-dialog" role="dialog" aria-modal="true" aria-label="Biblioteca de Assets pessoais">
           <header><strong>Biblioteca de Assets pessoais</strong><button type="button" className="icon-button" aria-label="Fechar Assets pessoais" onClick={() => setPersonalAssetsOpen(false)}><X size={16} /></button></header>
-          <ProjectAssetsSection directory="personal" personal nativeAvailable={isTauri()} defaultExpanded />
+          <Suspense fallback={<p role="status">Carregando Assets…</p>}><LazyProjectAssetsSection directory="personal" personal nativeAvailable={isTauri()} defaultExpanded /></Suspense>
         </section>
       </div>}
       {previewAttachment && <div className="attachment-lightbox" role="dialog" aria-modal="true" aria-label={`Visualização de ${previewAttachment.filename}`} onClick={() => setPreviewAttachment(null)}><button type="button" className="icon-button" onClick={() => setPreviewAttachment(null)} aria-label="Fechar visualização"><X size={17} /></button><img src={previewAttachment.dataUrl} alt={previewAttachment.filename} /><span>{previewAttachment.referenceLabel ? `${attachmentRoleLabel(previewAttachment.role) ?? 'REFERÊNCIA VISUAL'} · ${previewAttachment.referenceLabel}` : attachmentRoleLabel(previewAttachment.role) ?? previewAttachment.filename}</span></div>}
       {reportOpen && <ReportDialog onClose={() => setReportOpen(false)} visualTestMode={demoLabel !== null} />}
     </section>
   );
+}
+
+export function ChatPanel(props: Props) {
+  const workspaceSection = useContext(WorkspaceSectionContext);
+  if (workspaceSection?.section === 'models3d') {
+    const selectedProvider = props.selectedModel
+      ? props.providers.find((provider) => provider.id === props.selectedModel?.providerID)
+      : undefined;
+    const selectedCatalogModel = selectedProvider?.models?.[props.selectedModel?.modelID ?? ''];
+    return <Suspense fallback={<div role="status">Carregando workspace 3D…</div>}><LazyModel3DWorkspace
+      projectDirectory={props.freeMode ? '' : props.assetDirectory ?? ''}
+      nativeAvailable={isTauri()}
+      personalMode={props.freeMode}
+      connection={props.connection}
+      connectedProviders={props.connectedProviders ?? []}
+      selectedModel={props.selectedModel}
+      selectedModelConfigured={Boolean(selectedCatalogModel)}
+      selectedModelSupportsTextInput={Boolean(props.selectedModel && modelSupportsAttachments(props.selectedModel.providerID, props.selectedModel.modelID, props.providers, false))}
+      selectedModelSupportsTextOutput={Boolean(props.selectedModel && modelSupportsTextOutput(props.selectedModel.providerID, props.selectedModel.modelID, props.providers))}
+      selectedVariantConfigured={!props.selectedModel?.variant || Object.prototype.hasOwnProperty.call(selectedCatalogModel?.variants ?? {}, props.selectedModel.variant)}
+      onConfigureProfile={() => workspaceSection.navigate('settings')}
+      onDedicatedSessionCreated={props.onDedicatedSessionCreated}
+    /></Suspense>;
+  }
+  if (workspaceSection && workspaceSection.section !== 'chat') return null;
+  return <ChatPanelActive {...props} />;
 }

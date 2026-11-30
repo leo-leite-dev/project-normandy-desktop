@@ -16,6 +16,7 @@ vi.mock('./Studio3DModelThumbnail', () => ({ Studio3DModelThumbnail: () => <span
 
 import { Model3DWorkspace } from './Model3DWorkspace';
 import { createStudio3DItem, linkStudio3DModelFile, linkStudio3DReference, listStudio3DItems } from '../services/studio3d-library';
+import { projectAssets } from '../services/project-assets';
 import { paintPlanExperimentArtifactsAvailableLocally } from '../services/paint-plan-experiment';
 import type { ProjectAsset, Studio3DMultiviewInputRequest } from '../types';
 
@@ -58,6 +59,7 @@ describe('fluxo base do Estúdio 3D', () => {
   let eventHandlers: Map<string, (event: { payload: unknown }) => void> = new Map();
   beforeEach(() => {
     localStorage.clear();
+    projectAssets.invalidateListCache({ directory: '', personal: true });
     storedAssets = [];
     listenerMock.mockReset();
     listenerMock.mockImplementation(async (event: string, handler: (event: { payload: unknown }) => void) => {

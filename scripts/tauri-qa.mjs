@@ -11,11 +11,16 @@ const configPath = path.resolve(projectRoot, requestedConfig);
 const vitePort = Number(vitePortValue);
 const cdpPort = Number(cdpPortValue);
 const ports = [vitePort, cdpPort];
+const targetDirectory = process.env.NORMANDY_TAURI_QA_TARGET_DIR
+  ? path.resolve(projectRoot, process.env.NORMANDY_TAURI_QA_TARGET_DIR)
+  : path.join(projectRoot, 'src-tauri', 'target', 'qa-isolated');
+const targetRoot = path.join(projectRoot, 'src-tauri', 'target') + path.sep;
 
 if (!configPath.startsWith(`${projectRoot}${path.sep}`)
   || !Number.isInteger(vitePort) || vitePort < 1 || vitePort > 65_535
   || !Number.isInteger(cdpPort) || cdpPort < 1 || cdpPort > 65_535
-  || vitePort === cdpPort) {
+  || vitePort === cdpPort
+  || !targetDirectory.startsWith(targetRoot)) {
   throw new Error('A configuração ou as portas da instância Tauri QA são inválidas.');
 }
 
@@ -31,10 +36,13 @@ function assertPortAvailable(port) {
 
 async function main() {
   await Promise.all(ports.map(assertPortAvailable));
+  const webglQaArguments = process.env.NORMANDY_TAURI_QA_WEBGL === 'swiftshader'
+    ? ' --enable-webgl --ignore-gpu-blocklist --use-angle=swiftshader --enable-unsafe-swiftshader'
+    : '';
   const env = {
     ...process.env,
-    CARGO_TARGET_DIR: path.join(projectRoot, 'src-tauri', 'target', 'qa-isolated'),
-    WEBVIEW2_ADDITIONAL_BROWSER_ARGUMENTS: `--remote-debugging-address=127.0.0.1 --remote-debugging-port=${cdpPort}`,
+    CARGO_TARGET_DIR: targetDirectory,
+    WEBVIEW2_ADDITIONAL_BROWSER_ARGUMENTS: `--remote-debugging-address=127.0.0.1 --remote-debugging-port=${cdpPort}${webglQaArguments}`,
   };
   const relativeConfigPath = path.relative(projectRoot, configPath);
   const child = spawn(process.execPath, [tauriCli, 'dev', '--config', relativeConfigPath], {

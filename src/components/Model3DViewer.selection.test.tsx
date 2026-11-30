@@ -5,6 +5,9 @@ import { afterEach, beforeEach, describe, expect, it, vi } from 'vitest';
 const testHarness = vi.hoisted(() => ({
   parse: vi.fn(),
   render: vi.fn(),
+  disposeRenderer: vi.fn(),
+  loseRendererContext: vi.fn(),
+  cancelFrame: vi.fn(),
   frames: [] as FrameRequestCallback[],
 }));
 
@@ -19,7 +22,8 @@ vi.mock('three', async (importOriginal) => {
       setClearColor() {}
       setSize() {}
       render = testHarness.render;
-      dispose() {}
+      dispose = testHarness.disposeRenderer;
+      forceContextLoss = testHarness.loseRendererContext;
     },
   };
 });
@@ -74,6 +78,9 @@ describe('seleção manual no visualizador Three.js', () => {
   beforeEach(() => {
     testHarness.parse.mockReset();
     testHarness.render.mockReset();
+    testHarness.disposeRenderer.mockReset();
+    testHarness.loseRendererContext.mockReset();
+    testHarness.cancelFrame.mockReset();
     testHarness.frames = [];
     sourceMesh = null;
     vi.stubGlobal('PointerEvent', class extends MouseEvent {
@@ -87,7 +94,7 @@ describe('seleção manual no visualizador Three.js', () => {
       testHarness.frames.push(callback);
       return testHarness.frames.length;
     });
-    vi.stubGlobal('cancelAnimationFrame', vi.fn());
+    vi.stubGlobal('cancelAnimationFrame', testHarness.cancelFrame);
     loadFixture();
   });
   afterEach(() => { cleanup(); vi.unstubAllGlobals(); });
@@ -183,5 +190,18 @@ describe('seleção manual no visualizador Three.js', () => {
   it('não mostra o modo de seleção fora da aba Materiais', () => {
     render(<Model3DViewer model={model} faceSelectionEnabled={false} onInspection={vi.fn()} onError={vi.fn()} />);
     expect(screen.queryByRole('button', { name: 'Selecionar faces' })).toBeNull();
+  });
+
+  it('cancela o loop e libera renderer/contexto WebGL no unmount', async () => {
+    const onInspection = vi.fn();
+    const onError = vi.fn();
+    const { unmount } = render(<Model3DViewer model={model} onInspection={onInspection} onError={onError} />);
+    await waitFor(() => expect(testHarness.render).toHaveBeenCalled());
+
+    unmount();
+
+    expect(testHarness.cancelFrame).toHaveBeenCalled();
+    expect(testHarness.disposeRenderer).toHaveBeenCalledOnce();
+    expect(testHarness.loseRendererContext).toHaveBeenCalledOnce();
   });
 });

@@ -11,6 +11,10 @@ export const PROJECT_ASSETS_CHANGED_EVENT = 'normandy:project-assets-changed';
 export const PROJECT_ASSET_REUSE_EVENT = 'normandy:project-asset-reuse';
 export const PROJECT_ASSET_PATH_USE_EVENT = 'normandy:project-asset-path-use';
 const MAX_PATH_LENGTH = 32_768;
+const ASSET_LIST_CACHE_TTL_MS = 5_000;
+const MAX_ASSET_LIST_CACHE_ENTRIES = 32;
+const assetListCache = new Map<string, { assets: ProjectAsset[]; expiresAt: number }>();
+const assetListRequests = new Map<string, { token: symbol; promise: Promise<ProjectAsset[]> }>();
 
 export interface ProjectAssetReuseDetail {
   personal: boolean;
@@ -79,7 +83,12 @@ export function projectAssetScopeKey(scope: ProjectAssetScope): string {
 }
 
 function announceChange(scope: ProjectAssetScope): void {
+  projectAssets.invalidateListCache(scope);
   if (typeof window !== 'undefined') window.dispatchEvent(new CustomEvent(PROJECT_ASSETS_CHANGED_EVENT, { detail: projectAssetScopeKey(scope) }));
+}
+
+function copyAssets(assets: readonly ProjectAsset[]): ProjectAsset[] {
+  return assets.map((asset) => ({ ...asset, exports: [...asset.exports] }));
 }
 
 export function queueProjectAssetForReuse(scope: ProjectAssetScope, attachment: ChatAttachment, targetWorkMode?: 'visual'): void {
@@ -153,7 +162,45 @@ export async function resolveOutgoingAssets(scope: ProjectAssetScope, attachment
 
 export const projectAssets = {
   async list(scope: ProjectAssetScope): Promise<ProjectAsset[]> {
-    return scope.personal ? openCode.personalAssets() : scope.directory ? openCode.projectAssets(scope.directory) : [];
+    if (!scope.personal && !scope.directory) return [];
+    const key = projectAssetScopeKey(scope);
+    const now = Date.now();
+    for (const [cachedKey, cached] of assetListCache) {
+      if (cached.expiresAt <= now) assetListCache.delete(cachedKey);
+    }
+    const cached = assetListCache.get(key);
+    if (cached && cached.expiresAt > now) {
+      assetListCache.delete(key);
+      assetListCache.set(key, cached);
+      return copyAssets(cached.assets);
+    }
+    const current = assetListRequests.get(key);
+    if (current) return copyAssets(await current.promise);
+
+    const token = Symbol(key);
+    const promise = scope.personal ? openCode.personalAssets() : openCode.projectAssets(scope.directory);
+    assetListRequests.set(key, { token, promise });
+    try {
+      const assets = await promise;
+      if (assetListRequests.get(key)?.token === token) {
+        assetListCache.set(key, { assets: copyAssets(assets), expiresAt: Date.now() + ASSET_LIST_CACHE_TTL_MS });
+        assetListRequests.delete(key);
+        while (assetListCache.size > MAX_ASSET_LIST_CACHE_ENTRIES) {
+          const oldest = assetListCache.keys().next().value;
+          if (!oldest) break;
+          assetListCache.delete(oldest);
+        }
+      }
+      return copyAssets(assets);
+    } catch (error) {
+      if (assetListRequests.get(key)?.token === token) assetListRequests.delete(key);
+      throw error;
+    }
+  },
+  invalidateListCache(scope: ProjectAssetScope): void {
+    const key = projectAssetScopeKey(scope);
+    assetListCache.delete(key);
+    assetListRequests.delete(key);
   },
   async add(scope: ProjectAssetScope, attachment: ChatAttachment): Promise<ProjectAsset> {
     const asset = scope.personal
@@ -177,6 +224,7 @@ export const projectAssets = {
         || !(absolute.startsWith(`${root}/`) || absolute.startsWith(`${root}\\`))) {
         throw new Error('O caminho exportado não pertence à worktree selecionada.');
       }
+      announceChange(scope);
       return result;
     });
   },

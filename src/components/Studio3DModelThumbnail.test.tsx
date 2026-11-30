@@ -3,14 +3,14 @@ import { cleanup, render, screen, waitFor } from '@testing-library/react';
 import { afterEach, beforeEach, describe, expect, it, vi } from 'vitest';
 import type { ProjectAsset } from '../types';
 
-const { readMock, decodeMock, renderThumbnailMock } = vi.hoisted(() => ({
-  readMock: vi.fn(), decodeMock: vi.fn(), renderThumbnailMock: vi.fn(),
+const { readMock, decodeMock, getThumbnailMock, renderThumbnailMock, retainRendererMock } = vi.hoisted(() => ({
+  readMock: vi.fn(), decodeMock: vi.fn(), getThumbnailMock: vi.fn(() => null), renderThumbnailMock: vi.fn(), retainRendererMock: vi.fn(() => vi.fn().mockResolvedValue(undefined)),
 }));
 vi.mock('../services/project-assets', () => ({ projectAssets: { read: readMock } }));
 vi.mock('../services/studio3d-thumbnails', () => ({
-  getStudio3DThumbnail: vi.fn(() => null), renderStudio3DThumbnail: renderThumbnailMock,
+  getStudio3DThumbnail: getThumbnailMock, renderStudio3DThumbnail: renderThumbnailMock, retainStudio3DThumbnailRenderer: retainRendererMock,
 }));
-vi.mock('./Model3DViewer', () => ({ decodeModelAssetDataUrl: decodeMock }));
+vi.mock('../services/model-asset', () => ({ decodeModelAssetDataUrl: decodeMock }));
 
 import { Studio3DModelThumbnail } from './Studio3DModelThumbnail';
 
@@ -29,7 +29,9 @@ describe('miniatura real do card do Estúdio 3D', () => {
   beforeEach(() => {
     readMock.mockReset();
     decodeMock.mockReset().mockReturnValue(new ArrayBuffer(16));
+    getThumbnailMock.mockReset().mockReturnValue(null);
     renderThumbnailMock.mockReset();
+    retainRendererMock.mockReset().mockReturnValue(vi.fn().mockResolvedValue(undefined));
   });
   afterEach(() => cleanup());
 
@@ -65,5 +67,16 @@ describe('miniatura real do card do Estúdio 3D', () => {
     await waitFor(() => expect(screen.getByLabelText('Miniatura do modelo')).toBeTruthy());
     expect(readMock).not.toHaveBeenCalled();
     expect(screen.queryByRole('img')).toBeNull();
+  });
+
+  it('usa uma referência disponível sem carregar o renderer GLB quando não há modelo disponível', async () => {
+    const missingModel = { ...model, fileAvailable: false };
+    readMock.mockResolvedValue({ asset: reference, dataUrl: 'data:image/png;base64,REF' });
+    render(<Studio3DModelThumbnail modelAsset={missingModel} referenceAsset={reference} />);
+
+    expect(await screen.findByAltText('Referência chair.png')).toBeTruthy();
+    expect(getThumbnailMock).not.toHaveBeenCalled();
+    expect(decodeMock).not.toHaveBeenCalled();
+    expect(renderThumbnailMock).not.toHaveBeenCalled();
   });
 });

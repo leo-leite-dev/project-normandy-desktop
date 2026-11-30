@@ -77,10 +77,11 @@ function ProjectPreviewCard({ worktreeDirectory, image, scrollRoot, onOpen }: {
   </article>;
 }
 
-export function ProjectPreviewsGallery({ directory, nativeAvailable, personal }: {
+export function ProjectPreviewsGallery({ directory, nativeAvailable, personal, backgroundEnabled = true }: {
   directory: string;
   nativeAvailable: boolean;
   personal: boolean;
+  backgroundEnabled?: boolean;
 }) {
   const [listing, setListing] = useState<ProjectPreviewImagesListing | null>(null);
   const [activeWorktree, setActiveWorktree] = useState<string | null>(null);
@@ -143,7 +144,7 @@ export function ProjectPreviewsGallery({ directory, nativeAvailable, personal }:
     setSelected(null);
     setQuery('');
     setError(null);
-    if (!nativeAvailable || personal || !directory) return;
+    if (!backgroundEnabled || !nativeAvailable || personal || !directory) return;
     void refresh(true);
     const timer = window.setInterval(() => { void refresh(false); }, 10_000);
     return () => {
@@ -151,9 +152,10 @@ export function ProjectPreviewsGallery({ directory, nativeAvailable, personal }:
       refreshInProgress.current = false;
       window.clearInterval(timer);
     };
-  }, [directory, nativeAvailable, personal, refresh]);
+  }, [backgroundEnabled, directory, nativeAvailable, personal, refresh]);
 
   useEffect(() => {
+    if (!backgroundEnabled || personal || !directory) return;
     const listener = (event: Event) => {
       const updatedDirectory = (event as CustomEvent<unknown>).detail;
       if (typeof updatedDirectory !== 'string') return;
@@ -164,7 +166,7 @@ export function ProjectPreviewsGallery({ directory, nativeAvailable, personal }:
     };
     window.addEventListener('normandy:project-screenshots-updated', listener);
     return () => window.removeEventListener('normandy:project-screenshots-updated', listener);
-  }, [activeWorktree, directory, refresh]);
+  }, [activeWorktree, backgroundEnabled, directory, personal, refresh]);
 
   useEffect(() => {
     if (!selected) return;

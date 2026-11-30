@@ -18,6 +18,31 @@ afterEach(() => {
 });
 
 describe('biblioteca de assets por escopo', () => {
+  it('coalesce listagens simultâneas, reutiliza o snapshot curto e invalida após mutação', async () => {
+    const scope = { directory: 'C:/cache/site', personal: false };
+    const imported = { ...projectAsset, filename: 'moon.png' };
+    let currentAssets = [projectAsset];
+    invokeMock.mockImplementation(async (command: string) => {
+      if (command === 'project_assets_list') return currentAssets;
+      if (command === 'project_asset_import') { currentAssets = [imported]; return imported; }
+      throw new Error(`unexpected command ${command}`);
+    });
+
+    try {
+      const first = await Promise.all([projectAssets.list(scope), projectAssets.list(scope)]);
+      expect(first).toEqual([[projectAsset], [projectAsset]]);
+      expect(invokeMock.mock.calls.filter(([command]) => command === 'project_assets_list')).toHaveLength(1);
+      await projectAssets.list(scope);
+      expect(invokeMock.mock.calls.filter(([command]) => command === 'project_assets_list')).toHaveLength(1);
+
+      await projectAssets.add(scope, { id: 'upload', filename: 'moon.png', mime: 'image/png', size: 4, dataUrl: 'data:image/png;base64,AAAA', role: null, usage: 'exact_asset' });
+      await expect(projectAssets.list(scope)).resolves.toEqual([imported]);
+      expect(invokeMock.mock.calls.filter(([command]) => command === 'project_assets_list')).toHaveLength(2);
+    } finally {
+      projectAssets.invalidateListCache(scope);
+    }
+  });
+
   it('encaminha listar, importar, ler e remoção lógica ao contrato nativo do escopo do Projeto', async () => {
     const image = { id: 'attachment', filename: 'sun.png', mime: 'image/png', size: 4, dataUrl: 'data:image/png;base64,AAAA', role: null, usage: 'exact_asset' as const };
     const imported = { assetId: 'a'.repeat(64), profileId: 'project' as const, projectId: 'project-hash', filename: image.filename, mime: image.mime, size: image.size, sha256: 'a'.repeat(64), addedAt: 1, available: true, fileAvailable: true, referenceCount: 0, exports: [] };

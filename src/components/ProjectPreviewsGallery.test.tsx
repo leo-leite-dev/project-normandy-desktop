@@ -84,6 +84,29 @@ it('atualiza sem reiniciar e diferencia a pasta ausente da vazia', async () => {
   view.unmount();
 });
 
+it('suspende o polling e o listener de screenshots quando a galeria sai da rota ativa', async () => {
+  invokeMock.mockImplementation(async (command: string) => {
+    if (command === 'project_worktrees') return worktrees;
+    if (command === 'project_previews_ui_list') return { directory: `${projectDirectory}/previews-ui`, exists: true, images: [], warnings: [] };
+    if (command === undefined) return undefined;
+    throw new Error(`Comando inesperado ${command}`);
+  });
+  const setIntervalSpy = vi.spyOn(window, 'setInterval');
+  const clearIntervalSpy = vi.spyOn(window, 'clearInterval');
+  const view = render(<ProjectPreviewsGallery directory={projectDirectory} nativeAvailable personal={false} backgroundEnabled />);
+  await waitFor(() => expect(invokeMock).toHaveBeenCalledWith('project_previews_ui_list', { worktreeDirectory: projectDirectory }));
+  const pollingTimer = setIntervalSpy.mock.results.find((result) => result.type === 'return')?.value;
+  expect(pollingTimer).toBeDefined();
+  const priorListCalls = invokeMock.mock.calls.filter(([command]) => command === 'project_previews_ui_list').length;
+
+  view.rerender(<ProjectPreviewsGallery directory={projectDirectory} nativeAvailable personal={false} backgroundEnabled={false} />);
+  expect(clearIntervalSpy).toHaveBeenCalledWith(pollingTimer);
+  window.dispatchEvent(new CustomEvent('normandy:project-screenshots-updated', { detail: projectDirectory }));
+  await new Promise((resolve) => setTimeout(resolve, 20));
+  expect(invokeMock.mock.calls.filter(([command]) => command === 'project_previews_ui_list')).toHaveLength(priorListCalls);
+  expect(view.container.querySelector('.project-previews-gallery')).toBeTruthy();
+});
+
 it('atualiza a galeria pelo evento da captura e mostra screenshots armazenadas na pasta do projeto', async () => {
   const image = {
     filename: 'grand-casino-facade.png', relativePath: 'screenshots/casino/grand-casino-facade.png',

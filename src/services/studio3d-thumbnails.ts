@@ -8,6 +8,30 @@ const cache = new Map<string, string>();
 const pending = new Map<string, Promise<string>>();
 let renderQueue = Promise.resolve();
 let renderer: WebGLRenderer | null = null;
+let activeRendererConsumers = 0;
+
+function disposeRendererWhenIdle(): Promise<void> {
+  const operation = renderQueue.then(() => {
+    if (activeRendererConsumers > 0 || !renderer) return;
+    const current = renderer;
+    renderer = null;
+    current.dispose();
+    current.forceContextLoss();
+  });
+  renderQueue = operation.then(() => undefined, () => undefined);
+  return operation;
+}
+
+export function retainStudio3DThumbnailRenderer(): () => Promise<void> {
+  activeRendererConsumers += 1;
+  let active = true;
+  return () => {
+    if (!active) return Promise.resolve();
+    active = false;
+    activeRendererConsumers = Math.max(0, activeRendererConsumers - 1);
+    return activeRendererConsumers === 0 ? disposeRendererWhenIdle() : Promise.resolve();
+  };
+}
 
 function remember(assetId: string, dataUrl: string): void {
   cache.delete(assetId);

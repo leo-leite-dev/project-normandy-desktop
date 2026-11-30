@@ -9,6 +9,7 @@ vi.mock('three', async (loadOriginal) => {
     setSize() {}
     render() {}
     dispose() {}
+    forceContextLoss() {}
   } };
 });
 

@@ -44,6 +44,13 @@ describe('ações da biblioteca Meus modelos', () => {
   });
   afterEach(() => { cleanup(); localStorage.clear(); });
 
+  it('não consulta Assets pessoais quando nenhum item da biblioteca tem vínculos', async () => {
+    render(<Studio3DLibraryPanel activeProjectDirectory="" nativeAvailable />);
+
+    expect(await screen.findByText('Crie um item para iniciar sua biblioteca.')).toBeTruthy();
+    expect(listAssetsMock).not.toHaveBeenCalled();
+  });
+
   it('cancela a confirmação sem remover o registro nem solicitar exclusão de arquivos', async () => {
     const item = createStudio3DItem({ name: 'Modelo Alfa', type: 'object', purpose: 'static' });
     linkStudio3DReference(item.id, referenceId);
