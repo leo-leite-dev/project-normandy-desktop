@@ -1,4 +1,4 @@
-import { lazy, Suspense, useCallback, useEffect, useLayoutEffect, useMemo, useRef, useState } from 'react';
+import { lazy, Suspense, useCallback, useEffect, useLayoutEffect, useMemo, useRef, useState, type ComponentProps } from 'react';
 import { isTauri } from '@tauri-apps/api/core';
 import { listen } from '@tauri-apps/api/event';
 import { open } from '@tauri-apps/plugin-dialog';
@@ -9,14 +9,10 @@ import { ChatPanel } from './components/ChatPanel';
 import { ConnectionBadge } from './components/ConnectionBadge';
 import { MobileBridgeControl } from './components/MobileBridgeControl';
 import { AIOrchestratorControl } from './components/AIOrchestratorControl';
-import { ProjectPanel } from './components/ProjectPanel';
 import { InstructionsDialog } from './components/InstructionsDialog';
-import { SettingsDialog } from './components/SettingsDialog';
 import { TaskProgressPanel } from './components/TaskProgressPanel';
 import { SessionStatusPanel } from './components/SessionStatusPanel';
 import { VisualPreviewPanel } from './components/VisualPreviewPanel';
-import { VisualQaPanel } from './components/VisualQaPanel';
-import { WorkspaceGrid } from './components/WorkspaceGrid';
 import { MainNavigation, type WorkspaceSection } from './components/MainNavigation';
 import { ExecutionPresentationContext, TaskOperationNavigationContext, WorkspaceSectionContext } from './components/WorkspaceSectionContext';
 import { ACTIVITY_STREAM_RECONNECT_EVENT, modelSelectionFromHistory, openCode, personalProvidersWithConfiguredModels, type ActivityStreamReconnectRequest } from './services/opencode';
@@ -56,6 +52,14 @@ import { workspaceSlotsStore } from './services/workspace-slots';
 import { mobileModelSelectionFromTarget, mobileOpenCodeOutcome, mobileOpenCodeOutcomeFromHistory, mobileOutcomeAfterSendError, mobileRequestErrorCode, type MobileBridgeContextInput, type MobileBridgeContextSnapshot, type MobileBridgeSendOutcome } from './services/mobile-bridge';
 
 const MirrorDialog = lazy(() => import('./components/MirrorDialog').then((module) => ({ default: module.MirrorDialog })));
+const ProjectPanel = lazy(() => import('./components/ProjectPanel').then((module) => ({ default: module.ProjectPanel })));
+const SettingsDialogContent = lazy(() => import('./components/SettingsDialog').then((module) => ({ default: module.SettingsDialog })));
+const VisualQaPanel = lazy(() => import('./components/VisualQaPanel').then((module) => ({ default: module.VisualQaPanel })));
+const WorkspaceGrid = lazy(() => import('./components/WorkspaceGrid').then((module) => ({ default: module.WorkspaceGrid })));
+
+function SettingsDialog(props: ComponentProps<typeof SettingsDialogContent>) {
+  return <Suspense fallback={<div role="status">Carregando Configurações…</div>}><SettingsDialogContent {...props} /></Suspense>;
+}
 
 function executionStatusForOperation(operation: OperationReference): SessionExecutionStatus {
   switch (operation.status) {
@@ -721,7 +725,8 @@ function App() {
   }, []);
   useEffect(() => {
     const projectId = projectRegistrySnapshot?.selectedProjectId;
-    if (!isTauri() || (nativeTestProject && !nativeTestWorktreeSync) || !projectId) return;
+    if (!isTauri() || (nativeTestProject && !nativeTestWorktreeSync) || !projectId
+      || !['chat', 'project', 'sessions', 'assets'].includes(activeSection)) return;
     let active = true;
     let inFlight = false;
     const refreshAvailability = async () => {
@@ -734,9 +739,10 @@ function App() {
         if (active) setProjectRegistryError(`A disponibilidade das worktrees não pôde ser atualizada: ${friendlyError(reason)}`);
       } finally { inFlight = false; }
     };
+    void refreshAvailability();
     const timer = window.setInterval(() => { void refreshAvailability(); }, 10_000);
     return () => { active = false; window.clearInterval(timer); };
-  }, [nativeTestProject, nativeTestWorktreeSync, projectRegistrySnapshot?.selectedProjectId]);
+  }, [activeSection, nativeTestProject, nativeTestWorktreeSync, projectRegistrySnapshot?.selectedProjectId]);
   useEffect(() => { publishProjectWorktreeSwitchLock(worktreeSwitchLocked); }, [worktreeSwitchLocked]);
   useEffect(() => {
     function handleWorktreeSelection(event: Event) {
@@ -2095,11 +2101,11 @@ function App() {
     return startHealthPolling(checkConnection);
   }, [checkConnection, isActivityVisualPreview, personalMode]);
   useEffect(() => {
-    if (personalMode || !project || connection !== 'connected') return;
+    if (personalMode || !project || connection !== 'connected' || (activeSection !== 'chat' && activeSection !== 'sessions')) return;
     void refreshSessions(project);
     const timer = window.setInterval(() => { void refreshSessions(project); }, 15_000);
     return () => window.clearInterval(timer);
-  }, [project, connection, refreshSessions, personalMode, sessionStatusRefreshNonce]);
+  }, [activeSection, project, connection, refreshSessions, personalMode, sessionStatusRefreshNonce]);
   useEffect(() => {
     if (!isTauri()) return;
     let active = true;
@@ -5441,7 +5447,7 @@ function App() {
 
         <MainNavigation activeSection={activeSection} onNavigate={navigateWorkspace} />
 
-      <div className={`workspace${activeSection === 'chat' ? ' workspace--dashboard' : ''}`} id="project-workspace">
+      <Suspense fallback={<div className="workspace" role="status">Carregando módulo…</div>}><div className={`workspace${activeSection === 'chat' ? ' workspace--dashboard' : ''}`} id="project-workspace">
         {activeSection === 'chat' && !personalMode && <WorkspaceGrid snapshot={projectRegistrySnapshot} providers={providers} connectedProviders={connectedProviders} connection={activeConnection} nativeAvailable={isTauri()} onSend={(target, text, attachments, onSubmitted, mode, analysis, route) => sendMessage(text, attachments, undefined, onSubmitted, mode, analysis, route, undefined, undefined, undefined, target)} onCancel={(target) => cancelCurrentSession(target)} onAnalyzeVisual={(target, attachments, sourceKind, analysisId, model) => analyzeProjectVisual(attachments, sourceKind, analysisId, model, target)} onLoadVisualAnalyses={(target) => loadProjectVisualAnalyses(target)} onFocus={(projectId, worktreeId) => { void selectProjectTab(projectId, worktreeId, true); }} onAddProject={() => void chooseProject()} onSelectModel={(context, targetSessionId, model) => {
           if (targetSessionId) {
             workspaceStateStore.patchSession(context, targetSessionId, { selectedModel: model });
@@ -5461,7 +5467,7 @@ function App() {
           <div className="conversation-column"><ChatPanel messages={messages} connection={activeConnection} sending={sending} canCancel={canAbortSession && Boolean(sessionId) && !isActivityVisualPreview} error={error} onSend={(text, attachments, onSubmitted, selectedWorkMode, analysis, route) => sendMessage(text, attachments, undefined, onSubmitted, selectedWorkMode, analysis, route)} onAnalyzeVisual={analyzeProjectVisual} onLoadVisualAnalyses={loadProjectVisualAnalyses} activeSessionId={sessionId} externalVisualAnalysis={preparedProjectVisualAnalysis} onClearExternalVisualAnalysis={clearPreparedProjectVisualAnalysis} onCancel={cancelCurrentSession} canPrepareContinuation={canPrepareContinuation} onPrepareContinuation={prepareContinuation} draftPrefill={visualPreviewDraft} onDraftPrefillConsumed={() => setVisualPreviewDraft(null)} draftStoreSessionKey={`app-shell:${sessionId ?? '__draft__'}`} assetDirectory={project} currentActivity={currentLiveActivity} pendingQuestionForms={questionFormsSupported && !personalMode ? pendingQuestionForms : []} questionFormsEnabled={questionFormsSupported && !personalMode} questionFormsConnected={questionFormPreviewRequested || (questionFormsSupported && activeConnection === 'connected' && !personalMode)} onReplyToQuestionForm={replyToQuestionForm} onCancelQuestionForm={cancelQuestionForm} workMode={workMode} onWorkModeChange={setWorkMode} demoLabel={isActivityVisualPreview ? 'PRÉVIA VISUAL — atividades e mensagens fictícias para revisão; não correspondem a uma execução real.' : questionFormPreviewRequested ? 'PRÉVIA VISUAL — formulário sintético para revisão da interface; não representa uma execução OpenCode.' : isReportVisualPreview ? 'PRÉVIA ISOLADA: mensagem fictícia de teste; não é uma conversa real.' : null} openReportOnMount={isReportDialogPreview} providers={personalMode ? personalProviders : providers} selectedModel={selectedModel} onSelectModel={selectConversationModel} executionLabel={executionStatusLabel(executionStatus)} executionStatus={executionStatus} freeMode={personalMode} personalPortraitUrl={mirrorPortraitDataUrl} /></div>
             <aside className="context-column">{sessionMenuPreview && <div className="visual-demo-banner" role="note">PRÉVIA VISUAL — sessão fictícia de teste; nenhuma API ou operação real será chamada.</div>}<ProjectPanel project={personalMode ? 'Conversa livre' : project} sessions={visibleSessions} activeSession={sessionId} nativeAvailable={isTauri()} onPick={personalMode ? enterProjectMode : chooseProject} onNewSession={() => void createPersonalSession()} onSelectSession={(id) => void loadSession(id)} onRenameSession={renameSession} onDeleteSession={deleteSession} isSessionRunning={isSessionRunning} getSessionDisplayStatus={getSessionDisplayStatus} onOpenInstructions={() => personalMode ? openPersonalityEditor() : setProjectInstructionsOpen(true)} instructionStatus={instructionStatusMatchesContext(instructionContextStatus, personalMode, project, sessionId)} onRefreshInstructionStatus={() => refreshInstructionContext(sessionId, personalMode, project)} personal={personalMode} onOpenMirror={() => void openPersonalMirror()} /><TaskProgressPanel progress={taskProgressBySession[activeActivityKey] ?? { steps: [], since: 0, updatedAt: null }} executionStatus={executionStatus} sessionId={sessionId} connection={activeConnection} /><ActivityPanel activities={sessionId ? activitiesBySession[activeActivityKey] ?? [] : []} conclusions={sessionId ? conclusionsBySession[activeActivityKey] ?? [] : []} dismissals={sessionId ? activityDismissalsBySession[activeActivityKey] ?? [] : []} onDismissActivity={(activity) => dismissActivityRecord('activity', activity.id)} onDismissConclusion={(conclusion) => dismissActivityRecord('conclusion', conclusion.id)} status={executionStatus} activeSessionId={sessionId} permissionBusyId={permissionBusyId} onPermissionResponse={respondToPermission} onSaveManualCompletion={saveManualTaskCompletion} onRemoveManualCompletion={removeManualTaskCompletion} connection={activeConnection} streamConnection={streamConnectionBySession[activeActivityKey] ?? 'unknown'} lastEvent={lastEventBySession[activeActivityKey] ?? null} technicalError={executionError} /><div className="security-note"><ShieldCheck size={14} /><span>{personalMode ? 'Perfil pessoal separado; sem acesso a projetos.' : 'Conexão restrita ao computador local.'}</span></div>{visualPreview && !visualPreviewClosed && <VisualPreviewPanel preview={visualPreview} history={visualPreviewHistory} busy={visualPreviewBusy} canApply={visualPreviewCanApply} onApply={applyVisualPreview} onAdjust={requestVisualPreviewAdjustments} onClose={() => setVisualPreviewClosed(true)} />}{visualPreview && visualPreviewClosed && !visualPreview.applied && <button type="button" className="visual-preview-empty" onClick={() => setVisualPreviewClosed(false)}><strong>Prévia visual pendente</strong><span>Reabrir a versão mais recente antes de aplicar.</span></button>}</aside>
         </>}
-      </div>
+      </div></Suspense>
         <footer className="statusbar"><span><i className={activeConnection === 'connected' ? 'status-dot status-dot--online' : 'status-dot'} />{personalMode ? activeConnection === 'connected' ? personalConnectedProviders.length > 0 ? 'OpenCode pessoal · provedor conectado (inferência não validada)' : 'OpenCode pessoal · sem provedor autenticado' : activeConnection === 'checking' ? 'Iniciando perfil pessoal' : activeConnection === 'web_preview' ? 'Prévia web' : 'OpenCode pessoal indisponível' : activeConnection === 'connected' ? 'API OpenCode' : activeConnection === 'checking' ? 'Verificando conexão' : activeConnection === 'web_preview' ? 'Prévia web' : 'OpenCode desconectado'}</span><span><ShieldCheck size={13} /> Autenticações separadas por perfil</span><span>{__NORMANDY_DESKTOP2__ ? 'Normandy Desktop 2' : 'Normandy Desktop'} <b>{__NORMANDY_DESKTOP2__ ? 'v2.0.0' : 'v0.1.1'}</b></span></footer>
          {settingsOpen && <SettingsDialog endpoint={activeEndpoint} otherInstanceDetected={personalMode ? false : otherOpenCodeInstance} providers={personalMode ? personalProviders : providers} connectedProviders={personalMode ? personalConnectedProviders : connectedProviders} authMethods={personalMode ? personalProviderAuthMethods : providerAuthMethods} accounts={personalMode ? personalProviderAccounts : providerAccounts} selectedModel={personalMode ? personalDefaultModel : defaultModel} onSelectModel={personalMode ? setPersonalDefaultModel : setDefaultModel} onRefreshProviders={() => personalMode ? refreshPersonalProviders() : refreshProviders(project)} onSetApiKey={(providerID, apiKey) => personalMode ? openCode.personalSetApiKey(providerID, apiKey) : openCode.setApiKey(providerID, apiKey, project)} onActivateAccount={(providerID, credentialId) => personalMode ? openCode.personalActivateAccount(providerID, credentialId) : openCode.activateAccount(providerID, credentialId, project)} onRemoveAccount={(providerID, credentialId) => personalMode ? openCode.personalRemoveAccount(providerID, credentialId) : openCode.removeAccount(providerID, credentialId, project)} onSetNvidiaApiKey={openCode.personalSetNvidiaApiKey} onRemoveNvidiaAuth={openCode.personalRemoveNvidiaAuth} nvidiaCatalogState={personalMode ? personalNvidiaCatalog : undefined} onStartOpenAIOAuth={(methodId) => personalMode ? openCode.personalStartOpenAIOAuth(methodId) : openCode.startOpenAIOAuth(methodId, project)} onCompleteOpenAIOAuth={(flow, code) => personalMode ? openCode.personalCompleteOpenAIOAuth(flow, code) : openCode.completeOpenAIOAuth(flow, code, project)} onCancelOpenAIOAuth={(flow) => personalMode ? openCode.personalCancelOpenAIOAuth(flow) : openCode.cancelOpenAIOAuth(flow, project)} structuredPlanning={structuredPlanning} structuredPlanningObserved={Boolean(taskProgressBySession[activeActivityKey]?.source === 'todowrite' || taskProgressBySession[activeActivityKey]?.source === 'todowrite_draft')} onSetStructuredPlanning={setStructuredPlanningPreference} visualPreview={isOpenAIIdentityVisualPreview} personalProfile={personalMode} onOpenPersonality={openPersonalityEditor} onClose={() => setSettingsOpen(false)} />}
         {projectInstructionsOpen && project && <InstructionsDialog directory={project} previewContent={instructionsPreview ? '# Instruções do projeto\n\nPRÉVIA VISUAL — exemplo ilustrativo de conteúdo do AGENTS.md.\n\n- Convenções específicas deste projeto\n- Comandos de validação aprovados\n' : undefined} onClose={() => setProjectInstructionsOpen(false)} />}

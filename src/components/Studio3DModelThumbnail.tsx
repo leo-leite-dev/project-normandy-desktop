@@ -1,9 +1,8 @@
 import { Box } from 'lucide-react';
 import { useEffect, useRef, useState } from 'react';
 import type { ProjectAsset } from '../types';
-import { decodeModelAssetDataUrl } from './Model3DViewer';
+import { decodeModelAssetDataUrl } from '../services/model-asset';
 import { projectAssets } from '../services/project-assets';
-import { getStudio3DThumbnail, renderStudio3DThumbnail } from '../services/studio3d-thumbnails';
 
 const personalScope = { directory: '', personal: true } as const;
 
@@ -44,16 +43,21 @@ export function Studio3DModelThumbnail({ modelAsset, referenceAsset }: {
     setPreview(null);
     if (!nearViewport) return;
     let active = true;
-    const cached = modelId ? getStudio3DThumbnail(modelId) : null;
     setLoading(false);
-    if (cached) {
-      setPreview({ assetId: modelId!, dataUrl: cached, alt: modelAsset?.filename ?? 'Miniatura do modelo 3D' });
-      return () => { active = false; };
-    }
     setLoading(true);
+    let releaseRenderer: (() => Promise<void>) | null = null;
     const loadPreview = async () => {
       if (modelId && modelAsset) {
         try {
+          const { getStudio3DThumbnail, renderStudio3DThumbnail, retainStudio3DThumbnailRenderer } = await import('../services/studio3d-thumbnails');
+          if (!active) return;
+          releaseRenderer = retainStudio3DThumbnailRenderer();
+          const cached = getStudio3DThumbnail(modelId);
+          if (cached) {
+            if (active) setPreview({ assetId: modelId, dataUrl: cached, alt: modelAsset.filename });
+            if (active) setLoading(false);
+            return;
+          }
           const file = await projectAssets.read(personalScope, modelId);
           if (!matchesAsset(file, modelAsset) || file.asset.mime !== 'model/gltf-binary') {
             throw new Error('O GLB não corresponde ao Asset pessoal verificado.');
@@ -83,7 +87,10 @@ export function Studio3DModelThumbnail({ modelAsset, referenceAsset }: {
       if (active) setLoading(false);
     };
     void loadPreview();
-    return () => { active = false; };
+    return () => {
+      active = false;
+      if (releaseRenderer) void releaseRenderer();
+    };
   }, [nearViewport, modelId, modelAsset, referenceId, referenceAsset]);
 
   return <div className="studio3d-library__thumbnail" ref={containerRef} aria-label="Miniatura do modelo">

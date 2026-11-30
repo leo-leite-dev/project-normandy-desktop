@@ -38,6 +38,7 @@ function MaterialSphere({ material }: { material: Studio3DMaterial }) {
       sphere.geometry.dispose();
       (sphere.material as MeshStandardMaterial).dispose();
       renderer.dispose();
+      renderer.forceContextLoss();
       scene.clear();
     };
   }, [material]);

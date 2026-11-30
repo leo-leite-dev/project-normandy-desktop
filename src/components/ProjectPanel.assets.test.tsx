@@ -9,6 +9,7 @@ vi.mock('@tauri-apps/api/event', () => ({ listen: vi.fn(async () => vi.fn()) }))
 import { ProjectPanel } from './ProjectPanel';
 import { WorkspaceSectionContext } from './WorkspaceSectionContext';
 import { rememberProjectAssetDirectory } from '../services/project-environment';
+import { projectAssets } from '../services/project-assets';
 import { openCodeSessionDisplayState } from '../services/session-status';
 import { createStudio3DItem, linkStudio3DModelFile, linkStudio3DReference, listStudio3DItems } from '../services/studio3d-library';
 
@@ -26,6 +27,8 @@ const contextValue = {
 describe('integração das bibliotecas de Assets no workspace', () => {
   beforeEach(() => {
     localStorage.clear();
+    projectAssets.invalidateListCache({ directory: 'C:/repo', personal: false });
+    projectAssets.invalidateListCache({ directory: '', personal: true });
     invokeMock.mockReset();
     invokeMock.mockImplementation(async (command: string) => {
       if (command === 'project_assets_list') return [savedAsset];
@@ -60,7 +63,7 @@ describe('integração das bibliotecas de Assets no workspace', () => {
     expect(invokeMock).toHaveBeenCalledWith('project_worktree_images', { worktreeDirectory: 'C:/repo' });
   });
 
-  it('minimiza e restaura a gaveta Servidor / Worktree sem remover a galeria', () => {
+  it('minimiza e restaura a gaveta Servidor / Worktree sem remover a galeria', async () => {
     render(<WorkspaceSectionContext.Provider value={{ ...contextValue, section: 'chat' }}>
       <ProjectPanel view="context" project="C:/repo" sessions={[]} activeSession={null} nativeAvailable={false} onPick={vi.fn()}
         onSelectSession={vi.fn()} onRenameSession={vi.fn()} onDeleteSession={vi.fn()} isSessionRunning={() => false}
@@ -68,8 +71,8 @@ describe('integração das bibliotecas de Assets no workspace', () => {
         onRefreshInstructionStatus={vi.fn().mockResolvedValue(undefined)} />
     </WorkspaceSectionContext.Provider>);
 
-    expect(screen.getByRole('region', { name: 'Servidor / Worktree' })).toBeTruthy();
-    expect(screen.getByRole('region', { name: 'Previews e screenshots do projeto' })).toBeTruthy();
+    expect(await screen.findByRole('region', { name: 'Servidor / Worktree' })).toBeTruthy();
+    expect(await screen.findByRole('region', { name: 'Previews e screenshots do projeto' })).toBeTruthy();
     fireEvent.click(screen.getByRole('button', { name: 'Minimizar gaveta Servidor / Worktree' }));
     expect(screen.queryByRole('region', { name: 'Servidor / Worktree' })).toBeNull();
     expect(screen.getByRole('region', { name: 'Previews e screenshots do projeto' })).toBeTruthy();
@@ -135,8 +138,8 @@ describe('integração das bibliotecas de Assets no workspace', () => {
 
     const environment = await screen.findByRole('region', { name: 'Servidor / Worktree' });
     expect(environment.classList.contains('project-environment--compact')).toBe(true);
-    expect(within(environment).getByText('Projeto principal')).toBeTruthy();
-    expect(within(environment).getByText('Worktree ativa')).toBeTruthy();
+    expect(await within(environment).findByText('Projeto principal')).toBeTruthy();
+    expect(await within(environment).findByText('Worktree ativa')).toBeTruthy();
     expect(within(environment).getByRole('combobox', { name: 'Selecionar worktree' })).toBeTruthy();
     expect(within(environment).getByRole('button', { name: 'Finalizar etapa' })).toBeTruthy();
     expect(within(environment).getByRole('textbox', { name: 'URL localhost' })).toBeTruthy();
@@ -182,8 +185,8 @@ describe('integração das bibliotecas de Assets no workspace', () => {
     expect(await screen.findByRole('region', { name: 'Biblioteca do Estúdio 3D' })).toBeTruthy();
     expect(screen.getByText('Referências')).toBeTruthy();
     expect(screen.getAllByText('Meus modelos').length).toBeGreaterThan(0);
-    expect(screen.getByText('Carro do Estúdio')).toBeTruthy();
-    expect(screen.getByText('reference.png')).toBeTruthy();
+    expect(await screen.findByText('Carro do Estúdio')).toBeTruthy();
+    expect(await screen.findByText('reference.png')).toBeTruthy();
     fireEvent.change(screen.getByLabelText('Versão do modelo Carro do Estúdio'), { target: { value: firstAssetId } });
     expect(screen.getByText((_, element) => element?.tagName === 'SMALL' && (element.textContent ?? '').includes('car-v1.glb'))).toBeTruthy();
     expect(invokeMock).toHaveBeenCalledWith('personal_assets_list');
@@ -271,7 +274,7 @@ describe('integração das bibliotecas de Assets no workspace', () => {
 
     expect(await screen.findByText('Objeto livre')).toBeTruthy();
     expect(listStudio3DItems()[0]?.projectAssociation).toBeNull();
-    expect(invokeMock).toHaveBeenCalledWith('personal_assets_list');
+    expect(invokeMock).not.toHaveBeenCalledWith('personal_assets_list');
     expect(invokeMock).not.toHaveBeenCalledWith('project_assets_list', expect.anything());
   });
 
@@ -294,7 +297,7 @@ describe('integração das bibliotecas de Assets no workspace', () => {
     expect(screen.getByText('Criatura de conceito')).toBeTruthy();
     expect(screen.getByText('Aguardando referência')).toBeTruthy();
     expect((screen.getByRole('button', { name: 'Usar no projeto' }) as HTMLButtonElement).disabled).toBe(true);
-    expect(invokeMock).toHaveBeenCalledWith('personal_assets_list');
+    expect(invokeMock).not.toHaveBeenCalledWith('personal_assets_list');
     expect(invokeMock).not.toHaveBeenCalledWith('project_assets_list', expect.anything());
   });
 });

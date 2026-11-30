@@ -3,7 +3,6 @@ import { useCallback, useEffect, useMemo, useRef, useState } from 'react';
 import type { ProjectAsset, Studio3DItemType, Studio3DLibraryItem, Studio3DModelQualityStatus, Studio3DPipelineStatus, Studio3DPurpose } from '../types';
 import { projectAssets } from '../services/project-assets';
 import { Studio3DModelThumbnail } from './Studio3DModelThumbnail';
-import { forgetStudio3DThumbnail } from '../services/studio3d-thumbnails';
 import { chatAttachmentFromVerifiedProjectAsset } from '../services/asset-files';
 import { studio3dPerspectiveLabel, studio3dReferencePurposeLabel } from '../services/studio3d-asset-contracts';
 import {
@@ -193,9 +192,11 @@ export function Studio3DLibraryPanel({ activeProjectDirectory, nativeAvailable, 
     setError(null);
     try {
       const nextItems = listStudio3DItems();
-      const nextAssets = nativeAvailable ? await projectAssets.list(personalScope) : [];
+      const needsPersonalAssets = nextItems.some((item) => item.referenceAssetIds.length > 0 || item.modelFiles.length > 0);
       if (request !== refreshRequestRef.current) return;
       setItems(nextItems);
+      const nextAssets = nativeAvailable && needsPersonalAssets ? await projectAssets.list(personalScope) : [];
+      if (request !== refreshRequestRef.current) return;
       setAssets(nextAssets);
     } catch (reason) {
       if (request !== refreshRequestRef.current) return;
@@ -287,6 +288,9 @@ export function Studio3DLibraryPanel({ activeProjectDirectory, nativeAvailable, 
       setDeleteConfirmation(null);
       const purgeFailures: string[] = [];
       let removedFiles = 0;
+      const { forgetStudio3DThumbnail } = assetsToPurge.length > 0
+        ? await import('../services/studio3d-thumbnails')
+        : { forgetStudio3DThumbnail: () => undefined };
       for (const asset of assetsToPurge) {
         try {
           await projectAssets.deleteUnreferencedPersonalModel(personalScope, asset.assetId);

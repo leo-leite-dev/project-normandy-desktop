@@ -1,16 +1,17 @@
-import { useCallback, useContext, useEffect, useMemo, useState } from 'react';
+import { lazy, Suspense, useCallback, useContext, useEffect, useMemo, useState } from 'react';
 import { ChevronDown, Ellipsis, FileText, Folder, FolderOpen, Plus, ScanEye, Search } from 'lucide-react';
 import type { OpenCodeSession, OpenCodeSessionDisplayState } from '../types';
 import type { InstructionContextStatus } from '../types';
 import { InstructionStatusIndicator } from './InstructionStatusIndicator';
-import { ProjectAssetsSection } from './ProjectAssetsSection';
-import { ProjectEnvironmentSection } from './ProjectEnvironmentSection';
-import { ProjectScreenshotsSection } from './ProjectScreenshotsSection';
-import { ProjectPreviewsGallery } from './ProjectPreviewsGallery';
-import { MirrorWorkspace } from './MirrorWorkspace';
-import { Studio3DLibraryPanel } from './Studio3DLibraryPanel';
 import { WorkspaceSectionContext } from './WorkspaceSectionContext';
 import { projectEnvironment, projectAssetDirectoryFor, rememberProjectAssetDirectory } from '../services/project-environment';
+
+const LazyProjectAssetsSection = lazy(() => import('./ProjectAssetsSection').then((module) => ({ default: module.ProjectAssetsSection })));
+const LazyProjectEnvironmentSection = lazy(() => import('./ProjectEnvironmentSection').then((module) => ({ default: module.ProjectEnvironmentSection })));
+const LazyProjectScreenshotsSection = lazy(() => import('./ProjectScreenshotsSection').then((module) => ({ default: module.ProjectScreenshotsSection })));
+const LazyProjectPreviewsGallery = lazy(() => import('./ProjectPreviewsGallery').then((module) => ({ default: module.ProjectPreviewsGallery })));
+const LazyMirrorWorkspace = lazy(() => import('./MirrorWorkspace').then((module) => ({ default: module.MirrorWorkspace })));
+const LazyStudio3DLibraryPanel = lazy(() => import('./Studio3DLibraryPanel').then((module) => ({ default: module.Studio3DLibraryPanel })));
 
 export type ProjectPanelView = 'all' | 'context' | 'project' | 'sessions' | 'assets' | 'models3d' | 'mirror' | 'settings';
 
@@ -124,23 +125,23 @@ export function ProjectPanel({ view: requestedView, project, sessions, activeSes
       {(!contextCollapsed || view !== 'context') && <div className={view === 'context' ? 'project-panel__drawer-content' : undefined}>
       {view !== 'context' && view !== 'models3d' && <div className="panel-heading"><div><span className="eyebrow">{personal ? 'ESPAÇO PESSOAL' : view === 'assets' ? 'BIBLIOTECA' : view === 'sessions' ? 'HISTÓRICO' : view === 'mirror' ? 'PERFIL PESSOAL' : view === 'settings' ? 'PREFERÊNCIAS LOCAIS' : 'CONTEXTO'}</span><h2><FolderOpen size={16} /> {personal ? 'Conversa livre' : view === 'assets' ? 'Assets do Projeto' : view === 'sessions' ? 'Sessões' : view === 'mirror' ? 'Espelho Vivo' : view === 'settings' ? 'Configurações' : 'Projeto'}</h2></div>{showProject && <button className="icon-button" onClick={onPick} disabled={!nativeAvailable} title="Selecionar pasta do projeto" aria-label="Selecionar projeto"><Plus size={17} /></button>}{showSessions && <button className="icon-button" onClick={personal ? onNewSession : onPick} disabled={!nativeAvailable} title={personal ? 'Criar nova sessão pessoal' : 'Selecionar pasta do projeto'} aria-label={personal ? 'Criar nova sessão pessoal' : 'Selecionar projeto'}><Plus size={17} /></button>}</div>}
       {view === 'context' && (personal || !project) && <div className="project-panel__context"><span className="eyebrow">{personal ? 'PERFIL PESSOAL' : 'PROJETO ATIVO'}</span><strong title={project}>{personal ? 'Conversa livre' : project || 'Nenhum projeto selecionado'}</strong>{!personal && <button type="button" className="secondary-button" disabled={!nativeAvailable} onClick={onPick}>Abrir ou trocar projeto</button>}</div>}
-      {showEnvironment && <ProjectEnvironmentSection activeDirectory={personal ? '' : project} nativeAvailable={nativeAvailable} compact={view === 'context'} finishStageBlocked={finishStageBlocked || sessions.some((session) => isSessionRunning(session.id))} onRepositoryRootChanged={receiveRepositoryRoot} />}
-      {view === 'mirror' && workspaceContext && <MirrorWorkspace mirror={workspaceContext.mirror} portraitUrl={workspaceContext.portraitUrl} loading={workspaceContext.mirrorLoading} error={workspaceContext.mirrorError} personalConnection={workspaceContext.personalConnection} onRefresh={workspaceContext.refreshMirror} onOpenControls={workspaceContext.openMirrorControls} />}
+      {showEnvironment && <Suspense fallback={<p role="status">Carregando ambiente do projeto…</p>}><LazyProjectEnvironmentSection activeDirectory={personal ? '' : project} nativeAvailable={nativeAvailable} compact={view === 'context'} finishStageBlocked={finishStageBlocked || sessions.some((session) => isSessionRunning(session.id))} onRepositoryRootChanged={receiveRepositoryRoot} /></Suspense>}
+      {view === 'mirror' && workspaceContext && <Suspense fallback={<p role="status">Carregando Espelho Vivo…</p>}><LazyMirrorWorkspace mirror={workspaceContext.mirror} portraitUrl={workspaceContext.portraitUrl} loading={workspaceContext.mirrorLoading} error={workspaceContext.mirrorError} personalConnection={workspaceContext.personalConnection} onRefresh={workspaceContext.refreshMirror} onOpenControls={workspaceContext.openMirrorControls} /></Suspense>}
       {view === 'settings' && <div className="project-panel__context"><span className="eyebrow">CONFIGURAÇÕES LOCAIS</span><strong>OpenCode e preferências do Normandy</strong><p>Provedores, modelos, contas e planejamento são configurados pelo OpenCode e pelos controles existentes.</p></div>}
-      {view === 'models3d' && <Studio3DLibraryPanel activeProjectDirectory={personal ? '' : project} nativeAvailable={nativeAvailable} />}
+      {view === 'models3d' && <Suspense fallback={<p role="status">Carregando biblioteca 3D…</p>}><LazyStudio3DLibraryPanel activeProjectDirectory={personal ? '' : project} nativeAvailable={nativeAvailable} /></Suspense>}
       {showProject && <>
         <button className="project-select" onClick={onPick} disabled={!nativeAvailable}><Folder size={17} /><span>{project || 'Selecionar um projeto'}</span><span className="project-select__action">Abrir / alterar</span></button>
         {project && <div className="project-panel__instructions"><button type="button" className="instructions-open-button" onClick={onOpenInstructions}><FileText size={14} /> {personal ? 'Personalidade da Normandy' : 'Instruções da IA'} <span>{personal ? 'PERSONALITY.md' : 'AGENTS.md'}</span></button><InstructionStatusIndicator status={instructionStatus} personal={personal} nativeAvailable={nativeAvailable} onRetry={onRefreshInstructionStatus} /></div>}
         {!personal && project && view === 'project' && (assetDirectoryFor === project
-          ? <ProjectAssetsSection key={view} directory={assetDirectory} personal={false} nativeAvailable={nativeAvailable} worktreeDirectory={project} defaultExpanded />
+          ? <Suspense fallback={<p role="status">Carregando Assets…</p>}><LazyProjectAssetsSection key={view} directory={assetDirectory} personal={false} nativeAvailable={nativeAvailable} worktreeDirectory={project} defaultExpanded /></Suspense>
           : <p className="project-assets__empty" role="status">Resolvendo a raiz estável dos Assets para a worktree ativa…</p>)}
-        {!personal && project && <ProjectScreenshotsSection directory={project} nativeAvailable={nativeAvailable} />}
+        {!personal && project && <Suspense fallback={<p role="status">Carregando capturas…</p>}><LazyProjectScreenshotsSection directory={project} nativeAvailable={nativeAvailable} /></Suspense>}
         {personal && view === 'all' && <button type="button" className="instructions-open-button mirror-open-button" onClick={onOpenMirror}><ScanEye size={14} /> Espelho <span>MEMÓRIA PESSOAL</span></button>}
       </>}
       {showAssets && (personal
-        ? <ProjectAssetsSection directory={project} personal nativeAvailable={nativeAvailable} />
+        ? <Suspense fallback={<p role="status">Carregando Assets…</p>}><LazyProjectAssetsSection directory={project} personal nativeAvailable={nativeAvailable} /></Suspense>
         : assetDirectoryFor === project
-          ? <ProjectAssetsSection key={view} directory={assetDirectory} personal={false} nativeAvailable={nativeAvailable} worktreeDirectory={project} defaultExpanded={view === 'assets'} />
+          ? <Suspense fallback={<p role="status">Carregando Assets…</p>}><LazyProjectAssetsSection key={view} directory={assetDirectory} personal={false} nativeAvailable={nativeAvailable} worktreeDirectory={project} defaultExpanded={view === 'assets'} /></Suspense>
           : project ? <p className="project-assets__empty" role="status">Resolvendo a raiz estável dos Assets para a worktree ativa…</p> : <p className="project-assets__empty">Selecione um projeto para consultar Assets.</p>)}
       {showSessions && <>
         <div className="section-label"><span>{personal ? 'Sessões pessoais' : 'Sessões recentes'}</span><Search size={14} /></div>
@@ -165,7 +166,7 @@ export function ProjectPanel({ view: requestedView, project, sessions, activeSes
     </section>
     {view === 'context' && <section className={`panel project-previews-drawer${previewsCollapsed ? ' project-previews-drawer--collapsed' : ''}`} aria-label="Previews / Screenshots">
       <header className="project-panel__drawer-heading"><strong>Previews / Screenshots</strong><button type="button" className="panel-collapse-button" aria-expanded={!previewsCollapsed} aria-label={previewsCollapsed ? 'Expandir gaveta Previews / Screenshots' : 'Minimizar gaveta Previews / Screenshots'} onClick={() => setPreviewsCollapsed((value) => !value)}><ChevronDown size={14} /></button></header>
-      {!previewsCollapsed && <ProjectPreviewsGallery directory={personal ? '' : project} nativeAvailable={nativeAvailable} personal={personal} />}
+      {!previewsCollapsed && <Suspense fallback={<p role="status">Carregando Previews / Screenshots…</p>}><LazyProjectPreviewsGallery directory={personal ? '' : project} nativeAvailable={nativeAvailable} personal={personal} backgroundEnabled={!personal && !['models3d', 'mirror', 'settings'].includes(view)} /></Suspense>}
     </section>}
     </>
   );

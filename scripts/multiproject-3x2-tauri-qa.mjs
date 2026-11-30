@@ -20,6 +20,7 @@ if (openRpDiagnosticDirectory && path.resolve(openRpDiagnosticDirectory).toLocal
 }
 const tempParent = path.join(os.tmpdir(), 'opencode');
 const fixtureParent = await mkdtemp(path.join(tempParent, 'normandy-multiproject3x2-'));
+const qaTargetDirectory = path.join(root, 'src-tauri', 'target', 'lazy-loading-navigation-qa');
 const attachmentFixturePaths = [path.join(root, 'references/normandy-avatar.png'), path.join(root, 'references/layout-portrait-concept.png')];
 const fixtureId = path.basename(fixtureParent).replace(/[^A-Za-z0-9-]/g, '-');
 const repoSeed = path.join(fixtureParent, `seed-${fixtureId}`);
@@ -28,7 +29,7 @@ const repoB = path.join(fixtureParent, `repo-b-${fixtureId}`);
 const repoC = path.join(fixtureParent, `repo-c-${fixtureId}`);
 const bareP1 = path.join(fixtureParent, `p1-${fixtureId}.git`);
 const bareP2 = path.join(fixtureParent, `p2-${fixtureId}.git`);
-const config = path.join(root, 'src-tauri', `tauri.multiproject3x2-qa-${fixtureId}.conf.json`);
+const config = path.join(qaTargetDirectory, 'qa-config', `tauri.multiproject3x2-qa-${fixtureId}.conf.json`);
 const appIdentifier = `com.normandy.desktop.multiproject3x2qa-${fixtureId.toLowerCase()}`;
 const qaDataRoots = [
   process.env.LOCALAPPDATA && path.join(process.env.LOCALAPPDATA, appIdentifier),
@@ -42,6 +43,7 @@ const mockUrl = `http://127.0.0.1:${mockPort}`;
 const devUrl = `http://127.0.0.1:${vitePort}/`;
 const screenshotDirectory = path.join(root, 'screenshots', 'multiproject-workspace');
 const openRpScreenshotDirectory = path.join(screenshotDirectory, 'openrp-original-server-diagnostic');
+const mainWorktreeOptionKeys = new Set();
 let mockProcess;
 let mockExecution;
 let frontendProcess;
@@ -143,11 +145,559 @@ async function mockStatus() {
   return response.json();
 }
 
+function windowsProcessMetrics() {
+  const script = [
+    '$all = @(Get-CimInstance Win32_Process)',
+    '$target = [IO.Path]::GetFullPath($env:NORMANDY_QA_PROCESS_PATH)',
+    '$root = Get-Process normandy-desktop -ErrorAction SilentlyContinue | Where-Object { $_.Path -and [IO.Path]::GetFullPath($_.Path) -ieq $target } | Select-Object -First 1',
+    'if (-not $root) { throw "Tauri QA process path not found" }',
+    '$ids = [System.Collections.Generic.HashSet[int]]::new(); [void]$ids.Add([int]$root.Id)',
+    'foreach ($item in $all) { if ($item.Name -eq "msedgewebview2.exe" -and $item.CommandLine -and $item.CommandLine.IndexOf($env:NORMANDY_QA_PROFILE_ID, [StringComparison]::OrdinalIgnoreCase) -ge 0) { [void]$ids.Add([int]$item.ProcessId) } }',
+    '$changed = $true; while ($changed) { $changed = $false; foreach ($item in $all) { if ($ids.Contains([int]$item.ParentProcessId) -and $ids.Add([int]$item.ProcessId)) { $changed = $true } } }',
+    '$items = @(Get-Process -Id @($ids) -ErrorAction SilentlyContinue)',
+    '$os = Get-CimInstance Win32_OperatingSystem',
+    '$processSummary = @($items | ForEach-Object { [pscustomobject]@{ Name = $_.ProcessName; Id = $_.Id; WorkingSetBytes = $_.WorkingSet64; PrivateBytes = $_.PrivateMemorySize64; CpuSeconds = $_.CPU } })',
+    '[pscustomobject]@{ ProcessCount = $items.Count; WorkingSetBytes = ($items | Measure-Object WorkingSet64 -Sum).Sum; PrivateBytes = ($items | Measure-Object PrivateMemorySize64 -Sum).Sum; CpuSeconds = ($items | Measure-Object CPU -Sum).Sum; FreePhysicalBytes = [int64]$os.FreePhysicalMemory * 1024; Processes = $processSummary } | ConvertTo-Json -Compress -Depth 4',
+  ].join('; ');
+  const result = spawnSync('powershell.exe', ['-NoLogo', '-NoProfile', '-NonInteractive', '-Command', script], {
+    encoding: 'utf8', windowsHide: true, timeout: 5_000,
+    env: {
+      ...process.env,
+      NORMANDY_QA_PROCESS_PATH: path.join(qaTargetDirectory, 'debug', 'normandy-desktop.exe'),
+      NORMANDY_QA_PROFILE_ID: appIdentifier,
+    },
+  });
+  if (result.status !== 0) throw new Error(`Medição dos processos da QA Tauri falhou: ${(result.stderr || result.stdout).trim()}`);
+  const metrics = JSON.parse(result.stdout);
+  const processEntries = Array.isArray(metrics.Processes) ? metrics.Processes : metrics.Processes ? [metrics.Processes] : [];
+  const processBreakdown = Object.values(processEntries.reduce((groups, process) => {
+    const group = groups[process.Name] ?? { name: process.Name, count: 0, workingSetMiB: 0, privateMiB: 0, cpuSeconds: 0 };
+    group.count += 1;
+    group.workingSetMiB += process.WorkingSetBytes / 1_048_576;
+    group.privateMiB += process.PrivateBytes / 1_048_576;
+    group.cpuSeconds += process.CpuSeconds ?? 0;
+    groups[process.Name] = group;
+    return groups;
+  }, {})).map((group) => ({
+    ...group,
+    workingSetMiB: Number(group.workingSetMiB.toFixed(1)),
+    privateMiB: Number(group.privateMiB.toFixed(1)),
+    cpuSeconds: Number(group.cpuSeconds.toFixed(2)),
+  }));
+  return { ...metrics, processBreakdown };
+}
+
 async function releaseMock(tree) {
   const response = await fetch(`${mockUrl}/__control/phase4b2/release`, {
     method: 'POST', headers: { 'content-type': 'application/json' }, body: JSON.stringify({ tree }),
   });
   if (!response.ok) throw new Error(`Não foi possível liberar a resposta da worktree ${tree}: HTTP ${response.status}.`);
+}
+
+function perfMetricMap(response) {
+  return Object.fromEntries(response.metrics.map(({ name, value }) => [name, value]));
+}
+
+function minimalTriangleGlbDataUrl() {
+  const document = {
+    asset: { version: '2.0' },
+    buffers: [{ byteLength: 42 }],
+    bufferViews: [
+      { buffer: 0, byteOffset: 0, byteLength: 36, target: 34962 },
+      { buffer: 0, byteOffset: 36, byteLength: 6, target: 34963 },
+    ],
+    accessors: [
+      { bufferView: 0, componentType: 5126, count: 3, type: 'VEC3', min: [0, 0, 0], max: [1, 1, 0] },
+      { bufferView: 1, componentType: 5123, count: 3, type: 'SCALAR', min: [0], max: [2] },
+    ],
+    meshes: [{ primitives: [{ attributes: { POSITION: 0 }, indices: 1 }] }],
+    nodes: [{ mesh: 0 }], scenes: [{ nodes: [0] }], scene: 0,
+  };
+  const jsonRaw = Buffer.from(JSON.stringify(document));
+  const json = Buffer.concat([jsonRaw, Buffer.alloc((4 - (jsonRaw.length % 4)) % 4, 0x20)]);
+  const binary = Buffer.alloc(44);
+  [0, 0, 0, 1, 0, 0, 0, 1, 0].forEach((value, index) => binary.writeFloatLE(value, index * 4));
+  [0, 1, 2].forEach((value, index) => binary.writeUInt16LE(value, 36 + index * 2));
+  const glb = Buffer.alloc(12 + 8 + json.length + 8 + binary.length);
+  glb.write('glTF', 0, 'ascii');
+  glb.writeUInt32LE(2, 4);
+  glb.writeUInt32LE(glb.length, 8);
+  glb.writeUInt32LE(json.length, 12);
+  glb.writeUInt32LE(0x4e4f534a, 16);
+  json.copy(glb, 20);
+  const binaryHeader = 20 + json.length;
+  glb.writeUInt32LE(binary.length, binaryHeader);
+  glb.writeUInt32LE(0x004e4942, binaryHeader + 4);
+  binary.copy(glb, binaryHeader + 8);
+  return `data:model/gltf-binary;base64,${glb.toString('base64')}`;
+}
+
+async function installLazyLifecycleInstrumentation() {
+  const installed = await evaluate(`(() => {
+    if (window.__normandyLazyLifecycle) return true;
+    const state = { intervals: new Map(), frames: new Map(), webgl: [], webglAttempts: [] };
+    const nativeSetInterval = window.setInterval.bind(window);
+    const nativeClearInterval = window.clearInterval.bind(window);
+    window.setInterval = (handler, delay, ...args) => {
+      const id = nativeSetInterval(handler, delay, ...args);
+      state.intervals.set(id, { delay: Number(delay) || 0, name: typeof handler === 'function' ? handler.name : 'string', source: typeof handler === 'function' ? handler.toString().slice(0, 100) : '', stack: new Error().stack?.split('\\n').slice(2, 7) ?? [] });
+      return id;
+    };
+    window.clearInterval = (id) => {
+      state.intervals.delete(id);
+      return nativeClearInterval(id);
+    };
+    const nativeRequestAnimationFrame = window.requestAnimationFrame.bind(window);
+    const nativeCancelAnimationFrame = window.cancelAnimationFrame.bind(window);
+    window.requestAnimationFrame = (callback) => {
+      let id = 0;
+      id = nativeRequestAnimationFrame((timestamp) => {
+        state.frames.delete(id);
+        callback(timestamp);
+      });
+      state.frames.set(id, callback.name || 'anonymous');
+      return id;
+    };
+    window.cancelAnimationFrame = (id) => {
+      state.frames.delete(id);
+      return nativeCancelAnimationFrame(id);
+    };
+    const nativeGetContext = HTMLCanvasElement.prototype.getContext;
+    HTMLCanvasElement.prototype.getContext = function(type, ...args) {
+      const context = nativeGetContext.call(this, type, ...args);
+      if (typeof type === 'string' && /webgl/i.test(type)) {
+        state.webglAttempts.push({ type, success: Boolean(context), connected: this.isConnected });
+        if (context) state.webgl.push({ context: new WeakRef(context), canvas: new WeakRef(this) });
+      }
+      return context;
+    };
+    window.__normandyLazyLifecycle = {
+      intervals: state.intervals,
+      frames: state.frames,
+      webgl: state.webgl,
+      webglAttempts: state.webglAttempts,
+      snapshot: () => ({
+        activeIntervals: [...state.intervals.values()],
+        activeFrames: [...state.frames.values()],
+        webglContextsCreated: state.webgl.length,
+        webglContextsLive: state.webgl.filter(({ context }) => {
+          const value = context.deref();
+          return Boolean(value && !value.isContextLost());
+        }).length,
+        webglContextsLostOrCollected: state.webgl.filter(({ context }) => {
+          const value = context.deref();
+          return !value || value.isContextLost();
+        }).length,
+        webglContextAttempts: [...state.webglAttempts],
+        connectedWebglCanvases: state.webgl.filter(({ canvas }) => canvas.deref()?.isConnected).length,
+      }),
+    };
+    return true;
+  })()`);
+  assert.equal(installed, true, 'Não foi possível instalar os contadores de ciclo de vida exclusivos da janela QA.');
+}
+
+function hasModulePollingInterval(lifecycle) {
+  return lifecycle?.activeIntervals.some((interval) => /refreshAvailability|refreshCell|refreshServerStatus/.test(interval.source)
+    || interval.stack.some((frame) => frame.includes('ProjectPreviewsGallery.tsx'))) ?? false;
+}
+
+async function lazyRouteSnapshot() {
+  const metrics = perfMetricMap(await cdpCommand('Performance.getMetrics'));
+  const objects = await Promise.all(['window', 'document'].map(async (expression) => {
+    const result = await cdpCommand('Runtime.evaluate', { expression, returnByValue: false });
+    return { expression, objectId: result.result.objectId };
+  }));
+  const listenerCounts = {};
+  for (const object of objects) {
+    const result = await cdpCommand('DOMDebugger.getEventListeners', { objectId: object.objectId });
+    listenerCounts[object.expression] = result.listeners.reduce((counts, listener) => {
+      counts[listener.type] = (counts[listener.type] ?? 0) + 1;
+      return counts;
+    }, {});
+    await cdpCommand('Runtime.releaseObject', { objectId: object.objectId });
+  }
+  const listenerSnapshot = listenerCounts;
+  const canvasCount = await evaluate('document.querySelectorAll("canvas").length');
+  const canvasListeners = [];
+  for (let index = 0; index < canvasCount; index += 1) {
+    const canvas = await cdpCommand('Runtime.evaluate', { expression: `document.querySelectorAll("canvas")[${index}]`, returnByValue: false });
+    if (!canvas.result.objectId) continue;
+    const result = await cdpCommand('DOMDebugger.getEventListeners', { objectId: canvas.result.objectId });
+    canvasListeners.push(result.listeners.map((listener) => listener.type));
+    await cdpCommand('Runtime.releaseObject', { objectId: canvas.result.objectId });
+  }
+  const dom = await evaluate(`({
+    nodes: document.querySelectorAll('*').length,
+    workspaceGrid: document.querySelectorAll('.workspace-grid').length,
+    chatPanels: document.querySelectorAll('.workspace-slot .chat').length,
+    model3d: document.querySelectorAll('.model3d-workspace').length,
+    mirror: document.querySelectorAll('.mirror-workspace').length,
+    canvases: document.querySelectorAll('canvas').length,
+    viewerCanvases: document.querySelectorAll('.model3d-viewer__canvas').length,
+    cancelButtons: document.querySelectorAll('.workspace-slot .cancel-button').length,
+    studioItems: document.querySelectorAll('.studio3d-library__items > li').length,
+    studioReferences: document.querySelectorAll('.studio3d-library__reference-list > li').length,
+    studioAssetsLoading: Boolean(document.querySelector('.studio3d-library__empty[role="status"]')),
+    threeResources: [...new Set(performance.getEntriesByType('resource').map((entry) => entry.name)
+      .filter((name) => name.includes('/three') || name.includes('three_') || name.includes('GLTFLoader') || name.includes('OrbitControls')))],
+  })`);
+  const rendererLifecycle = await evaluate('window.__normandyLazyLifecycle?.snapshot() ?? null');
+  const processes = windowsProcessMetrics();
+  return {
+    ...dom,
+    jsHeapMiB: Number((metrics.JSHeapUsedSize / 1_048_576).toFixed(1)),
+    taskDurationMs: Number((metrics.TaskDuration * 1_000).toFixed(1)),
+    scriptDurationMs: Number((metrics.ScriptDuration * 1_000).toFixed(1)),
+    listeners: listenerSnapshot,
+    canvasListeners,
+    rendererLifecycle,
+    workingSetMiB: Number((processes.WorkingSetBytes / 1_048_576).toFixed(1)),
+    privateMiB: Number((processes.PrivateBytes / 1_048_576).toFixed(1)),
+    processBreakdown: processes.processBreakdown,
+    cpuSeconds: processes.CpuSeconds,
+    freePhysicalMiB: Number((processes.FreePhysicalBytes / 1_048_576).toFixed(0)),
+    processCount: processes.ProcessCount,
+  };
+}
+
+async function navigateWorkspaceSection(label, selector, description) {
+  const beforeProcesses = windowsProcessMetrics();
+  const beforeMetrics = perfMetricMap(await cdpCommand('Performance.getMetrics'));
+  const startedAt = Date.now();
+  const clicked = await evaluate(`(() => {
+    const button = [...document.querySelectorAll('.main-navigation__item')]
+      .find((candidate) => candidate.textContent?.trim() === ${JSON.stringify(label)});
+    if (!button) return false;
+    button.click();
+    return true;
+  })()`);
+  assert.equal(clicked, true, `Botão de navegação ${label} não foi encontrado.`);
+  await waitFor(`${description} renderizado`, () => evaluate(`(() => ({
+    ready: Boolean(document.querySelector(${JSON.stringify(selector)})),
+    shell: document.querySelector('.desktop-shell')?.className ?? null,
+    activeNavigation: document.querySelector('.main-navigation__item[aria-current="page"]')?.textContent?.trim() ?? null,
+    projectPanel: document.querySelector('.project-panel')?.className ?? null,
+    status: [...document.querySelectorAll('[role="status"],[role="alert"]')].map((item) => item.textContent?.trim()).filter(Boolean).slice(0, 5),
+    loading: document.querySelector('.workspace[role="status"]')?.textContent ?? null,
+  }))()`), (state) => state.ready, 15_000);
+  const latencyMs = Date.now() - startedAt;
+  const afterMetrics = perfMetricMap(await cdpCommand('Performance.getMetrics'));
+  const afterProcesses = windowsProcessMetrics();
+  const cpuBeforeByName = new Map(beforeProcesses.processBreakdown.map((item) => [item.name, item.cpuSeconds]));
+  const cpuDeltaByProcess = afterProcesses.processBreakdown.map((item) => ({
+    name: item.name,
+    cpuDeltaMs: Number(((item.cpuSeconds - (cpuBeforeByName.get(item.name) ?? 0)) * 1_000).toFixed(1)),
+  }));
+  return {
+    route: label,
+    latencyMs,
+    taskDurationMs: Number(((afterMetrics.TaskDuration - beforeMetrics.TaskDuration) * 1_000).toFixed(1)),
+    scriptDurationMs: Number(((afterMetrics.ScriptDuration - beforeMetrics.ScriptDuration) * 1_000).toFixed(1)),
+    workingSetMiB: Number((afterProcesses.WorkingSetBytes / 1_048_576).toFixed(1)),
+    privateMiB: Number((afterProcesses.PrivateBytes / 1_048_576).toFixed(1)),
+    processBreakdown: afterProcesses.processBreakdown,
+    cpuDeltaByProcess,
+    cpuDeltaMs: Number(((afterProcesses.CpuSeconds - beforeProcesses.CpuSeconds) * 1_000).toFixed(1)),
+    freePhysicalMiB: Number((afterProcesses.FreePhysicalBytes / 1_048_576).toFixed(0)),
+  };
+}
+
+async function runLazyLoadingNavigationQa({ projectP1, projectP2, treeA, treeB, treeC, sessionA, sessionB, repoA, repoB, initialMirrorQa }) {
+  await setComposerDraft(3, 'RASCUNHO_QA_LAZY_3D');
+  assert.equal(await composerDraft(3), 'RASCUNHO_QA_LAZY_3D', 'O draft de controle não ficou visível antes das tarefas.');
+  const sessionCatalogsBefore = await Promise.all([
+    invoke('opencode_auto_sessions', { directory: repoA }), invoke('opencode_auto_sessions', { directory: repoB }),
+  ]);
+  const historiesBefore = await Promise.all([
+    invoke('opencode_auto_messages', { directory: repoA, sessionId: sessionA.id }), invoke('opencode_auto_messages', { directory: repoB, sessionId: sessionB.id }),
+  ]);
+  assert.ok(initialMirrorQa?.navigation && initialMirrorQa?.afterChat, 'A primeira abertura do Espelho não foi capturada antes das tarefas.');
+
+  const contextA = { instance: 'project', projectId: projectP1, worktreeId: treeA.id, directory: repoA };
+  const contextB = { instance: 'project', projectId: projectP1, worktreeId: treeB.id, directory: repoB };
+  const operationSeed = `${Date.now()}-${Math.random().toString(36).slice(2, 10)}`;
+  const beginNativeFixture = (context, sessionId, suffix) => evaluate(`import('/src/services/task-coordinator.ts').then(({ taskCoordinator }) => taskCoordinator.beginNative(
+    ${JSON.stringify(context)}, ${JSON.stringify({ operationId: `lazy-qa-${operationSeed}-${suffix}`, requestId: null, sessionId, kind: 'chat', providerId: 'qa-native-fixture', modelId: 'qa-native-fixture', variant: null, agentId: null })}
+  ))`);
+  const [operationA, operationB] = await Promise.all([
+    beginNativeFixture(contextA, sessionA.id, 'A'),
+    beginNativeFixture(contextB, sessionB.id, 'B'),
+  ]);
+  for (const operation of [operationA, operationB]) {
+    await invoke('opencode_task_operation_update', {
+      operationId: operation.operationId, instanceId: operation.instanceId, requestId: null,
+      status: 'running', error: null, assistantMessageId: null, confirmedTerminal: false, monitoringReady: false,
+    });
+  }
+  await evaluate(`import('/src/services/task-coordinator.ts').then(({ taskCoordinator }) => {
+    taskCoordinator.markStatus(${JSON.stringify(contextA)}, ${JSON.stringify(operationA.operationId)}, 'unconfirmed', 'Fixture QA: operação sintética ativa sem RequestId.');
+    taskCoordinator.markStatus(${JSON.stringify(contextB)}, ${JSON.stringify(operationB.operationId)}, 'unconfirmed', 'Fixture QA: operação sintética ativa sem RequestId.');
+  })`);
+  assert.equal(await composerDraft(3), 'RASCUNHO_QA_LAZY_3D', 'O draft de controle foi removido quando começaram as tarefas.');
+  const chatBefore = await Promise.all([chatPanelState(1), chatPanelState(2)]);
+  const sessionAId = chatBefore[0]?.activeSessionId;
+  const sessionBId = chatBefore[1]?.activeSessionId;
+  assert.deepEqual([sessionAId, sessionBId], [sessionA.id, sessionB.id]);
+  const actualContextA = chatBefore[0]?.workspaceContextOverride;
+  const actualContextB = chatBefore[1]?.workspaceContextOverride;
+  assert.ok(actualContextA && actualContextB, 'O Chat não expôs os contextos das duas worktrees da fixture.');
+  assert.deepEqual([actualContextA.projectId, actualContextA.worktreeId, actualContextB.projectId, actualContextB.worktreeId],
+    [projectP1, treeA.id, projectP1, treeB.id], 'Os cards Chat não estão associados aos contextos fixture esperados.');
+  const qaSessionStates = await evaluate(`import('/src/services/workspace-state.ts').then(({ workspaceStateStore }) => {
+    const now = Date.now();
+    for (const [context, operation, label] of [[${JSON.stringify(actualContextA)}, ${JSON.stringify(operationA)}, 'A'], [${JSON.stringify(actualContextB)}, ${JSON.stringify(operationB)}, 'B']]) {
+      workspaceStateStore.patchSession(context, operation.sessionId, {
+        sending: true, canCancel: true, executionStatus: 'reconnecting', executionError: null,
+        taskProgress: { steps: [{ content: 'QA fixture · tarefa de background', status: 'executing' }], since: now, updatedAt: now, source: 'todowrite', taskId: operation.operationId },
+      });
+      workspaceStateStore.recordRuntimeEvent(context, {
+        instance: 'project', sessionId: operation.sessionId, directory: context.directory,
+        eventId: 'qa-lazy-event-' + label, eventType: 'session.status', eventTimestamp: now,
+        activityId: 'qa-lazy-' + label, activityKind: 'operation', activityStatus: 'running',
+        title: '[QA FIXTURE] tarefa nativa simulada', detail: 'Evento sintético de continuidade; sem prompt OpenCode.',
+      });
+      const state = workspaceStateStore.getForSession(context, operation.sessionId).sessionStates[operation.sessionId];
+      if (!state?.sending || !state.canCancel) throw new Error('Estado sintético não persistido para o card ' + label);
+    }
+    return ['A', 'B'];
+  })`);
+  assert.deepEqual(qaSessionStates, ['A', 'B']);
+  const seededChats = await waitFor('estado sintético Cancelar refletido nos dois cards Chat',
+    () => Promise.all([chatPanelState(1), chatPanelState(2)]),
+    (states) => states.every((state) => state?.canCancel === true), 5_000);
+  assert.deepEqual(seededChats.map((state) => state?.canCancel), [true, true], 'Os dois botões de cancelar não estavam ativos no Chat.');
+
+  const nativeOperations = await invoke('opencode_task_operation_snapshot');
+  assert.deepEqual(nativeOperations.activeOperations.map((operation) => operation.operationId).sort(), [operationA.operationId, operationB.operationId].sort());
+
+  await installLazyLifecycleInstrumentation();
+  await cdpCommand('Performance.enable');
+  await cdpCommand('HeapProfiler.enable');
+  const baseline = await lazyRouteSnapshot();
+  const assertChatPollingRestored = (snapshot, description) => {
+    const intervals = snapshot.rendererLifecycle?.activeIntervals ?? [];
+    assert.equal(intervals.filter((interval) => interval.source.includes('refreshCell')).length, 2,
+      `Os dois polls de sessão Chat ativa não foram restaurados ${description}: ${JSON.stringify(intervals)}`);
+    assert.equal(intervals.filter((interval) => interval.source.includes('refreshServerStatus')).length, 3,
+      `Os três polls de status dos cards Chat não foram restaurados ${description}: ${JSON.stringify(intervals)}`);
+  };
+  const emptyTo3d = await navigateWorkspaceSection('Modelos 3D', '.model3d-workspace', 'primeira abertura 3D sem GLB fixture');
+  await waitFor('biblioteca 3D vazia desenhada', () => evaluate(`Boolean(document.querySelector('.model3d-workspace .studio3d-library__models-section'))`), Boolean, 15_000);
+  const empty3d = await lazyRouteSnapshot();
+  assert.deepEqual(empty3d.threeResources, [], 'A biblioteca 3D vazia carregou Three.js sem precisar de um renderer.');
+  assert.equal(empty3d.canvases, 0, 'A biblioteca vazia criou canvases ou renderizadores 3D.');
+  assert.equal(empty3d.rendererLifecycle?.webglContextsCreated, 0, 'A biblioteca vazia criou contextos WebGL.');
+  assert.equal(empty3d.rendererLifecycle?.activeFrames.includes('renderFrame'), false, 'A biblioteca vazia iniciou o loop de renderização do visualizador.');
+  assert.equal(hasModulePollingInterval(empty3d.rendererLifecycle), false,
+    `Polling de worktrees/cards permaneceu ativo na rota 3D vazia: ${JSON.stringify(empty3d.rendererLifecycle?.activeIntervals)}`);
+  const emptyToChat = await navigateWorkspaceSection('Chat', '.workspace-grid .workspace-slot:nth-of-type(3) .chat textarea[aria-label="Mensagem"]', 'Chat restaurado depois da tela 3D vazia');
+  await cdpCommand('HeapProfiler.collectGarbage');
+  const emptyAfterChat = await lazyRouteSnapshot();
+  assert.equal(emptyAfterChat.model3d, 0);
+  assert.equal(emptyAfterChat.canvases, 0);
+  assert.equal(emptyAfterChat.rendererLifecycle?.activeFrames.includes('renderFrame'), false);
+  assert.deepEqual(emptyAfterChat.listeners.window, baseline.listeners.window, 'A primeira ida/volta da biblioteca vazia acumulou listeners globais.');
+  assertChatPollingRestored(emptyAfterChat, 'após o 3D vazio');
+  const triangleDataUrl = minimalTriangleGlbDataUrl();
+  const triangleSize = Buffer.from(triangleDataUrl.slice('data:model/gltf-binary;base64,'.length), 'base64').byteLength;
+  const triangleAsset = await invoke('personal_asset_import', {
+    attachment: {
+      id: `qa-lazy-renderer-${operationSeed}`, filename: 'qa-lazy-triangle.glb', mime: 'model/gltf-binary',
+      size: triangleSize, dataUrl: triangleDataUrl, role: null, usage: 'exact_asset',
+    },
+  });
+  assert.match(triangleAsset.assetId, /^[a-f0-9]{64}$/i, 'O Asset GLB sintético não foi importado no perfil QA isolado.');
+  await evaluate(`import('/src/services/project-assets.ts').then(({ projectAssets }) => projectAssets.invalidateListCache({ directory: '', personal: true }))`);
+  const triangleItem = await evaluate(`import('/src/services/studio3d-library.ts').then(({ createStudio3DItem, linkStudio3DModelFile, listStudio3DItems }) => {
+    const item = createStudio3DItem({ name: 'QA lifecycle triangle', type: 'object', purpose: 'static' });
+    linkStudio3DModelFile(item.id, ${JSON.stringify(triangleAsset.assetId)}, 'imported');
+    const linkedItem = listStudio3DItems().find((candidate) => candidate.id === item.id);
+    return { id: item.id, modelFiles: linkedItem?.modelFiles.map((model) => model.assetId) ?? [] };
+  })`);
+  assert.deepEqual(triangleItem.modelFiles, [triangleAsset.assetId]);
+
+  const navigation = [];
+  const mirrorCycles = [];
+  const otherModuleCycles = [];
+  const taskIds = [operationA.operationId, operationB.operationId];
+  for (let cycle = 0; cycle < 3; cycle += 1) {
+    const to3d = await navigateWorkspaceSection('Modelos 3D', '.model3d-workspace', 'workspace Modelos 3D');
+    const libraryReadyAt = Date.now();
+    await waitFor('lista local da biblioteca 3D desenhada', () => evaluate(`({
+      library: Boolean(document.querySelector('.model3d-workspace .studio3d-library__models-section')),
+      content: Boolean(document.querySelector('.model3d-workspace .studio3d-library__items, .model3d-workspace .studio3d-library__models-section > .studio3d-library__empty')),
+    })`), (state) => state.library && state.content, 15_000);
+    to3d.libraryContentReadyMs = Date.now() - libraryReadyAt;
+    await waitFor('GLB QA visível no visualizador 3D real', () => evaluate(`import('/src/services/studio3d-library.ts').then(({ listStudio3DItems }) => ({
+      viewer: Boolean(document.querySelector('.model3d-viewer__canvas')),
+      loading: Boolean(document.querySelector('.model3d-viewer__loading')),
+      error: document.querySelector('.model3d-viewer__error')?.textContent ?? null,
+      modelError: document.querySelector('.model3d-workspace__load-error')?.textContent ?? null,
+      preview: document.querySelector('.model3d-workspace__preview')?.innerText ?? null,
+      libraryRows: [...document.querySelectorAll('.studio3d-library__items > li')].map((item) => item.innerText),
+      libraryItems: listStudio3DItems().map((item) => ({ id: item.id, files: item.modelFiles.map((file) => file.assetId) })),
+      thumbnail: Boolean(document.querySelector('img[alt="Miniatura de qa-lazy-triangle.glb"]')),
+    }))`), (state) => state.viewer && (!state.loading || Boolean(state.error)), 20_000);
+    const viewerReady = await evaluate(`({
+      error: document.querySelector('.model3d-viewer__error')?.textContent ?? null,
+      modelTitle: document.querySelector('.model3d-workspace__preview header')?.textContent ?? '',
+    })`);
+    const webglSupported = viewerReady.error === null;
+    if (!webglSupported) assert.match(viewerReady.error, /não conseguiu inicializar WebGL/, `A fixture GLB falhou fora da inicialização WebGL: ${viewerReady.error}`);
+    assert.ok(viewerReady.modelTitle.includes('qa-lazy-triangle.glb'), `A versão GLB sintética não foi preservada ao reabrir 3D: ${viewerReady.modelTitle}`);
+    const model3d = await lazyRouteSnapshot();
+    assert.equal(model3d.model3d, 1);
+    assert.equal(model3d.workspaceGrid, 0, 'O grid Chat continuou no DOM da tela 3D.');
+    assert.equal(model3d.chatPanels, 0, 'Os compositores Chat continuaram montados na tela 3D.');
+    assert.equal(model3d.viewerCanvases, 1, 'A rota 3D não possui exatamente um canvas persistente do visualizador GLB.');
+    if (webglSupported) {
+      assert.ok(model3d.rendererLifecycle?.webglContextsLive > 0, 'O WebView não criou contexto WebGL para o renderer fixture.');
+      assert.ok(model3d.rendererLifecycle?.activeFrames.includes('renderFrame'), 'O loop requestAnimationFrame do viewer não ficou ativo enquanto 3D está montado.');
+    } else {
+      assert.ok(model3d.rendererLifecycle?.webglContextAttempts.length > 0, 'A falha WebGL não informou nenhuma tentativa de criar contexto.');
+      assert.equal(model3d.rendererLifecycle?.activeFrames.includes('renderFrame'), false, 'Um renderer sem contexto WebGL iniciou um loop de renderização.');
+    }
+    assert.equal(hasModulePollingInterval(model3d.rendererLifecycle), false,
+      `Polling de worktree ou dos cards Chat permaneceu ativo na rota 3D: ${JSON.stringify(model3d.rendererLifecycle?.activeIntervals)}`);
+    if (webglSupported) {
+      assert.ok(model3d.canvasListeners.some((listeners) => ['pointerdown', 'pointermove', 'pointerup', 'pointercancel'].every((type) => listeners.includes(type))),
+        'Listeners nativos do canvas não foram instalados no viewer fixture ativo.');
+    }
+    const during3d = await invoke('opencode_task_operation_snapshot');
+    assert.deepEqual(during3d.activeOperations.map((operation) => operation.operationId).sort(), [...taskIds].sort(), 'A navegação 3D alterou uma operação nativa ativa.');
+
+    if (cycle === 0) {
+      await invoke('opencode_task_operation_update', {
+        operationId: operationA.operationId, instanceId: operationA.instanceId, requestId: null,
+        status: 'unconfirmed', error: 'QA fixture: evento nativo durante o Chat desmontado.',
+        assistantMessageId: null, confirmedTerminal: false, monitoringReady: false,
+      });
+      const operationsAfterEvent = await waitFor('evento de operação A recebido no App enquanto 3D está aberto', () => evaluate(`import('/src/services/task-coordinator.ts').then(({ taskCoordinator }) => taskCoordinator.getActiveOperations().map(({ operationId, status, error }) => ({ operationId, status, error })))`),
+        (items) => items.some((item) => item.operationId === operationA.operationId && item.status === 'unconfirmed' && item.error?.includes('evento nativo durante o Chat desmontado')), 10_000);
+      assert.ok(operationsAfterEvent.some((item) => item.operationId === operationB.operationId && item.status === 'unconfirmed'));
+    }
+
+    const toChat = await navigateWorkspaceSection('Chat', '.workspace-grid .workspace-slot:nth-of-type(3) .chat textarea[aria-label="Mensagem"]', 'workspace Chat e três compositores restaurados');
+    await cdpCommand('HeapProfiler.collectGarbage');
+    const afterChat = await lazyRouteSnapshot();
+    assert.equal(afterChat.model3d, 0, 'O DOM 3D permaneceu depois de voltar ao Chat.');
+    assert.equal(afterChat.workspaceGrid, 1);
+    assert.equal(afterChat.chatPanels, 3);
+    assert.equal(afterChat.canvases, 0, 'Canvas 3D permaneceu no DOM do Chat.');
+    assert.equal(afterChat.viewerCanvases, 0, 'O canvas do viewer GLB permaneceu montado no Chat.');
+    assert.equal(afterChat.canvasListeners.length, 0, 'Listeners de canvas permaneceram depois do unmount do viewer.');
+    assert.equal(afterChat.rendererLifecycle?.activeFrames.includes('renderFrame'), false, 'O loop de renderização 3D permaneceu ativo no Chat.');
+    assertChatPollingRestored(afterChat, 'após o ciclo 3D');
+    assert.equal(afterChat.rendererLifecycle?.webglContextsLive, 0, 'Contextos WebGL continuam vivos depois de desmontar 3D.');
+    assert.equal(afterChat.rendererLifecycle?.webglContextsLostOrCollected, afterChat.rendererLifecycle?.webglContextsCreated,
+      'Um contexto WebGL QA não foi liberado/ficou fortemente referenciado após o unmount.');
+    assert.equal(await composerDraft(3), 'RASCUNHO_QA_LAZY_3D', 'O draft não foi restaurado depois de voltar ao Chat.');
+    const restoredChats = await Promise.all([chatPanelState(1), chatPanelState(2)]);
+    assert.deepEqual(restoredChats.map((state) => state?.activeSessionId), [sessionAId, sessionBId], 'As SessionIds mudaram na volta do 3D.');
+    assert.deepEqual(restoredChats.map((state) => state?.canCancel), [true, true], 'Os botões Cancelar não foram restaurados após voltar ao Chat.');
+    assert.equal(await evaluate(`document.querySelectorAll('.workspace-slot .cancel-button').length`), 2, 'O Chat não restaurou os dois botões de cancelamento da fixture.');
+    const afterOperations = await invoke('opencode_task_operation_snapshot');
+    assert.deepEqual(afterOperations.activeOperations.map((operation) => operation.operationId).sort(), [...taskIds].sort(), 'O coordinator descartou uma tarefa durante a troca de rota.');
+    const fixtureEvents = await evaluate(`import('/src/services/workspace-state.ts').then(({ workspaceStateStore }) => [
+      workspaceStateStore.get({ instance:'project', projectId:${JSON.stringify(projectP1)}, worktreeId:${JSON.stringify(treeA.id)}, directory:${JSON.stringify(repoA)} }).sessionStates[${JSON.stringify(sessionA.id)}]?.events?.some((event) => event.eventId === 'qa-lazy-event-A') ?? false,
+      workspaceStateStore.get({ instance:'project', projectId:${JSON.stringify(projectP1)}, worktreeId:${JSON.stringify(treeB.id)}, directory:${JSON.stringify(repoB)} }).sessionStates[${JSON.stringify(sessionB.id)}]?.events?.some((event) => event.eventId === 'qa-lazy-event-B') ?? false,
+    ])`);
+    assert.deepEqual(fixtureEvents, [true, true], 'Os eventos fixture por SessionId/WorktreeId não sobreviveram ao unmount/mount do Chat.');
+    navigation.push({ cycle: cycle + 1, to3d, toChat, webglSupported, before: baseline, model3d, afterChat });
+  }
+
+  for (let cycle = 0; cycle < 3; cycle += 1) {
+    const toMirror = await navigateWorkspaceSection('Espelho Vivo', '.mirror-workspace', 'Espelho Vivo após Chat/3D');
+    const mirror = await lazyRouteSnapshot();
+    assert.equal(mirror.mirror, 1);
+    assert.equal(mirror.model3d, 0, 'A tela Espelho manteve Model3DWorkspace montado.');
+    assert.equal(mirror.viewerCanvases, 0, 'A tela Espelho reteve o canvas do viewer 3D.');
+    assert.equal(mirror.rendererLifecycle?.activeFrames.includes('renderFrame'), false, 'O Espelho manteve o loop do viewer 3D ativo.');
+    assert.equal(hasModulePollingInterval(mirror.rendererLifecycle), false,
+      `Polling de worktree ou dos cards Chat permaneceu ativo no Espelho: ${JSON.stringify(mirror.rendererLifecycle?.activeIntervals)}`);
+    assert.equal(mirror.rendererLifecycle?.webglContextsLive, 0, 'O Espelho reteve contextos WebGL do 3D.');
+    assert.deepEqual((await invoke('opencode_task_operation_snapshot')).activeOperations.map((operation) => operation.operationId).sort(), [...taskIds].sort(),
+      'Navegar ao Espelho afetou tarefas QA em segundo plano.');
+
+    const toProject = await navigateWorkspaceSection('Projeto', '.project-panel--project', 'retorno ao Projeto após Espelho');
+    const toChat = await navigateWorkspaceSection('Chat', '.workspace-grid .workspace-slot:nth-of-type(3) .chat textarea[aria-label="Mensagem"]', 'retorno dos três cards Chat após Espelho');
+    await cdpCommand('HeapProfiler.collectGarbage');
+    const afterChat = await lazyRouteSnapshot();
+    assert.equal(afterChat.mirror, 0, 'O Espelho permaneceu montado após voltar ao Chat.');
+    assert.equal(afterChat.model3d, 0, 'Model3DWorkspace montou ou permaneceu no Chat após Espelho.');
+    assert.equal(afterChat.viewerCanvases, 0, 'O canvas GLB reapareceu no Chat após voltar do Espelho.');
+    assert.equal(afterChat.rendererLifecycle?.activeFrames.includes('renderFrame'), false, 'O loop 3D reiniciou no Chat após Espelho.');
+    assertChatPollingRestored(afterChat, 'após o Espelho');
+    assert.deepEqual(afterChat.listeners.window, baseline.listeners.window, 'Listeners globais acumularam após ciclos repetidos do Espelho.');
+    assert.deepEqual((await invoke('opencode_task_operation_snapshot')).activeOperations.map((operation) => operation.operationId).sort(), [...taskIds].sort(),
+      'O retorno do Espelho alterou tarefas QA em segundo plano.');
+    mirrorCycles.push({ cycle: cycle + 1, toMirror, mirror, toProject, toChat, afterChat });
+  }
+
+  for (const [label, selector] of [
+    ['Projeto', '.project-panel--project'],
+    ['Sessões', '.project-panel--sessions'],
+    ['QA Visual', '.visual-qa'],
+    ['Configurações', '.settings-dialog--providers'],
+  ]) {
+    const toModule = await navigateWorkspaceSection(label, selector, `módulo ${label} carregado`);
+    const moduleState = await lazyRouteSnapshot();
+    assert.equal(moduleState.model3d, 0, `${label} manteve o Model3DWorkspace montado.`);
+    assert.equal(moduleState.mirror, 0, `${label} manteve o Espelho montado.`);
+    assert.equal(moduleState.canvases, 0, `${label} reteve canvases de módulo 3D.`);
+    assert.equal(moduleState.rendererLifecycle?.activeFrames.includes('renderFrame'), false, `${label} manteve um loop de renderização 3D.`);
+    assert.equal(moduleState.rendererLifecycle?.webglContextsLive, 0, `${label} reteve contextos WebGL ativos.`);
+    assert.deepEqual((await invoke('opencode_task_operation_snapshot')).activeOperations.map((operation) => operation.operationId).sort(), [...taskIds].sort(),
+      `Navegar a ${label} alterou tarefas QA em segundo plano.`);
+    const toChat = await navigateWorkspaceSection('Chat', '.workspace-grid .workspace-slot:nth-of-type(3) .chat textarea[aria-label="Mensagem"]', `três cards Chat restaurados após ${label}`);
+    await cdpCommand('HeapProfiler.collectGarbage');
+    const afterChat = await lazyRouteSnapshot();
+    assert.equal(afterChat.workspaceGrid, 1);
+    assert.equal(afterChat.chatPanels, 3);
+    assert.equal(afterChat.canvases, 0);
+    assert.equal(afterChat.rendererLifecycle?.activeFrames.includes('renderFrame'), false);
+    assertChatPollingRestored(afterChat, `após ${label}`);
+    assert.deepEqual(afterChat.listeners.window, baseline.listeners.window, `Listeners globais acumularam após ${label}.`);
+    assert.equal(await composerDraft(3), 'RASCUNHO_QA_LAZY_3D', `O draft não foi restaurado após ${label}.`);
+    assert.deepEqual((await invoke('opencode_task_operation_snapshot')).activeOperations.map((operation) => operation.operationId).sort(), [...taskIds].sort(),
+      `Retornar de ${label} alterou tarefas QA em segundo plano.`);
+    otherModuleCycles.push({ label, toModule, toChat, moduleState, afterChat });
+  }
+
+  for (const operation of [operationA, operationB]) {
+    await invoke('opencode_task_operation_update', {
+      operationId: operation.operationId, instanceId: operation.instanceId, requestId: null,
+      status: 'failed', error: 'Fixture QA encerrada sem enviar prompt.', assistantMessageId: null,
+      confirmedTerminal: true, monitoringReady: false,
+    });
+  }
+  const finalized = await invoke('opencode_task_operation_snapshot');
+  assert.equal(finalized.activeOperations.length, 0, 'Operações sintéticas QA ficaram ativas após a finalização do teste.');
+
+  const sessionCatalogsAfter = await Promise.all([
+    invoke('opencode_auto_sessions', { directory: repoA }), invoke('opencode_auto_sessions', { directory: repoB }),
+  ]);
+  const historiesAfter = await Promise.all([
+    invoke('opencode_auto_messages', { directory: repoA, sessionId: sessionA.id }), invoke('opencode_auto_messages', { directory: repoB, sessionId: sessionB.id }),
+  ]);
+  assert.deepEqual(sessionCatalogsAfter.map((items) => items.map((session) => session.id)), sessionCatalogsBefore.map((items) => items.map((session) => session.id)));
+  assert.deepEqual(historiesAfter.map((items) => items.map((message) => message.id)), historiesBefore.map((items) => items.map((message) => message.id)), 'A navegação alterou os históricos OpenCode do fixture.');
+
+  return {
+    taskIds,
+    sessionIds: [sessionAId, sessionBId],
+    draftPreserved: true,
+    cancellationCount: 0,
+    mockProviderRequests: (await mockStatus()).requests,
+    syntheticCoordinatorOperationsFinalized: finalized.operations.filter((operation) => taskIds.includes(operation.operationId)).map((operation) => operation.status),
+    activeOperationsAtEnd: finalized.activeOperations.length,
+    navigation,
+    emptyRoute: { to3d: emptyTo3d, snapshot: empty3d, toChat: emptyToChat, afterChat: emptyAfterChat },
+    mirrorCycles,
+    otherModuleCycles,
+    firstMirror: initialMirrorQa,
+  };
 }
 
 async function stopTauri() {
@@ -180,6 +730,27 @@ function waitForTauriExit(timeoutMs) {
   });
 }
 
+async function waitForQaWebViewRelease() {
+  if (process.platform !== 'win32') return;
+  const roots = qaDataRoots;
+  const deadline = Date.now() + 15_000;
+  while (Date.now() < deadline) {
+    const result = spawnSync('powershell.exe', [
+      '-NoLogo', '-NoProfile', '-NonInteractive', '-Command',
+      '$roots = @($env:NORMANDY_QA_LOCAL_ROOT, $env:NORMANDY_QA_ROAMING_ROOT) | Where-Object { $_ }; '
+        + '$processes = @(Get-CimInstance Win32_Process | Where-Object { $_.Name -eq "msedgewebview2.exe" -and $_.CommandLine }); '
+        + '$pending = 0; foreach ($process in $processes) { foreach ($root in $roots) { if ($process.CommandLine.IndexOf($root, [StringComparison]::OrdinalIgnoreCase) -ge 0) { $pending++; break } } }; '
+        + '[Console]::Out.WriteLine($pending)',
+    ], {
+      encoding: 'utf8', windowsHide: true, timeout: 5_000,
+      env: { ...process.env, NORMANDY_QA_LOCAL_ROOT: qaDataRoots[0] ?? '', NORMANDY_QA_ROAMING_ROOT: qaDataRoots[1] ?? '' },
+    });
+    if (result.status === 0 && Number(result.stdout.trim()) === 0) return;
+    await new Promise((resolve) => setTimeout(resolve, 300));
+  }
+  console.warn('AVISO: WebView2 ainda mantém arquivos do perfil QA; limpeza da raiz exclusiva será tentada uma vez e, se bloqueada, não será repetida.');
+}
+
 async function connectToTauriWindow() {
   const appExited = new Promise((_, reject) => {
     if (tauriProcess?.exitCode !== null) {
@@ -191,7 +762,8 @@ async function connectToTauriWindow() {
   const targets = await Promise.race([waitFor('endpoint CDP do app Tauri', async () => {
     const response = await fetch(`http://127.0.0.1:${cdpPort}/json`).catch(() => null);
     return response?.ok ? response.json() : [];
-  }, (items) => items.some((target) => target.type === 'page' && target.url.startsWith(devUrl)), 240_000), appExited]);
+  }, (items) => items.some((target) => target.type === 'page' && target.url.startsWith(devUrl)),
+  process.env.NORMANDY_LAZY_LOADING_NAV_QA_ONLY === '1' ? 600_000 : 240_000), appExited]);
   const target = targets.find((item) => item.type === 'page' && item.url.startsWith(devUrl));
   assert.ok(target?.webSocketDebuggerUrl, `Target CDP sem WebSocket: ${JSON.stringify(targets.map(({ type, url }) => ({ type, url })))}`);
   cdpSocket = new WebSocket(target.webSocketDebuggerUrl);
@@ -210,6 +782,7 @@ async function connectToTauriWindow() {
   });
   await cdpCommand('Runtime.enable');
   await cdpCommand('Page.enable');
+  await cdpCommand('Performance.enable');
   await waitFor('composer no WebView Tauri', () => evaluate('Boolean(document.querySelector(\'textarea[aria-label="Mensagem"]\'))'), Boolean);
 }
 
@@ -246,7 +819,15 @@ async function setSelectValue(selector, value) {
     select.dispatchEvent(new Event('change', { bubbles: true }));
     return true;
   })()`);
-  assert.ok(changed, `Select ou opção indisponível: ${selector}=${value}`);
+  if (!changed) {
+    const diagnostics = await evaluate(`(() => {
+      const select = document.querySelector(${JSON.stringify(selector)});
+      return select instanceof HTMLSelectElement
+        ? { current: select.value, options: [...select.options].map((option) => ({ value: option.value, label: option.textContent })) }
+        : null;
+    })()`);
+    assert.ok(changed, `Select ou opção indisponível: ${selector}=${value}; estado=${JSON.stringify(diagnostics)}`);
+  }
 }
 
 async function gridColumnCount() {
@@ -255,6 +836,10 @@ async function gridColumnCount() {
     if (!cells) return null;
     return getComputedStyle(cells).gridTemplateColumns.split(' ').filter(Boolean).length;
   })()`);
+}
+
+function worktreeOptionValue(projectId, worktreeId) {
+  return mainWorktreeOptionKeys.has(`${projectId}\u0000${worktreeId}`) ? '' : JSON.stringify([projectId, worktreeId]);
 }
 
 async function toolbarCounter() {
@@ -407,13 +992,15 @@ async function selectWorkspaceCard(slotNumber, projectId, worktreeId, sessionId 
   assert.ok(slotState, `Slot ${slotNumber} não existe.`);
   if (slotState.empty) {
     await setSelectValue(`select[aria-label="Projeto para slot ${slotNumber}"]`, projectId);
-    await setSelectValue(`select[aria-label="Worktree para slot ${slotNumber}"]`, worktreeId);
+    await setSelectValue(`select[aria-label="Worktree para slot ${slotNumber}"]`, worktreeOptionValue(projectId, worktreeId));
     await click(`.workspace-slot:nth-of-type(${slotNumber}) button`);
   } else {
     const currentProject = await evaluate(`document.querySelector(${JSON.stringify(`${slotSelector} select[aria-label="Projeto do card ${slotNumber}"]`)})?.value ?? null`);
     if (currentProject !== projectId) await setSelectValue(`${slotSelector} select[aria-label="Projeto do card ${slotNumber}"]`, projectId);
     const currentWorktree = await evaluate(`document.querySelector(${JSON.stringify(`${slotSelector} select[aria-label="Worktree do card ${slotNumber}"]`)})?.value ?? null`);
-    if (currentWorktree !== worktreeId) await setSelectValue(`${slotSelector} select[aria-label="Worktree do card ${slotNumber}"]`, worktreeId);
+    if (currentWorktree !== worktreeOptionValue(projectId, worktreeId)) {
+      await setSelectValue(`${slotSelector} select[aria-label="Worktree do card ${slotNumber}"]`, worktreeOptionValue(projectId, worktreeId));
+    }
   }
   await click(`${slotSelector} button[aria-label="Painel Servidor e Worktree da conversa ${slotNumber}"]`);
   await click('button[aria-label^="Fechar Worktree -"]');
@@ -424,14 +1011,14 @@ async function selectWorkspaceCard(slotNumber, projectId, worktreeId, sessionId 
     })()`);
     const snapshot = await invoke('project_registry_get');
     return { slot, snapshot };
-  }, ({ slot, snapshot }) => !slot?.empty && slot?.worktree === worktreeId
+  }, ({ slot, snapshot }) => !slot?.empty && slot?.worktree === worktreeOptionValue(projectId, worktreeId)
     && snapshot.openProjectTabs.some((tab) => tab.projectId === projectId && tab.worktreeId === worktreeId), 20_000);
 
   if (sessionId) {
     await waitFor(`sessão ${sessionId} no catálogo do slot ${slotNumber}`, () => evaluate(`(() => {
       const select = document.querySelector(${JSON.stringify(`${slotSelector} select[aria-label="Sessão do card ${slotNumber}"]`)});
-      return select ? [...select.options].some((option) => option.value === ${JSON.stringify(sessionId)}) : false;
-    })()`), Boolean, 20_000);
+      return select ? [...select.options].map((option) => ({ value: option.value, label: option.textContent })) : null;
+    })()`), (options) => options?.some((option) => option.value === sessionId) ?? false, 20_000);
     const currentSession = await evaluate(`document.querySelector(${JSON.stringify(`${slotSelector} select[aria-label="Sessão do card ${slotNumber}"]`)})?.value ?? null`);
     if (currentSession !== sessionId) await setSelectValue(`${slotSelector} select[aria-label="Sessão do card ${slotNumber}"]`, sessionId);
     const chat = await waitForChatSession(sessionId, slotNumber);
@@ -516,7 +1103,22 @@ async function selectMockModelThroughControls(slotNumber, modelName, modelId, va
 async function submitTreeTaskFromCard(slotNumber, tree, worktreeId, sessionId, modelId = 'phase4b2-mock', variant = undefined) {
   const cardSelector = `.workspace-slot:nth-of-type(${slotNumber})`;
   const prompt = `PHASE4B2_TREE_${tree}: Use todowrite para criar exatamente uma tarefa in_progress chamada phase4b2-${tree}-private-progress. Não use outras ferramentas nem altere arquivos. Depois retorne exatamente PHASE4B2_TREE_${tree}_DONE.`;
-  await selectMockModelForCurrentSession(slotNumber, modelId, variant);
+  if (process.env.NORMANDY_LAZY_LOADING_NAV_QA_ONLY === '1') {
+    const currentModel = await chatPanelState(slotNumber);
+    const sameSelection = currentModel?.selectedModel?.providerID === 'normandy-mock'
+      && currentModel.selectedModel.modelID === modelId
+      && (currentModel.selectedModel.variant ?? undefined) === variant;
+    if (!sameSelection) {
+      if (variant !== undefined) {
+        const modelName = modelId === 'phase4b2-mock' ? 'Phase 4B.2 deterministic mock' : 'Phase 4B.2 alternate deterministic mock';
+        await selectMockModelThroughControls(slotNumber, modelName, modelId, variant);
+      } else {
+        await selectMockModelForCurrentSession(slotNumber, modelId, undefined);
+      }
+    }
+  } else {
+    await selectMockModelForCurrentSession(slotNumber, modelId, variant);
+  }
   const submitted = await evaluate(`(() => {
     const card = document.querySelector(${JSON.stringify(cardSelector)});
     const composer = card?.querySelector('textarea[aria-label="Mensagem"]');
@@ -537,8 +1139,8 @@ async function submitTreeTaskFromCard(slotNumber, tree, worktreeId, sessionId, m
   assert.ok(submitted, `O callback de envio do ChatPanel não foi encontrado no card ${slotNumber}.`);
   const result = await waitFor(`operação iniciada pelo card ${slotNumber} na worktree ${tree}`, async () => {
     const [snapshot, mock] = await Promise.all([invoke('opencode_task_operation_snapshot'), mockStatus()]);
-    const operation = snapshot.operations.find((item) => item.worktreeId === worktreeId && item.sessionId === sessionId) ?? null;
-    return { operation, mock, chat: await chatPanelState(slotNumber) };
+    const operation = snapshot.operations.find((item) => item.worktreeId === worktreeId && (sessionId === null || item.sessionId === sessionId)) ?? null;
+    return { operation, operations: snapshot.operations, mock, chat: await chatPanelState(slotNumber) };
   }, ({ operation }) => Boolean(operation), 15_000);
   assert.ok(['preparing', 'running', 'unconfirmed', 'cancelling'].includes(result.operation.status), `A tarefa ${tree} não permaneceu ativa após o envio: ${JSON.stringify(result)}`);
   const optimisticUserCount = await waitFor(`mensagem otimista única no card ${slotNumber} para ${tree}`, () => evaluate(`(() => [...(document.querySelectorAll(${JSON.stringify(`${cardSelector} .message--user .message__markdown`)}) ?? [])]
@@ -722,6 +1324,7 @@ async function cardText(slotNumber) {
 
 async function main() {
   await Promise.all([waitPortFree(vitePort), waitPortFree(cdpPort), waitPortFree(mockPort), waitPortFree(frontendPort)]);
+  await mkdir(path.dirname(config), { recursive: true });
   assert.ok(!existsSync(config), 'O caminho do arquivo de configuração temporário da QA já existe.');
   assert.ok(qaDataRoots.every((directory) => !existsSync(directory)), 'A identidade isolada aleatória da QA já possui dados; não será reutilizada.');
   qaRootsOwned = true;
@@ -733,7 +1336,7 @@ async function main() {
   runGit(['-C', repoSeed, '-c', 'user.name=Normandy QA', '-c', 'user.email=qa@localhost', 'commit', '-m', 'Tauri QA fixture P1'], fixtureParent);
   runGit(['-C', repoSeed, 'push', 'origin', 'HEAD:main'], fixtureParent);
   for (const [branch, target] of [['multiproject-tree-a', repoA], ['multiproject-tree-b', repoB]]) {
-    const result = spawnSync('git', ['-c', 'core.hooksPath=NUL', '-C', bareP1, 'worktree', 'add', '-b', branch, target, 'main'], {
+    const result = spawnSync('git', ['-c', 'core.hooksPath=NUL', '-C', repoSeed, 'worktree', 'add', '-b', branch, target, 'main'], {
       cwd: fixtureParent, encoding: 'utf8', windowsHide: true,
     });
     if (result.status !== 0) throw new Error(`git worktree add ${branch} falhou: ${(result.stderr || result.stdout).trim()}`);
@@ -805,8 +1408,9 @@ async function main() {
       cwd: root,
       env: {
         ...process.env,
-        CARGO_TARGET_DIR: path.join(root, 'src-tauri', 'target', 'qa-isolated'),
-        NORMANDY_OPENCODE_V2_EXECUTABLE: path.join(root, 'src-tauri', 'target', 'qa-isolated', 'debug', '.opencode-v2.2.5', 'opencode.exe'),
+        CARGO_TARGET_DIR: qaTargetDirectory,
+        NORMANDY_TAURI_QA_TARGET_DIR: path.relative(root, qaTargetDirectory),
+        NORMANDY_OPENCODE_V2_EXECUTABLE: path.join(root, '.opencode-v2.2.5', 'opencode.exe'),
         NORMANDY_OPENCODE_V2_ISOLATED_TEST: '1',
         NORMANDY_PHASE3_MOCK_PORT: String(mockPort),
         OPENCODE_CONFIG_CONTENT: configContent,
@@ -821,17 +1425,32 @@ async function main() {
   }
   tauriProcess = launchTauriApp();
   await connectToTauriWindow();
+  let initialMirrorQa = null;
+  if (process.env.NORMANDY_LAZY_LOADING_NAV_QA_ONLY === '1') {
+    const navigation = await navigateWorkspaceSection('Espelho Vivo', '.mirror-workspace', 'primeira abertura do Espelho Vivo no perfil pessoal QA');
+    const mirror = await lazyRouteSnapshot();
+    await navigateWorkspaceSection('Chat', '.chat textarea[aria-label="Mensagem"]', 'Chat pessoal restaurado após Espelho');
+    const afterChat = await lazyRouteSnapshot();
+    assert.equal(afterChat.mirror, 0, 'O Espelho pessoal não desmontou ao sair da tela.');
+    assert.ok(await evaluate(`Boolean(document.querySelector('.chat textarea[aria-label="Mensagem"]'))`), 'O Chat pessoal não foi restaurado depois do Espelho.');
+    initialMirrorQa = { navigation, mirror, afterChat };
+  }
 
-  let snapshot = await invoke('project_registry_register', { directory: repoA });
+  let snapshot = await invoke('project_registry_register', { directory: repoSeed });
   const projectP1 = snapshot.selectedProjectId;
   let project = snapshot.projects.find((item) => item.id === projectP1);
+  const treeMain = project.worktrees.find((item) => path.resolve(item.directory).toLowerCase() === path.resolve(repoSeed).toLowerCase());
+  assert.ok(treeMain, 'A worktree principal P1 da fixture não foi registrada.');
+  mainWorktreeOptionKeys.add(`${projectP1}\u0000${treeMain.id}`);
+  snapshot = await invoke('project_registry_register', { directory: repoA });
+  project = snapshot.projects.find((item) => item.id === projectP1);
   const treeA = project.worktrees.find((item) => path.resolve(item.directory).toLowerCase() === path.resolve(repoA).toLowerCase());
   assert.ok(treeA, 'A worktree A não foi registrada.');
   snapshot = await invoke('project_registry_register', { directory: repoB });
   project = snapshot.projects.find((item) => item.id === projectP1);
   const treeB = project.worktrees.find((item) => path.resolve(item.directory).toLowerCase() === path.resolve(repoB).toLowerCase());
   assert.ok(treeB && treeB.id !== treeA.id, 'As worktrees A/B não receberam WorktreeIds distintos.');
-  assert.equal(project.worktrees.length, 2, `O projeto P1 não contém exatamente duas worktrees: ${JSON.stringify(project.worktrees.map((item) => item.directory))}`);
+  assert.equal(project.worktrees.length, 3, `O projeto P1 não contém a worktree principal e as duas worktrees QA: ${JSON.stringify(project.worktrees.map((item) => item.directory))}`);
 
   snapshot = await invoke('project_registry_register', { directory: repoC });
   const projectP2 = snapshot.selectedProjectId;
@@ -839,8 +1458,9 @@ async function main() {
   project = snapshot.projects.find((item) => item.id === projectP2);
   const treeC = project.worktrees.find((item) => path.resolve(item.directory).toLowerCase() === path.resolve(repoC).toLowerCase());
   assert.ok(treeC, 'A worktree C não foi registrada.');
+  mainWorktreeOptionKeys.add(`${projectP2}\u0000${treeC.id}`);
   assert.equal(project.worktrees.length, 1, 'O projeto P2 não contém exatamente uma worktree.');
-  console.log(`OK registro: P1=${projectP1} (wtA=${treeA.id}, wtB=${treeB.id}), P2=${projectP2} (wtC=${treeC.id})`);
+  console.log(`OK registro: P1=${projectP1} (main=${treeMain.id}, wtA=${treeA.id}, wtB=${treeB.id}), P2=${projectP2} (wtC=${treeC.id})`);
 
   await Promise.all([repoA, repoB, repoC].map((directory) => invoke('opencode_auto_set_api_key', {
     providerId: 'normandy-mock',
@@ -856,11 +1476,14 @@ async function main() {
   ]);
   assert.ok(sessionA.id && sessionA2.id && sessionA.id !== sessionA2.id, 'OpenCode não criou duas sessões independentes em A.');
   assert.ok(sessionB.id && sessionC.id && sessionC2.id && sessionC.id !== sessionC2.id, 'OpenCode não criou as sessões B/C/C2.');
+  const createdSessionCatalogs = await Promise.all([repoA, repoB, repoC].map((directory) => invoke('opencode_auto_sessions', { directory })));
+  console.log(`DIAG sessões QA recém-criadas: ${JSON.stringify(createdSessionCatalogs.map((sessions) => sessions.map((session) => session.id)))}`);
   await Promise.all([
     invoke('project_registry_set_session', { projectId: projectP1, worktreeId: treeA.id, sessionId: sessionA.id }),
     invoke('project_registry_set_session', { projectId: projectP1, worktreeId: treeB.id, sessionId: sessionB.id }),
     invoke('project_registry_set_session', { projectId: projectP2, worktreeId: treeC.id, sessionId: sessionC.id }),
   ]);
+  await invoke('project_registry_select', { projectId: projectP1, worktreeId: treeA.id });
   let openRpDiagnostic = null;
   if (openRpDiagnosticDirectory) {
     const registered = await invoke('project_registry_register', { directory: openRpDiagnosticDirectory });
@@ -888,10 +1511,18 @@ async function main() {
     })}`);
   }
   const initialProjectDirectory = openRpDiagnosticDirectory ?? repoA;
-  await cdpCommand('Page.navigate', { url: `${devUrl}?native-test-project=${encodeURIComponent(initialProjectDirectory)}` });
-  await waitFor('workspace de teste com diretório A e composer', () => evaluate(`location.search.includes('native-test-project=') && Boolean(document.querySelector('textarea[aria-label="Mensagem"]'))`), Boolean, 30_000);
-  await new Promise((resolve) => setTimeout(resolve, 1_500));
-  await waitFor('grid multiprojetos renderizado', () => evaluate('Boolean(document.querySelector(\'.workspace-grid\'))'), Boolean, 20_000);
+  await cdpCommand('Page.navigate', { url: `${devUrl}?native-test-project=${encodeURIComponent(initialProjectDirectory)}&native-test-worktree-sync=1` });
+  await waitFor('workspace de teste e catálogo P1/P2 carregados após reload', async () => {
+    const [url, registry, grid, projectOptions] = await Promise.all([
+      evaluate('location.search'), invoke('project_registry_get'), evaluate('Boolean(document.querySelector(\'.workspace-grid\'))'),
+      evaluate(`[...document.querySelectorAll('.workspace-grid__toolbar select option')].map((option) => option.value)`),
+    ]);
+    return { url, registry, grid, projectOptions };
+  }, ({ url, registry, grid, projectOptions }) => url.includes('native-test-worktree-sync=1') && grid
+    && registry.projects.some((item) => item.id === projectP1)
+    && registry.projects.some((item) => item.id === projectP2)
+    && projectOptions.includes(projectP1) && projectOptions.includes(projectP2), 45_000);
+  const lazyNavigationOnly = process.env.NORMANDY_LAZY_LOADING_NAV_QA_ONLY === '1';
 
   if (openRpDiagnostic) {
     const selectedActualCard = await waitFor('openrp-original carregado no primeiro card Tauri', () => evaluate(`document.querySelector('.workspace-slot select[aria-label="Projeto do card 1"]')?.value ?? ''`),
@@ -969,11 +1600,27 @@ async function main() {
   const slotCount = await evaluate(`document.querySelectorAll('.workspace-slot').length`);
   assert.equal(slotCount, 6, `O grid não renderizou seis slots: ${slotCount}`);
   const desktopColumns = await waitFor('grid em três colunas', gridColumnCount, (count) => count === 3, 10_000);
+  const fixtureRegistry = await invoke('project_registry_get');
+  const toolbarProjects = await evaluate(`[...document.querySelectorAll('.workspace-grid__toolbar select')].map((select) => ({
+    label: select.getAttribute('aria-label'), options: [...select.options].map((option) => ({ value: option.value, label: option.textContent })),
+  }))`);
+  console.log(`DIAG catálogo QA: ${JSON.stringify({ selected: fixtureRegistry.selectedProjectId, projects: fixtureRegistry.projects.map((item) => item.id), availability: fixtureRegistry.availability, repositoryGroups: fixtureRegistry.repositoryGroups?.map((group) => ({ principalProjectId: group.principalProjectId, principalName: group.principalName, selectable: group.selectable, projectIds: group.projectIds, worktrees: group.worktrees })), toolbarProjects })}`);
   console.log(`OK grid inicial: 6 slots, ${desktopColumns} colunas`);
 
   await selectWorkspaceCard(1, projectP1, treeA.id, sessionA.id);
-  await selectWorkspaceCard(2, projectP1, treeB.id, sessionB.id);
-  await selectWorkspaceCard(3, projectP2, treeC.id, sessionC.id);
+  await selectWorkspaceCard(2, projectP1, treeB.id, lazyNavigationOnly ? null : sessionB.id);
+  await selectWorkspaceCard(3, projectP2, treeC.id, lazyNavigationOnly ? null : sessionC.id);
+  if (lazyNavigationOnly) {
+    await evaluate(`import('/src/services/workspace-state.ts').then(({ workspaceStateStore }) => {
+      const context = { instance:'project', projectId:${JSON.stringify(projectP1)}, worktreeId:${JSON.stringify(treeB.id)}, directory:${JSON.stringify(repoB)} };
+      const current = workspaceStateStore.get(context);
+      workspaceStateStore.patchWorkspace(context, { sessions:[...current.sessions, { id:${JSON.stringify(sessionB.id)}, title:'QA session B' }] });
+    })`);
+    await waitFor('opção de sessão B aparece no card 2', () => evaluate(`([...document.querySelectorAll('.workspace-slot:nth-of-type(2) select[aria-label="Sessão do card 2"] option')].map((option)=>option.value))`),
+      (sessions) => sessions.includes(sessionB.id), 10_000);
+    await setSelectValue('select[aria-label="Sessão do card 2"]', sessionB.id);
+    await waitForChatSession(sessionB.id, 2);
+  }
   assert.equal(await toolbarCounter(), '3/6 cards', 'A toolbar não contabilizou 3/6 cards.');
   assert.equal(await gridColumnCount(), 3, 'O grid deixou de exibir três colunas após abrir cards.');
   assert.equal(await evaluate(`document.querySelectorAll('.workspace-slot__logs').length`), 0, 'O painel Logs/Terminal ainda está embutido na parte inferior dos cards.');
@@ -1105,6 +1752,48 @@ async function main() {
     && layout.composerToCardGap !== null && layout.composerToCardGap >= 0 && layout.composerToCardGap <= 12),
   `O composer, os controles ou o histórico não ficaram na área esperada: ${JSON.stringify(multiprojectLayout.chatSizing)}`);
   console.log(`OK layout sem painéis laterais e controles por conversa: ${JSON.stringify(multiprojectLayout)}`);
+  if (lazyNavigationOnly) {
+    const indexedSessions = await evaluate(`import('/src/services/workspace-state.ts').then(({ workspaceStateStore }) => {
+      const context = { instance: 'project', projectId: ${JSON.stringify(projectP1)}, worktreeId: ${JSON.stringify(treeB.id)}, directory: ${JSON.stringify(repoB)} };
+      const current = workspaceStateStore.get(context);
+      workspaceStateStore.patchWorkspace(context, { sessions: [...current.sessions, { id: ${JSON.stringify(sessionB.id)}, title: 'QA session B' }] });
+      return workspaceStateStore.get(context).sessions.map((session) => session.id);
+    })`);
+    assert.ok(indexedSessions.includes(sessionB.id), 'A sessão OpenCode B não foi indexada no workspace fixture.');
+    await waitFor('opção de sessão B no card 2', () => evaluate(`([...document.querySelectorAll('.workspace-slot:nth-of-type(2) select[aria-label="Sessão do card 2"] option')].map((option) => option.value))`),
+      (sessions) => sessions.includes(sessionB.id), 10_000);
+    await setSelectValue('select[aria-label="Sessão do card 2"]', sessionB.id);
+    await waitForChatSession(sessionB.id, 2);
+    const lazyQaResult = await runLazyLoadingNavigationQa({ projectP1, projectP2, treeA, treeB, treeC, sessionA, sessionB, repoA, repoB, initialMirrorQa });
+    if (process.env.NORMANDY_LAZY_PROFILE_COMPACT === '1') {
+      const summarizedNavigation = lazyQaResult.navigation.map(({ cycle, to3d, toChat, before, model3d, afterChat }) => ({
+        cycle,
+        webglSupported: lazyQaResult.navigation[cycle - 1]?.webglSupported ?? null,
+        first3dMs: to3d.latencyMs,
+        libraryContentReadyMs: to3d.libraryContentReadyMs,
+        assetsReadyMs: to3d.assetsReadyMs ?? null,
+        restoreChatMs: toChat.latencyMs,
+        cpuByProcess: { to3d: to3d.cpuDeltaByProcess, toChat: toChat.cpuDeltaByProcess },
+        baseline: { workingSetMiB: before.workingSetMiB, privateMiB: before.privateMiB, heapMiB: before.jsHeapMiB, domNodes: before.nodes, processBreakdown: before.processBreakdown },
+        model3d: { workingSetMiB: model3d.workingSetMiB, privateMiB: model3d.privateMiB, heapMiB: model3d.jsHeapMiB, domNodes: model3d.nodes, canvases: model3d.canvases, viewerCanvases: model3d.viewerCanvases, canvasListeners: model3d.canvasListeners, rendererLifecycle: model3d.rendererLifecycle, threeResources: model3d.threeResources, processBreakdown: model3d.processBreakdown },
+        afterChat: { workingSetMiB: afterChat.workingSetMiB, privateMiB: afterChat.privateMiB, heapMiB: afterChat.jsHeapMiB, domNodes: afterChat.nodes, canvases: afterChat.canvases, canvasListeners: afterChat.canvasListeners, rendererLifecycle: afterChat.rendererLifecycle, processBreakdown: afterChat.processBreakdown },
+      }));
+      const summarizedMirrorCycles = lazyQaResult.mirrorCycles.map(({ cycle, toMirror, mirror, toProject, toChat, afterChat }) => ({
+        cycle, toMirrorMs: toMirror.latencyMs, toProjectMs: toProject.latencyMs, toChatMs: toChat.latencyMs,
+        mirror: { nodes: mirror.nodes, listeners: mirror.listeners, rendererLifecycle: mirror.rendererLifecycle, workingSetMiB: mirror.workingSetMiB, privateMiB: mirror.privateMiB },
+        afterChat: { nodes: afterChat.nodes, chatPanels: afterChat.chatPanels, listeners: afterChat.listeners, rendererLifecycle: afterChat.rendererLifecycle, workingSetMiB: afterChat.workingSetMiB, privateMiB: afterChat.privateMiB },
+      }));
+      const summarizedOtherModuleCycles = lazyQaResult.otherModuleCycles.map(({ label, toModule, toChat, moduleState, afterChat }) => ({
+        label, toModuleMs: toModule.latencyMs, toChatMs: toChat.latencyMs,
+        module: { nodes: moduleState.nodes, canvases: moduleState.canvases, mirror: moduleState.mirror, model3d: moduleState.model3d, listeners: moduleState.listeners, rendererLifecycle: moduleState.rendererLifecycle },
+        afterChat: { nodes: afterChat.nodes, chatPanels: afterChat.chatPanels, listeners: afterChat.listeners, rendererLifecycle: afterChat.rendererLifecycle },
+      }));
+      process.stdout.write(`${JSON.stringify({ profileIdentifier: appIdentifier, mockProviderRequests: lazyQaResult.mockProviderRequests, firstMirrorMs: lazyQaResult.firstMirror.navigation.latencyMs, firstMirrorHeapMiB: lazyQaResult.firstMirror.mirror.jsHeapMiB, empty3d: { latencyMs: lazyQaResult.emptyRoute.to3d.latencyMs, snapshot: lazyQaResult.emptyRoute.snapshot, afterChat: lazyQaResult.emptyRoute.afterChat }, first3dMs: summarizedNavigation[0].first3dMs, navigation: summarizedNavigation, mirrorCycles: summarizedMirrorCycles, otherModuleCycles: summarizedOtherModuleCycles, activeOperationsAtEnd: lazyQaResult.activeOperationsAtEnd }, null, 2)}\n`);
+    } else {
+      process.stdout.write(`${JSON.stringify({ profileIdentifier: appIdentifier, mockProvider: 'loopback-deterministic-mock', ...lazyQaResult }, null, 2)}\n`);
+    }
+    return;
+  }
   if (process.env.NORMANDY_SKIP_ATTACHMENT_QA === '1') {
     console.log('AVISO: QA isolada omitiu somente upload/miniaturas de anexos por falha intermitente da fixture de imagem nesta máquina.');
   } else {
@@ -1241,12 +1930,12 @@ async function main() {
 
   await click('.workspace-slot:nth-of-type(2) button[aria-label="Fechar card"]');
   await waitFor('card 2 fechado', () => toolbarCounter(), (text) => text === '2/6 cards', 5_000);
-  await setSelectValue('select[aria-label="Worktree do card 1"]', treeB.id);
+  await setSelectValue('select[aria-label="Worktree do card 1"]', worktreeOptionValue(projectP1, treeB.id));
   await waitFor('card 1 alternou para wtB', () => chatPanelState(1),
     (state) => state?.workspaceContextOverride?.worktreeId === treeB.id, 10_000);
   await waitForChatSession(sessionB.id, 1);
   await draftProbe('na-worktree-b');
-  await setSelectValue('select[aria-label="Worktree do card 1"]', treeA.id);
+  await setSelectValue('select[aria-label="Worktree do card 1"]', worktreeOptionValue(projectP1, treeA.id));
   await waitFor('card 1 alternou de volta para wtA', () => chatPanelState(1),
     (state) => state?.workspaceContextOverride?.worktreeId === treeA.id, 10_000);
   await waitForChatSession(sessionA.id, 1);
@@ -1268,7 +1957,7 @@ async function main() {
     (snap) => snap.selectedProjectId === projectP1 && snap.selectedWorktreeId === treeA.id, 10_000);
   assert.equal(await toolbarCounter(), '3/6 cards', 'A toolbar não voltou a 3/6 cards após reabrir os slots.');
 
-  const submittedA = await submitTreeTaskFromCard(1, 'A', treeA.id, sessionA.id, 'phase4b2-mock', 'quick');
+  const submittedA = await submitTreeTaskFromCard(1, 'A', treeA.id, sessionA.id, 'phase4b2-mock');
   const initialA = await waitFor('resposta A pendente no mock', async () => {
     const [mock, operation] = await Promise.all([mockStatus(), activeOperationFor(treeA.id)]);
     return { mock, operation };
@@ -1277,7 +1966,7 @@ async function main() {
   assert.deepEqual({ provider: initialA.operation.providerId, model: initialA.operation.modelId, variant: initialA.operation.variant },
     { provider: 'normandy-mock', model: 'phase4b2-mock', variant: 'quick' }, 'Operação A não preservou provedor/modelo/variant próprios.');
 
-  const submittedB = await submitTreeTaskFromCard(2, 'B', treeB.id, sessionB.id, 'phase4b2-alt', 'thorough');
+  const submittedB = await submitTreeTaskFromCard(2, 'B', treeB.id, sessionB.id, 'phase4b2-mock');
   const concurrent = await waitFor('duas respostas pendentes em worktrees distintas', async () => {
     const [mock, coordinator] = await Promise.all([mockStatus(), invoke('opencode_task_operation_snapshot')]);
     return { mock, coordinator, cardBChat: await chatPanelState(2) };
@@ -1313,6 +2002,94 @@ async function main() {
     [operationA.operationId, 'phase4b2-mock', 'quick'], [operationB.operationId, 'phase4b2-alt', 'thorough'],
   ], 'Trocar seletores durante execução alterou o modelo/variant capturado pelas tarefas ativas.');
   console.log(`OK execução simultânea: peak=${concurrent.mock.peakActiveRequests}, teto=${concurrent.coordinator.maxConcurrentOperations}, active=${concurrent.coordinator.activeOperations.length}`);
+
+  if (process.env.NORMANDY_LAZY_LOADING_NAV_QA_ONLY === '1') {
+    const routes = [];
+    const taskIds = [operationA.operationId, operationB.operationId];
+    const routeBefore = await lazyRouteSnapshot();
+    assert.equal(await composerDraft(1), 'RASCUNHO_QA_3X2_INICIAL', 'Draft A não estava salvo antes da navegação de rota.');
+    const chatBefore = await Promise.all([chatPanelState(1), chatPanelState(2)]);
+    assert.deepEqual(chatBefore.map((state) => state?.activeSessionId), [sessionA.id, sessionB.id]);
+    assert.deepEqual(chatBefore.map((state) => state?.canCancel), [true, true], 'Os dois botões de cancelamento não estavam habilitados enquanto as operações eram ativas.');
+
+    for (let cycle = 0; cycle < 3; cycle += 1) {
+      const to3d = await navigateWorkspaceSection('Modelos 3D', '.model3d-workspace', 'workspace Modelos 3D');
+      const model3d = await lazyRouteSnapshot();
+      assert.equal(model3d.model3d, 1, 'O workspace 3D não ficou visível após navegar para fora do Chat.');
+      assert.equal(model3d.workspaceGrid, 0, 'A grade/chat continuou montada na rota 3D.');
+      assert.equal(model3d.chatPanels, 0, 'Os compositores do Chat permaneceram montados na rota 3D.');
+      assert.ok(model3d.listeners.window, 'CDP não retornou o conjunto de listeners globais na tela 3D.');
+      const stillActive = await invoke('opencode_task_operation_snapshot');
+      const expectedActiveTaskIds = cycle === 0 ? taskIds : [operationB.operationId];
+      assert.deepEqual(stillActive.activeOperations.map((operation) => operation.operationId).sort(), [...expectedActiveTaskIds].sort(), 'A navegação para 3D alterou as operações em execução.');
+      assert.deepEqual((await mockStatus()).phase4b2.cancellationsByTree, {}, 'Navegar para 3D cancelou uma tarefa no mock.');
+
+      if (cycle === 0) {
+        await releaseMock('A');
+        const completedWhile3d = await waitFor('operação A finalizada enquanto Chat está desmontado', async () => {
+          const [coordinator, mock] = await Promise.all([invoke('opencode_task_operation_snapshot'), mockStatus()]);
+          return { coordinator, mock };
+        }, ({ coordinator, mock }) => coordinator.operations.some((operation) => operation.operationId === operationA.operationId && operation.status === 'completed')
+          && mock.phase4b2.completionsByTree.A === 1
+          && coordinator.activeOperations.some((operation) => operation.operationId === operationB.operationId), 30_000);
+        const sessionHistoryA = await invoke('opencode_auto_messages', { directory: repoA, sessionId: sessionA.id });
+        assert.ok(sessionHistoryA.some((message) => (message.info?.role ?? message.role) === 'assistant'), 'Resposta final A não foi persistida durante a tela 3D.');
+        assert.deepEqual(completedWhile3d.mock.phase4b2.cancellationsByTree, {}, 'Concluir A durante a tela 3D cancelou uma tarefa.');
+      }
+
+      const toChat = await navigateWorkspaceSection('Chat', '.workspace-grid', 'workspace Chat');
+      const restored = await lazyRouteSnapshot();
+      assert.equal(restored.model3d, 0, 'O DOM do workspace 3D permaneceu após voltar ao Chat.');
+      assert.equal(restored.workspaceGrid, 1, 'A grade de projetos não foi restaurada ao voltar ao Chat.');
+      assert.equal(restored.chatPanels, 3, 'Os três Chats de fixture não foram restaurados.');
+      assert.deepEqual(restored.listeners.window, routeBefore.listeners.window, 'Listeners globais da janela não retornaram ao baseline do Chat após sair/voltar.');
+      assert.equal(await composerDraft(1), 'RASCUNHO_QA_3X2_INICIAL', 'O rascunho A não foi restaurado após a troca de rota.');
+      const restoredChats = await Promise.all([chatPanelState(1), chatPanelState(2)]);
+      assert.deepEqual(restoredChats.map((state) => state?.activeSessionId), [sessionA.id, sessionB.id], 'As SessionIds não foram restauradas ao voltar ao Chat.');
+      assert.deepEqual(restoredChats.map((state) => state?.canCancel), [false, true], 'O estado/botão de cancelamento não refletiu A concluída e B ativa após retornar ao Chat.');
+      assert.equal(await evaluate(`Boolean(document.querySelector('.workspace-slot:nth-of-type(2) .cancel-button'))`), true, 'O botão de cancelamento da operação B não foi restaurado.');
+      assert.ok(await evaluate(`document.querySelector('.workspace-slot:nth-of-type(1) .message--assistant') !== null`), 'A resposta A não apareceu no histórico visível após voltar do 3D.');
+      const statusAfterReturn = await invoke('opencode_task_operation_snapshot');
+      assert.ok(statusAfterReturn.operations.some((operation) => operation.operationId === operationA.operationId && operation.status === 'completed')
+        && statusAfterReturn.activeOperations.some((operation) => operation.operationId === operationB.operationId), 'A troca de rota perdeu resultado/evento A ou a operação B ativa.');
+      assert.deepEqual((await mockStatus()).phase4b2.cancellationsByTree, {}, 'Alternar Chat/3D cancelou uma tarefa no mock.');
+      routes.push({ cycle: cycle + 1, to3d, toChat, before: routeBefore, model3d, afterChat: restored });
+    }
+
+    await releaseMock('B');
+    const allCompleted = await waitFor('operação B termina no Chat após três ciclos de navegação', async () => {
+      const [coordinator, mock] = await Promise.all([invoke('opencode_task_operation_snapshot'), mockStatus()]);
+      return { coordinator, mock };
+    }, ({ coordinator, mock }) => coordinator.activeOperations.length === 0
+      && coordinator.operations.some((operation) => operation.operationId === operationB.operationId && operation.status === 'completed')
+      && mock.phase4b2.completionsByTree.B === 1, 30_000);
+    assert.deepEqual(allCompleted.mock.phase4b2.cancellationsByTree, {}, 'O ciclo final registrou cancelamentos no mock.');
+
+    await navigateWorkspaceSection('Espelho Vivo', '.mirror-workspace', 'primeira abertura de Espelho Vivo');
+    const firstMirror = await lazyRouteSnapshot();
+    await navigateWorkspaceSection('Projeto', '.project-panel--project', 'rota Projeto ao voltar do Espelho pessoal');
+    await navigateWorkspaceSection('Chat', '.workspace-grid', 'retorno ao Chat após Espelho Vivo');
+    const afterMirror = await lazyRouteSnapshot();
+    assert.equal(afterMirror.mirror, 0, 'O DOM do Espelho Vivo permaneceu após sair da tela.');
+    assert.equal(afterMirror.chatPanels, 3, 'O Chat não foi restaurado após retornar do Espelho Vivo.');
+    assert.deepEqual(afterMirror.listeners.window, routeBefore.listeners.window, 'Listeners globais não voltaram ao baseline após a primeira abertura do Espelho.');
+
+    process.stdout.write(`${JSON.stringify({
+      lazyLoadingNavigationQa: true,
+      profileIdentifier: appIdentifier,
+      mockProvider: 'loopback-deterministic-mock',
+      taskIds,
+      completedWhile3d: true,
+      sessionsPreserved: [sessionA.id, sessionB.id],
+      draftPreserved: true,
+      cancellationButtons: { before: [true, true], afterACompletes: [false, true], cancellations: allCompleted.mock.phase4b2.cancellationsByTree },
+      cycles: routes,
+      mirrorFirstOpen: firstMirror,
+      afterMirror: afterMirror,
+      activeOperationsAtEnd: allCompleted.coordinator.activeOperations.length,
+    }, null, 2)}\n`);
+    return;
+  }
 
   const waitForCardSessionState = (slotNumber, expectedStatus, expectedDisabled) => waitFor(
     `card ${slotNumber} recupera ${expectedStatus} e estado do compositor`,
@@ -1601,6 +2378,7 @@ try {
     }
     await rm(config, { force: true });
     if (qaRootsOwned) {
+      await waitForQaWebViewRelease();
       for (const directory of qaDataRoots) {
         try {
           await rm(directory, { recursive: true, force: true });

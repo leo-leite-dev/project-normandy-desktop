@@ -1,5 +1,5 @@
 // @vitest-environment jsdom
-import { cleanup, fireEvent, render, screen } from '@testing-library/react';
+import { cleanup, fireEvent, render, screen, waitFor } from '@testing-library/react';
 import { afterEach, beforeAll, beforeEach, describe, expect, it, vi } from 'vitest';
 
 const { openUrlMock, writeTextMock, isTauriMock, invokeMock } = vi.hoisted(() => ({
@@ -12,8 +12,12 @@ const { openUrlMock, writeTextMock, isTauriMock, invokeMock } = vi.hoisted(() =>
 vi.mock('@tauri-apps/api/core', () => ({ isTauri: isTauriMock, invoke: invokeMock }));
 vi.mock('@tauri-apps/plugin-opener', () => ({ openUrl: openUrlMock }));
 vi.mock('@tauri-apps/plugin-clipboard-manager', () => ({ writeText: writeTextMock }));
+vi.mock('./Model3DWorkspace', () => ({
+  Model3DWorkspace: ({ projectDirectory }: { projectDirectory: string }) => <section aria-label="Estúdio 3D">{projectDirectory}</section>,
+}));
 
 import { ChatPanel } from './ChatPanel';
+import { WorkspaceSectionContext } from './WorkspaceSectionContext';
 import type { Provider } from '../services/opencode';
 
 const providers: Provider[] = [{
@@ -112,5 +116,60 @@ describe('controles do compositor no ChatPanel', () => {
     render(<ChatPanel {...baseProps} />);
 
     expect(screen.queryByRole('button', { name: 'Abrir Logs / Terminal' })).toBeNull();
+  });
+
+  it('suspende o compositor fora do Chat sem cancelar a operação e o restaura ao retornar', () => {
+    const context = {
+      section: 'project' as const,
+      mirror: null,
+      portraitUrl: null,
+      mirrorLoading: false,
+      mirrorError: null,
+      personalConnection: 'disconnected' as const,
+      navigate: vi.fn(),
+      refreshMirror: vi.fn(),
+      openMirrorControls: vi.fn(),
+    };
+    const props = { ...baseProps, sending: true, canCancel: true, activeSessionId: 'session-1' };
+    const view = render(<WorkspaceSectionContext.Provider value={context}><ChatPanel {...props} /></WorkspaceSectionContext.Provider>);
+
+    expect(screen.queryByRole('textbox', { name: 'Mensagem' })).toBeNull();
+    expect(baseProps.onCancel).not.toHaveBeenCalled();
+
+    view.rerender(<WorkspaceSectionContext.Provider value={{ ...context, section: 'chat' }}><ChatPanel {...props} /></WorkspaceSectionContext.Provider>);
+
+    expect(screen.getByRole('textbox', { name: 'Mensagem' })).toBeTruthy();
+    expect(screen.getByRole('button', { name: 'Cancelar execução' })).toBeTruthy();
+    expect(baseProps.onCancel).not.toHaveBeenCalled();
+  });
+
+  it('preserva draft, SessionId e cancelamento ao alternar Chat → Modelos 3D → Chat', async () => {
+    const workspaceContext = { instance: 'project' as const, projectId: 'project-lazy', worktreeId: 'worktree-lazy', directory: 'C:/qa-lazy-loading' };
+    const context = {
+      section: 'chat' as const,
+      workspaceContext,
+      mirror: null,
+      portraitUrl: null,
+      mirrorLoading: false,
+      mirrorError: null,
+      personalConnection: 'disconnected' as const,
+      navigate: vi.fn(),
+      refreshMirror: vi.fn(),
+      openMirrorControls: vi.fn(),
+    };
+    const onCancel = vi.fn().mockResolvedValue(undefined);
+    const props = { ...baseProps, sending: true, canCancel: true, activeSessionId: 'ses-lazy-loading', draftStoreSessionKey: 'qa-lazy-draft', onCancel };
+    const view = render(<WorkspaceSectionContext.Provider value={context}><ChatPanel {...props} /></WorkspaceSectionContext.Provider>);
+    fireEvent.change(screen.getByRole('textbox', { name: 'Mensagem' }), { target: { value: 'RASCUNHO_LAZY_3D' } });
+
+    view.rerender(<WorkspaceSectionContext.Provider value={{ ...context, section: 'models3d' }}><ChatPanel {...props} /></WorkspaceSectionContext.Provider>);
+    expect(await screen.findByRole('region', { name: 'Estúdio 3D' })).toBeTruthy();
+    expect(screen.queryByRole('textbox', { name: 'Mensagem' })).toBeNull();
+    expect(onCancel).not.toHaveBeenCalled();
+
+    view.rerender(<WorkspaceSectionContext.Provider value={context}><ChatPanel {...props} /></WorkspaceSectionContext.Provider>);
+    await waitFor(() => expect((screen.getByRole('textbox', { name: 'Mensagem' }) as HTMLTextAreaElement).value).toBe('RASCUNHO_LAZY_3D'));
+    expect(screen.getByRole('button', { name: 'Cancelar execução' })).toBeTruthy();
+    expect(onCancel).not.toHaveBeenCalled();
   });
 });
