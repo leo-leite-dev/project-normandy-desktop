@@ -1,0 +1,215 @@
+{
+  "schemaVersion": 1,
+  "status": "offline-control-roundtrip-passed; runtime-visual-validation-not-run",
+  "checkpoint": "9f0dcf2",
+  "runId": "control-002",
+  "pipeline": "original R3D -> Three.js BufferGeometry -> GLBExporter binary GLB -> GLTFLoader -> R3D serializer",
+  "threeVersion": "0.180.0",
+  "tolerance": 0.000001,
+  "representationNotes": [
+    "GLB stores position, normal, UV0, indices, one primitive/material group, and identity node transform.",
+    "R3D header flags and mathId are explicit target adapter fields; the GLB does not encode Motor Rock mathId/version semantics."
+  ],
+  "originalReader": {
+    "executable": "C:\\Users\\Sille\\Desktop\\Projetos\\normandy-desktop-3d\\references\\motor-rock\\staging\\p3b-run-001\\reader-harness\\r3d-reader-harness.exe",
+    "executableSha256": "64a59c483d2546c15cb0a229f806ed795a0e02db18c5b59da86275f87d78c4a1",
+    "cppSourceSha256": "c14ca1e27828dbd65f8ab471cd112eaedb875d0d5b374bc3dc75c2bc7ba177f8",
+    "cppHeaderSha256": "665c79f2909d04c68303f517f0f30058d5ac8300d55aa45028888d9f071b6bc5",
+    "method": "existing harness invokes original R3DMeshFile::LoadFromStream with the isolated P3B MeshData shim; no full engine linked"
+  },
+  "outputs": [
+    {
+      "file": "marauder.r3d",
+      "source": {
+        "path": "D:\\Projetos\\Games\\Motor-Rock\\downloads\\Motor-Rock-Assets\\SourceDir\\program files\\Motor Rock\\Data\\Car\\marauder.r3d",
+        "bytes": 267686,
+        "sha256": "a1f3648c2c8c2595e394df58770c42f35a04b97c5d003cda093849f25d052708"
+      },
+      "intermediateGlb": {
+        "file": "marauder.control.glb",
+        "bytes": 241712,
+        "sha256": "d971b72b689af1e49e082f9d676b0ea0bb2fcedbe29594250c41a019e817e932",
+        "meshCount": 1,
+        "primitiveCount": 1
+      },
+      "output": {
+        "file": "marauder.r3d",
+        "bytes": 267686,
+        "sha256": "a1f3648c2c8c2595e394df58770c42f35a04b97c5d003cda093849f25d052708"
+      },
+      "header": {
+        "version": 0,
+        "leftCoordSys": false,
+        "storedTexCoord": true
+      },
+      "counts": {
+        "vertices": 6652,
+        "faces": 4566
+      },
+      "groups": [
+        [
+          1,
+          0,
+          4566
+        ]
+      ],
+      "bounds": [
+        [
+          -1.5588129758834839,
+          2.0637969970703125
+        ],
+        [
+          -0.7819685339927673,
+          0.8363994359970093
+        ],
+        [
+          -0.5994224548339844,
+          0.9121359586715698
+        ]
+      ],
+      "uv0Bounds": [
+        [
+          0.007010468281805515,
+          0.9986783862113953
+        ],
+        [
+          0.0013724565505981445,
+          0.9966945052146912
+        ]
+      ],
+      "validations": {
+        "glbAttributesMaxAbsError": 0,
+        "serializedAttributesMaxAbsError": 0,
+        "cppReaderAttributesMaxAbsError": 0,
+        "boundsMaxAbsError": 0,
+        "uvBoundsMaxAbsError": 0,
+        "indicesAndWindingExact": true,
+        "originalCppReaderAcceptedAndReachedEof": true,
+        "tolerance": 0.000001
+      }
+    },
+    {
+      "file": "marauderWheel.r3d",
+      "source": {
+        "path": "D:\\Projetos\\Games\\Motor-Rock\\downloads\\Motor-Rock-Assets\\SourceDir\\program files\\Motor Rock\\Data\\Car\\marauderWheel.r3d",
+        "bytes": 54686,
+        "sha256": "916b239a07f6e6ee031ebcb697f0d676a37e6a38dbc9219a0e31ec76500471c9"
+      },
+      "intermediateGlb": {
+        "file": "marauderWheel.control.glb",
+        "bytes": 51400,
+        "sha256": "86af7042259606b4d8867072c462952083173fb3ad52f553e0012a3cead70914",
+        "meshCount": 1,
+        "primitiveCount": 1
+      },
+      "output": {
+        "file": "marauderWheel.r3d",
+        "bytes": 54686,
+        "sha256": "916b239a07f6e6ee031ebcb697f0d676a37e6a38dbc9219a0e31ec76500471c9"
+      },
+      "header": {
+        "version": 0,
+        "leftCoordSys": false,
+        "storedTexCoord": true
+      },
+      "counts": {
+        "vertices": 1414,
+        "faces": 784
+      },
+      "groups": [
+        [
+          1,
+          0,
+          784
+        ]
+      ],
+      "bounds": [
+        [
+          -0.44909289479255676,
+          0.450065016746521
+        ],
+        [
+          -0.27559685707092285,
+          0.27482521533966064
+        ],
+        [
+          -0.44964927434921265,
+          0.4496491551399231
+        ]
+      ],
+      "uv0Bounds": [
+        [
+          0.32985103130340576,
+          0.9975782632827759
+        ],
+        [
+          0.7112457752227783,
+          0.9950495958328247
+        ]
+      ],
+      "validations": {
+        "glbAttributesMaxAbsError": 0,
+        "serializedAttributesMaxAbsError": 0,
+        "cppReaderAttributesMaxAbsError": 0,
+        "boundsMaxAbsError": 0,
+        "uvBoundsMaxAbsError": 0,
+        "indicesAndWindingExact": true,
+        "originalCppReaderAcceptedAndReachedEof": true,
+        "tolerance": 0.000001
+      }
+    }
+  ],
+  "preservedInputs": {
+    "Data/Car/marauder.dds": {
+      "bytes": 1398256,
+      "sha256": "9e6bb9c0c0829a02fc1cd3d18c43188944cc10555fb813c3c9b5c19d85837253",
+      "baselineUnchanged": true
+    },
+    "Data/Car/marauderWheel.txt": {
+      "bytes": 74,
+      "sha256": "f0dcd12f14a8d893e14e35e9bb2f5b899a3d252db4cdf144c05029456c24ec6d",
+      "baselineUnchanged": true
+    },
+    "Data/Car/marauder.txt": {
+      "bytes": 78,
+      "sha256": "88c8a80e464a695215ccc233e0cf5e143c047b75834ae1d89fe69055adafb8a8",
+      "baselineUnchanged": true
+    },
+    "Data/Car/marauderCrush.r3d": {
+      "bytes": 77638,
+      "sha256": "be2abdc9f0efdb96e167dadca4a4fe1ceba5250b6eea69549d241a49fe9e049f",
+      "baselineUnchanged": true
+    },
+    "Data/Car/marauderCrush.dds": {
+      "bytes": 174904,
+      "sha256": "bb83fa915731eff3f464a64d495e4929d79ab0d760c45f61e918312cf49a9577",
+      "baselineUnchanged": true
+    },
+    "db.xml": {
+      "bytes": 1020889,
+      "sha256": "43350ce9bcdffdd06e64cc5102a46b0ca5429e476111610b1110e23029e9db75",
+      "baselineUnchanged": true
+    },
+    "game.xml": {
+      "bytes": 38892,
+      "sha256": "b8a4d5d8918240ec507bfbcd1fc180b0ba329eb9caf0f82ca2e377c402164c52",
+      "baselineUnchanged": true
+    },
+    "race.xml": {
+      "bytes": 64,
+      "sha256": "8b9036f043b2b6201e1224f31c18104a177405714b01aeef8596f92144c6f4ba",
+      "baselineUnchanged": true
+    },
+    "garage.xml": {
+      "bytes": 161530,
+      "sha256": "8bdb09fb233f3a1cd792d6dc33dc7f26ced5273b57e7c627718182da32766f02",
+      "baselineUnchanged": true
+    }
+  },
+  "losses": [
+    "The R3D format contains no texture path or PBR material; GLB used a neutral untextured material and the original external DDS/library binding remains outside the conversion.",
+    "No axis, handedness, unit, UV-origin, scale, pivot, or component transform conversion was applied; identity coordinates were preserved for this control only.",
+    "R3D version and leftCoordSys semantics are not validated by the original reader or GLB pipeline.",
+    "The report validates serialization and parser compatibility, not Motor Rock loader, renderer, visual appearance, runtime build provenance, physics, or gameplay."
+  ]
+}
