@@ -37,6 +37,7 @@ describe('preview web sem runtime Tauri', () => {
   it('mostra prévia sem IPC nativo e mantém projeto/sessões indisponíveis', async () => {
     const user = userEvent.setup();
     render(<App />);
+    await screen.findByText(/Prévia web: integração OpenCode/);
     const shell = document.querySelector('.desktop-shell');
     expect(shell?.classList.contains('desktop-shell--chat')).toBe(true);
     expect(shell?.classList.contains('desktop-shell--personal')).toBe(true);
@@ -44,7 +45,6 @@ describe('preview web sem runtime Tauri', () => {
     expect(shell?.querySelector('.conversation-column')).toBeTruthy();
     expect(shell?.querySelector('.context-column')).toBeTruthy();
     expect(screen.getByRole('button', { name: /Prévia web/ })).toBeTruthy();
-    expect(await screen.findByText(/Prévia web: integração OpenCode/)).toBeTruthy();
     await user.click(screen.getByRole('button', { name: 'Projeto' }));
     expect(shell?.classList.contains('desktop-shell--project')).toBe(true);
     expect(shell?.classList.contains('desktop-shell--personal')).toBe(false);
@@ -61,8 +61,8 @@ describe('preview web sem runtime Tauri', () => {
     const user = userEvent.setup();
     render(<App />);
 
+    expect(await screen.findByText(/MENSAGEM FICTÍCIA DE TESTE VISUAL/)).toBeTruthy();
     expect(screen.getByText(/PRÉVIA ISOLADA: mensagem fictícia/)).toBeTruthy();
-    expect(screen.getByText(/MENSAGEM FICTÍCIA DE TESTE VISUAL/)).toBeTruthy();
     expect(screen.getByRole('dialog', { name: 'Denunciar resposta de IA' })).toBeTruthy();
     expect(screen.getByText(/TESTE VISUAL — mensagem fictícia/)).toBeTruthy();
     await user.type(screen.getByLabelText('Descreva o problema'), 'Problema visual de teste.');

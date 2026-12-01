@@ -14,6 +14,7 @@ import { TaskProgressPanel } from './components/TaskProgressPanel';
 import { SessionStatusPanel } from './components/SessionStatusPanel';
 import { VisualPreviewPanel } from './components/VisualPreviewPanel';
 import { MainNavigation, type WorkspaceSection } from './components/MainNavigation';
+import { readStartupView, writeStartupView } from './services/startup-view';
 import { ExecutionPresentationContext, TaskOperationNavigationContext, WorkspaceSectionContext } from './components/WorkspaceSectionContext';
 import { ACTIVITY_STREAM_RECONNECT_EVENT, modelSelectionFromHistory, openCode, personalProvidersWithConfiguredModels, type ActivityStreamReconnectRequest } from './services/opencode';
 import type { ActivityDismissal, ChatAttachment, ChatMessage, ChatWorkMode, ConnectionState, InstructionContextStatus, LocalMirrorGeneratorStatus, LocalMirrorVisionRunResult, LocalMirrorVisionStatus, ManualTaskCompletion, MirrorImageGeneratorCatalog, OpenCodeHealth, OpenCodeRuntimeEvent, OpenCodeSession, OpenCodeSessionDisplayState, PersonalProviderCatalogState, ProjectPreviewImage, ProjectVisualAnalysis, ProjectVisualAssetSelection, SessionActivity, SessionExecutionStatus, StructuredPlanningSettings, TaskChangeRecord, TaskConclusion, TaskProgressSnapshot, VisualPreviewConversation, VisualPreviewRecord } from './types';
@@ -316,6 +317,7 @@ function mobileSnapshotMatchesTarget(snapshot: MobileBridgeContextSnapshot, targ
 }
 
 function App() {
+  const [startupView] = useState(() => readStartupView());
   const nativeTestProject = import.meta.env.DEV
     ? new URLSearchParams(window.location.search).get('native-test-project')?.trim()
     : undefined;
@@ -362,9 +364,11 @@ function App() {
   })() : null);
   const [projectRegistryBusy, setProjectRegistryBusy] = useState(false);
   const [projectRegistryError, setProjectRegistryError] = useState<string | null>(null);
-  const [activeSection, setActiveSection] = useState<WorkspaceSection>('chat');
+  const [activeSection, setActiveSection] = useState<WorkspaceSection>(() => startupView?.section ?? 'chat');
   const project = selectedWorktreeDirectory ?? projectRoot;
-  const [personalMode, setPersonalMode] = useState(() => nativeTestProject ? false : !(isActivityVisualPreview || sessionMenuPreview || instructionsPreview || questionFormPreviewRequested || projectTabsPreviewRequested || isOpenAIIdentityVisualPreview));
+  const [personalMode, setPersonalMode] = useState(() => nativeTestProject ? false : startupView?.profile === 'personal'
+    || (!startupView && !(isActivityVisualPreview || sessionMenuPreview || instructionsPreview || questionFormPreviewRequested || projectTabsPreviewRequested || isOpenAIIdentityVisualPreview)));
+  const [startupReady, setStartupReady] = useState(() => !isTauri() || Boolean(nativeTestProject));
   const workspaceContext: WorkspaceContext = useMemo(() => {
     const selectedProjectId = projectRegistrySnapshot?.selectedProjectId ?? null;
     const selectedProjectRecord = selectedProjectId
@@ -682,10 +686,10 @@ function App() {
   }, [hydratedWorkspaceKey, workspaceKey]);
 
   useEffect(() => {
-    if (hydratedWorkspaceKey !== workspaceKey || !workspaceContextMatchesVisibleSelection(workspaceContext)) return;
+    if (!startupReady || hydratedWorkspaceKey !== workspaceKey || !workspaceContextMatchesVisibleSelection(workspaceContext)) return;
     persistVisibleWorkspaceState();
   }, [workspaceKey, personalMode, sessions, personalSessions, sessionId, messages, selectedModel, contextualDefaultModel,
-    executionStatus, executionError, error, sending, canAbortSession, activitiesBySession, taskProgressBySession, project, hydratedWorkspaceKey]);
+    executionStatus, executionError, error, sending, canAbortSession, activitiesBySession, taskProgressBySession, project, hydratedWorkspaceKey, startupReady]);
 
   useEffect(() => { activeSessionRef.current = sessionId; activeInstanceRef.current = personalMode ? 'personal' : 'project'; }, [sessionId, personalMode]);
   useEffect(() => { projectRef.current = project; }, [project]);
@@ -712,17 +716,25 @@ function App() {
       const selectedId = currentSnapshot.selectedProjectId;
       const record = currentSnapshot.projects.find((item) => item.id === selectedId);
       const availability = currentSnapshot.availability.find((item) => item.projectId === selectedId);
+      setPersonalMode(startupView ? startupView.profile === 'personal' : !(record && availability?.available));
       if (!record || !availability?.available) return;
       const worktree = record.worktrees.find((item) => item.id === record.selectedWorktreeId);
       const directory = worktree?.directory ?? availability.directory;
       setProjectRoot(directory);
       setSelectedWorktreeDirectory(null);
-      setPersonalMode(false);
     }).catch((reason: unknown) => {
       if (active) setProjectRegistryError(`O catálogo de projetos não pôde ser carregado: ${friendlyError(reason)}`);
-    }).finally(() => { if (active) setProjectRegistryBusy(false); });
+    }).finally(() => {
+      if (!active) return;
+      setProjectRegistryBusy(false);
+      setStartupReady(true);
+    });
     return () => { active = false; };
-  }, []);
+  }, [nativeTestProject, startupView]);
+  useEffect(() => {
+    if (!startupReady || nativeTestProject || webPreviewRequested || isReportVisualPreview || isOpenAIIdentityVisualPreview) return;
+    writeStartupView({ profile: personalMode ? 'personal' : 'project', section: activeSection });
+  }, [startupReady, nativeTestProject, webPreviewRequested, isReportVisualPreview, isOpenAIIdentityVisualPreview, personalMode, activeSection]);
   useEffect(() => {
     const projectId = projectRegistrySnapshot?.selectedProjectId;
     if (!isTauri() || (nativeTestProject && !nativeTestWorktreeSync) || !projectId
@@ -2097,15 +2109,15 @@ function App() {
   }, [projectRegistrySnapshot, workspaceContext, project, personalMode]);
 
   useEffect(() => {
-    if ((isTauri() && personalMode) || isActivityVisualPreview || sessionMenuPreview || instructionsPreview || personalityPreview) return;
+    if (!startupReady || (isTauri() && personalMode) || isActivityVisualPreview || sessionMenuPreview || instructionsPreview || personalityPreview) return;
     return startHealthPolling(checkConnection);
-  }, [checkConnection, isActivityVisualPreview, personalMode]);
+  }, [checkConnection, isActivityVisualPreview, personalMode, startupReady]);
   useEffect(() => {
-    if (personalMode || !project || connection !== 'connected' || (activeSection !== 'chat' && activeSection !== 'sessions')) return;
+    if (!startupReady || personalMode || !project || connection !== 'connected' || (activeSection !== 'chat' && activeSection !== 'sessions')) return;
     void refreshSessions(project);
     const timer = window.setInterval(() => { void refreshSessions(project); }, 15_000);
     return () => window.clearInterval(timer);
-  }, [activeSection, project, connection, refreshSessions, personalMode, sessionStatusRefreshNonce]);
+  }, [activeSection, project, connection, refreshSessions, personalMode, sessionStatusRefreshNonce, startupReady]);
   useEffect(() => {
     if (!isTauri()) return;
     let active = true;
@@ -2124,7 +2136,7 @@ function App() {
     };
   }, [connection, personalConnection]);
   useEffect(() => {
-    if (!personalMode || !isTauri() || personalityPreview || instructionsPreview || sessionMenuPreview || isActivityVisualPreview) return;
+    if (!startupReady || !personalMode || !isTauri() || personalityPreview || instructionsPreview || sessionMenuPreview || isActivityVisualPreview) return;
     let active = true;
     const stopHealthPolling = startHealthPolling(async () => {
       const healthy = await checkPersonalConnection();
@@ -2134,7 +2146,7 @@ function App() {
     void refreshLocalMirrorGeneratorStatus().catch(() => undefined);
     void refreshLocalMirrorVisionStatus().catch(() => undefined);
     return () => { active = false; stopHealthPolling(); };
-  }, [personalMode, checkPersonalConnection, refreshPersonalSessions, refreshMirrorState, refreshLocalMirrorGeneratorStatus, refreshLocalMirrorVisionStatus, personalityPreview, instructionsPreview, sessionMenuPreview, isActivityVisualPreview]);
+  }, [personalMode, checkPersonalConnection, refreshPersonalSessions, refreshMirrorState, refreshLocalMirrorGeneratorStatus, refreshLocalMirrorVisionStatus, personalityPreview, instructionsPreview, sessionMenuPreview, isActivityVisualPreview, startupReady]);
 
   useEffect(() => {
     const memory = mirrorState?.memory;
@@ -5396,6 +5408,10 @@ function App() {
         modelVariant: activeMobileContext.modelVariant,
       }
     : null;
+
+  if (!startupReady) {
+    return <main className="startup-restore" role="status" aria-live="polite">Restaurando seu último espaço…</main>;
+  }
 
   return (
     <ActivityTaskLabelContext.Provider value={activeTaskLabel}>
