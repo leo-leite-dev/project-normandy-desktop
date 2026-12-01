@@ -1,6 +1,6 @@
-import { useMemo, useState } from 'react';
+import { useEffect, useMemo, useState } from 'react';
 import type { Studio3DComponentDefinition, Studio3DGeometryNodeBinding, Studio3DMechanicalPreparation } from '../types';
-import { analyzeStudio3DMechanicalFit, parseStudio3DMechanicalProfileFile, type ParsedStudio3DMechanicalProfile } from '../services/studio3d-mechanical-profile';
+import { analyzeStudio3DMechanicalFit, parseStudio3DMechanicalProfileFile, type ParsedStudio3DMechanicalProfile, type Studio3DMechanicalAnalysis } from '../services/studio3d-mechanical-profile';
 
 interface Studio3DMechanicalPreparationProps {
   assetId: string;
@@ -8,6 +8,7 @@ interface Studio3DMechanicalPreparationProps {
   nodes: readonly Studio3DGeometryNodeBinding[];
   savedPreparation?: Studio3DMechanicalPreparation;
   onSave: (preparation: Studio3DMechanicalPreparation | null) => void;
+  onAnalysisChange?: (analysis: Studio3DMechanicalAnalysis | null) => void;
   saving?: boolean;
   error?: string | null;
 }
@@ -23,7 +24,7 @@ function hasSameAssignments(
 }
 
 export function Studio3DMechanicalPreparation({
-  assetId, components, nodes, savedPreparation, onSave, saving = false, error = null,
+  assetId, components, nodes, savedPreparation, onSave, onAnalysisChange, saving = false, error = null,
 }: Studio3DMechanicalPreparationProps) {
   const [loadedProfile, setLoadedProfile] = useState<ParsedStudio3DMechanicalProfile | null>(null);
   const [assignments, setAssignments] = useState<Record<string, string>>({});
@@ -46,6 +47,11 @@ export function Studio3DMechanicalPreparation({
   const boundsSummary = analysis?.actualBounds
     ? analysis.actualBounds.min.map((value, index) => `${value.toFixed(3)}…${analysis.actualBounds!.max[index]!.toFixed(3)} m`).join(' · ')
     : null;
+
+  useEffect(() => {
+    onAnalysisChange?.(analysis);
+    return () => onAnalysisChange?.(null);
+  }, [analysis, onAnalysisChange]);
 
   const loadProfile = async (file: File | undefined) => {
     setProfileError(null);

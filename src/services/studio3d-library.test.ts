@@ -3,7 +3,7 @@ import { afterEach, beforeEach, describe, expect, it } from 'vitest';
 import {
   associateStudio3DItemWithProject, createStudio3DItem, deleteStudio3DItem, disassociateStudio3DItemFromProject,
   linkStudio3DModelFile, linkStudio3DReference, setStudio3DModelComponents,
-  setStudio3DModelMechanicalPreparation,
+  setStudio3DModelMechanicalPreparation, linkStudio3DRoundTripModelVersion,
   linkStudio3DRefinedGeometry,
   linkStudio3DPreparedReference, listStudio3DItems, moveStudio3DReference, setStudio3DModelReview, setStudio3DPipelineStatus,
   setStudio3DPrimaryReference, setStudio3DReferenceConcerns, setStudio3DReferenceMetadata,
@@ -91,6 +91,37 @@ describe('índice local do Estúdio 3D', () => {
       ...preparation, wheelMountAssignments: { 'wheel.missing': 'mount.front_left' },
     })).toThrow(/exatamente todas as rodas/);
     expect(listStudio3DItems()[0]?.modelMechanicalPreparations?.[assetId]).toEqual(preparation);
+  });
+
+  it('vincula um GLB round-trip como nova versão com componentes/P1 sem substituir a origem', () => {
+    const item = createStudio3DItem({ name: 'Round-trip veicular', type: 'vehicle', purpose: 'animation' });
+    const sourceAssetId = '1'.repeat(64);
+    const outputAssetId = '2'.repeat(64);
+    linkStudio3DModelFile(item.id, sourceAssetId, 'imported');
+    const sourceNodes: Studio3DGeometryNodeBinding[] = [
+      { id: 'node:root', assetId: sourceAssetId, name: 'Scene', parentNodeId: null, assignable: false, center: null },
+      { id: 'node:root/0', assetId: sourceAssetId, name: 'body', parentNodeId: 'node:root', assignable: true, center: [0, 0, 0] },
+      { id: 'node:root/1', assetId: sourceAssetId, name: 'wheel', parentNodeId: 'node:root', assignable: true, center: [1, 0, 0] },
+    ];
+    const definitions: Studio3DComponentDefinition[] = [
+      { id: 'body.main', name: 'Carroceria', componentType: 'body', parentComponentId: null, geometryNodeIds: ['node:root/0'], materialIds: [], coordinateSpace: 'parent_local', geometryOrigin: [0, 0, 0], geometryOriginSpace: 'model_local', position: [0, 0, 0], orientationQuaternion: [0, 0, 0, 1], scale: [1, 1, 1], pivotSpace: 'component_local', pivot: [0, 0, 0], motionType: 'fixed', movementAxisSpace: 'component_local', movementAxis: null },
+      { id: 'wheel.front_left', name: 'Roda dianteira esquerda', componentType: 'wheel', parentComponentId: 'body.main', geometryNodeIds: ['node:root/1'], materialIds: ['rubber'], coordinateSpace: 'parent_local', geometryOrigin: [1, 0, 0], geometryOriginSpace: 'model_local', position: [1, 0, 0], orientationQuaternion: [0, 0, 0, 1], scale: [1, 1, 1], pivotSpace: 'component_local', pivot: [0, 0, 0], motionType: 'rotation', movementAxisSpace: 'component_local', movementAxis: [0, 0, 1] },
+    ];
+    setStudio3DModelComponents(item.id, sourceAssetId, definitions, sourceNodes);
+    const preparation = {
+      profileId: 'vehicle.roundtrip', profileName: 'Round-trip profile', profileVersion: '1.0', profileSha256: 'f'.repeat(64),
+      wheelMountAssignments: { 'wheel.front_left': 'mount.front.left' }, savedAt: Date.now(),
+    };
+    setStudio3DModelMechanicalPreparation(item.id, sourceAssetId, preparation);
+    const outputNodes = sourceNodes.map((node) => ({ ...node, assetId: outputAssetId }));
+
+    const updated = linkStudio3DRoundTripModelVersion(item.id, sourceAssetId, outputAssetId, definitions, outputNodes, preparation);
+
+    expect(updated.modelFiles.map((file) => file.assetId)).toEqual([sourceAssetId, outputAssetId]);
+    expect(updated.modelComponents?.[sourceAssetId]).toEqual(definitions);
+    expect(updated.modelComponents?.[outputAssetId]).toEqual(definitions);
+    expect(updated.modelMechanicalPreparations?.[outputAssetId]).toEqual(preparation);
+    expect(() => linkStudio3DRoundTripModelVersion(item.id, sourceAssetId, '3'.repeat(64), definitions, sourceNodes, preparation)).toThrow(/round-trip GLB/);
   });
 
   it('preserva uma biblioteca malformada em vez de substituí-la', () => {

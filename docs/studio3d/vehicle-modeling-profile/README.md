@@ -8,17 +8,18 @@ Este diretório mantém o conhecimento validado das etapas P0–P4 para preparar
 |---|---|---|
 | P0 | **Implementada e validada visualmente em Tauri real** | Hierarquia de componentes vinculada a nós reais de GLB; transforms independentes, pivôs e persistência por Asset ID. Gate aprovado com GLB de teste de carroceria e quatro rodas. |
 | P1 | **Implementada e validada em Tauri real com perfil externo de teste** | Perfil JSON externo somente leitura, associações roda→ponto de montagem, centro/pivô/eixo, bounds/posicionamento/escala e varredura contínua conservadora de folgas no curso. Nenhum parâmetro físico é alterado. Validação usa contrato mecânico sintético, não um perfil Motor Rock de produção. |
-| P2 | **Pendente — escopo e validação futuros** | Nenhuma funcionalidade está registrada como concluída. Definir o escopo somente com contrato, implementação e evidência próprios. |
+| P2 | **Implementada e validada em Tauri real** | Round-trip GLB 2.0 como nova versão content-addressed, com `extras` P2 versionados, comparação estrutural/geométrica/material e preservação do vínculo P1. GLB fonte não é sobrescrito. Fixture Tauri sintético sem texturas. |
 | P3 | **Pendente — escopo e validação futuros** | Nenhuma funcionalidade está registrada como concluída. Definir o escopo somente com contrato, implementação e evidência próprios. |
 | P4 | **Pendente — escopo e validação futuros** | Nenhuma funcionalidade está registrada como concluída. Definir o escopo somente com contrato, implementação e evidência próprios. |
 
-O perfil é uma base de conhecimento, não uma certificação do veículo para um motor de jogo. P0 não comprova compatibilidade com Motor Rock, exportação, animação, folgas de suspensão, física ou gameplay. P1 valida o schema neutro e um perfil sintético em Tauri; não importa arquivos Motor Rock nem valida um veículo ou perfil de produção.
+O perfil é uma base de conhecimento, não uma certificação do veículo para um motor de jogo. P0 não comprova compatibilidade com Motor Rock, exportação, animação, folgas de suspensão, física ou gameplay. P1 valida o schema neutro e um perfil sintético em Tauri; não importa arquivos Motor Rock nem valida um veículo ou perfil de produção. P2 foi exercitada em um GLB veicular sintético sem texturas; isso não certifica o catálogo de GLB nem uma integração de jogo.
 
 ## Etapas
 
 - [`etapas/P0.md`](etapas/P0.md) — capacidades, arquitetura, validação real, evidências, limites e princípios reutilizáveis.
 - [`etapas/P1.md`](etapas/P1.md) — perfil mecânico externo, validações geométricas, resultados Tauri, limitações e evidências.
-- `etapas/P2.md` a `etapas/P4.md` — criar após as respectivas etapas serem implementadas e validadas; não registrar como concluídas por planejamento ou por contrato ainda não exercitado.
+- [`etapas/P2.md`](etapas/P2.md) — round-trip GLB, contrato de metadados versionados, comparação e evidências Tauri.
+- `etapas/P3.md` e `etapas/P4.md` — criar após as respectivas etapas serem implementadas e validadas; não registrar como concluídas por planejamento ou por contrato ainda não exercitado.
 
 ## Limite arquitetural permanente
 

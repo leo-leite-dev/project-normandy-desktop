@@ -24,6 +24,7 @@ import { studio3dTrellisRefinement, type Studio3DGeometryReviewDecision, type St
 import { Model3DViewer, type Model3DAssetInput, type Model3DInspection, type Model3DRegionSelectionState, type Model3DViewerHandle } from './Model3DViewer';
 import { Studio3DComponentEditor } from './Studio3DComponentEditor';
 import { Studio3DMechanicalPreparation as Studio3DMechanicalPreparationPanel } from './Studio3DMechanicalPreparation';
+import { Studio3DModelRoundTripPanel } from './Studio3DModelRoundTripPanel';
 import { Studio3DTrellisSetup } from './Studio3DTrellisSetup';
 import { Studio3DMaterialLibrary } from './Studio3DMaterialLibrary';
 import { Studio3DLibraryPanel } from './Studio3DLibraryPanel';
@@ -33,6 +34,9 @@ import { runPaintPlanExperiment, type PaintPlanExperimentResult } from '../servi
 import { loadAxelRyderV3PaintPlanPreview, type Studio3DPaintPlanStagePreview } from '../services/studio3d-paint-plan-stage';
 import { visiblePaintFaceLayers, type Studio3DPaintFaceVisibility } from '../services/studio3d-paint-plan-binding';
 import { compressFaceIdRanges, type Studio3DTopologyProposal } from '../services/studio3d-face-topology';
+import { exportStudio3DGlbRoundTrip, type Studio3DGlbRoundTripResult } from '../services/studio3d-glb-roundtrip';
+import type { RestoredStudio3DGlbMetadata } from '../services/studio3d-glb-roundtrip';
+import type { Studio3DMechanicalAnalysis } from '../services/studio3d-mechanical-profile';
 import {
   createStudio3DItem,
   isStudio3DItemSelection,
@@ -45,6 +49,7 @@ import {
   setStudio3DModelReview,
   setStudio3DModelComponents,
   setStudio3DModelMechanicalPreparation,
+  linkStudio3DRoundTripModelVersion,
   setStudio3DPrimaryReference,
   setStudio3DReferenceConcerns,
   saveStudio3DMultiviewTrace,
@@ -233,6 +238,11 @@ export function Model3DWorkspace({ projectDirectory, nativeAvailable, personalMo
   const [savingComponents, setSavingComponents] = useState(false);
   const [savingMechanicalPreparation, setSavingMechanicalPreparation] = useState(false);
   const [mechanicalPreparationError, setMechanicalPreparationError] = useState<string | null>(null);
+  const [mechanicalAnalysis, setMechanicalAnalysis] = useState<Studio3DMechanicalAnalysis | null>(null);
+  const [roundTripBusy, setRoundTripBusy] = useState(false);
+  const [roundTripError, setRoundTripError] = useState<string | null>(null);
+  const [roundTripResult, setRoundTripResult] = useState<Studio3DGlbRoundTripResult | null>(null);
+  const [embeddedRoundTripMetadata, setEmbeddedRoundTripMetadata] = useState<{ assetId: string; metadata: RestoredStudio3DGlbMetadata } | null>(null);
   const [materialPreview, setMaterialPreview] = useState<Studio3DMaterial | null>(null);
   const model3DViewerRef = useRef<Model3DViewerHandle>(null);
   const [regionSelectionState, setRegionSelectionState] = useState<Model3DRegionSelectionState>({
@@ -541,6 +551,8 @@ export function Model3DWorkspace({ projectDirectory, nativeAvailable, personalMo
     setModelPreview(null);
     setModelInspection(null);
     setModelLoadError(null);
+    setRoundTripError(null);
+    setRoundTripResult(null);
   }, [selectedItem?.id]);
 
   useEffect(() => {
@@ -719,6 +731,8 @@ export function Model3DWorkspace({ projectDirectory, nativeAvailable, personalMo
   useEffect(() => {
     setSceneGeometryNodes([]);
     setComponentEditorError(null);
+    setMechanicalAnalysis(null);
+    setEmbeddedRoundTripMetadata(null);
     const assetId = selectedModelFile?.modelFile.assetId;
     const saved = assetId ? selectedItem?.modelComponents?.[assetId] ?? [] : [];
     setComponentDrafts(saved.map((component) => ({ ...component,
@@ -732,6 +746,13 @@ export function Model3DWorkspace({ projectDirectory, nativeAvailable, personalMo
   const receiveModelInspection = useCallback((inspection: Model3DInspection) => setModelInspection(inspection), []);
   const receiveModelViewerError = useCallback((message: string | null) => setModelLoadError(message), []);
   const receiveComponentBindingError = useCallback((message: string | null) => setComponentEditorError(message), []);
+  const receiveEmbeddedRoundTripMetadata = useCallback((metadata: RestoredStudio3DGlbMetadata | null) => {
+    const assetId = selectedModelFile?.modelFile.assetId;
+    if (!metadata || !assetId || selectedItem?.modelComponents?.[assetId]?.length) return;
+    setEmbeddedRoundTripMetadata({ assetId, metadata });
+    setComponentDrafts((current) => current.length === 0 ? metadata.components : current);
+  }, [selectedItem, selectedModelFile]);
+  const receiveMechanicalAnalysis = useCallback((analysis: Studio3DMechanicalAnalysis | null) => setMechanicalAnalysis(analysis), []);
   const receivePaintPlanPreviewError = useCallback((message: string | null) => setPaintPlanGeometryPreviewError(message), []);
   const ignorePaintPlanPreviewInspection = useCallback((_inspection: Model3DInspection) => undefined, []);
   const receivePaintTopologyProposal = useCallback((proposal: Studio3DTopologyProposal | null) => {
@@ -782,6 +803,62 @@ export function Model3DWorkspace({ projectDirectory, nativeAvailable, personalMo
       setSavingMechanicalPreparation(false);
     }
   }, [selectedItem, selectedModelFile]);
+
+  const runStudio3DGlbRoundTrip = useCallback(async () => {
+    if (!nativeAvailable || !selectedItem || !selectedModelFile || !activeModelPreview) return;
+    const sourceAssetId = selectedModelFile.modelFile.assetId;
+    const embeddedPreparation = embeddedRoundTripMetadata?.assetId === sourceAssetId
+      ? embeddedRoundTripMetadata.metadata.mechanicalPreparation ?? undefined : undefined;
+    const preparation = selectedItem.modelMechanicalPreparations?.[sourceAssetId] ?? embeddedPreparation;
+    if (selectedItem.type === 'vehicle' && (!preparation || mechanicalAnalysis?.status !== 'compatible')) {
+      setRoundTripError('Valide e salve um perfil P1 compatível para este veículo antes do round-trip.');
+      return;
+    }
+    setRoundTripBusy(true);
+    setRoundTripError(null);
+    setRoundTripResult(null);
+    let importedAsset: ProjectAsset | null = null;
+    try {
+      const roundTrip = await exportStudio3DGlbRoundTrip({
+        dataUrl: activeModelPreview.dataUrl,
+        sourceAssetId,
+        components: componentDrafts,
+        mechanicalPreparation: preparation,
+      });
+      const reportOnly = { ...roundTrip, outputBytes: null };
+      setRoundTripResult(reportOnly);
+      if (roundTrip.status !== 'preserved' || !roundTrip.outputBytes || !roundTrip.outputAssetId) {
+        setRoundTripError('O round-trip detectou perdas, incompatibilidades ou limites não verificados. Nenhuma nova versão foi gravada. Revise os itens do relatório antes de exportar.');
+        return;
+      }
+      const sourceStem = activeModelPreview.asset.filename.replace(/\.glb$/i, '').replace(/[\\/\u0000-\u001f\u007f]/g, '_').slice(0, 140) || 'vehicle';
+      const outputFile = new File([roundTrip.outputBytes], `${sourceStem}-roundtrip.glb`, { type: 'model/gltf-binary' });
+      const [attachment] = await prepareProjectAssetFiles([outputFile]);
+      if (!attachment || attachment.mime !== 'model/gltf-binary') throw new Error('O GLB round-trip não passou na preparação dos Assets pessoais.');
+      importedAsset = await projectAssets.add(personalScope, attachment);
+      if (importedAsset.assetId !== roundTrip.outputAssetId || importedAsset.sha256 !== roundTrip.outputAssetId) {
+        throw new Error('O Asset importado não corresponde ao SHA-256 produzido pelo round-trip.');
+      }
+      const updated = linkStudio3DRoundTripModelVersion(
+        selectedItem.id, sourceAssetId, importedAsset.assetId, roundTrip.components, roundTrip.sceneNodes,
+        roundTrip.mechanicalPreparation,
+      );
+      setItems((current) => current.map((item) => item.id === updated.id ? updated : item));
+      setSelectedModelAssetId(importedAsset.assetId);
+      setModelPreview(null);
+      setModelLoadError(null);
+      setNotice(`Round-trip GLB validado e adicionado como nova versão ${importedAsset.filename} · SHA-256 ${importedAsset.assetId.slice(0, 12)}…. O Asset original permanece intacto.`);
+      setRoundTripResult(reportOnly);
+      void refreshLibrary();
+    } catch (reason) {
+      const message = reason instanceof Error ? reason.message : String(reason);
+      setRoundTripError(importedAsset
+        ? `O GLB round-trip foi preservado no Asset pessoal ${importedAsset.assetId.slice(0, 12)}…, mas o vínculo ao item falhou: ${message}`
+        : message);
+    } finally {
+      setRoundTripBusy(false);
+    }
+  }, [activeModelPreview, componentDrafts, embeddedRoundTripMetadata, mechanicalAnalysis, nativeAvailable, refreshLibrary, selectedItem, selectedModelFile]);
 
   useEffect(() => {
     setComparisonModelAssetId((current) => comparisonModels.some(({ modelFile }) => modelFile.assetId === current)
@@ -1938,11 +2015,29 @@ export function Model3DWorkspace({ projectDirectory, nativeAvailable, personalMo
         assetId={selectedModelFile.modelFile.assetId}
         components={componentDrafts}
         nodes={sceneGeometryNodes}
-        savedPreparation={selectedItem.modelMechanicalPreparations?.[selectedModelFile.modelFile.assetId]}
+        savedPreparation={selectedItem.modelMechanicalPreparations?.[selectedModelFile.modelFile.assetId]
+          ?? (embeddedRoundTripMetadata?.assetId === selectedModelFile.modelFile.assetId
+            ? embeddedRoundTripMetadata.metadata.mechanicalPreparation ?? undefined : undefined)}
         onSave={saveMechanicalPreparation}
+        onAnalysisChange={receiveMechanicalAnalysis}
         saving={savingMechanicalPreparation}
         error={mechanicalPreparationError}
       />}
+      {activeModelPreview && selectedItem && selectedModelFile && componentDrafts.length > 0
+        && activeToolsTab === 'geometry' && !paintPlanGeometryPreview && <Studio3DModelRoundTripPanel
+          filename={activeModelPreview.asset.filename}
+          mime={activeModelPreview.asset.mime}
+          componentCount={componentDrafts.length}
+          requiresP1Validation={selectedItem.type === 'vehicle'}
+          p1Saved={Boolean(selectedItem.modelMechanicalPreparations?.[selectedModelFile.modelFile.assetId]
+            ?? (embeddedRoundTripMetadata?.assetId === selectedModelFile.modelFile.assetId
+              ? embeddedRoundTripMetadata.metadata.mechanicalPreparation : undefined))}
+          p1Compatible={mechanicalAnalysis?.status === 'compatible'}
+          busy={roundTripBusy}
+          result={roundTripResult}
+          error={roundTripError}
+          onExport={() => void runStudio3DGlbRoundTrip()}
+        />}
       </section>}
       </div>
 
@@ -1953,7 +2048,7 @@ export function Model3DWorkspace({ projectDirectory, nativeAvailable, personalMo
         <div className="model3d-workspace__viewport" role="region" aria-label="Visualizador 3D do item selecionado">
           <div className="model3d-workspace__grid" />
           {displayedModel3D
-              ? <Model3DViewer ref={model3DViewerRef} key={paintPlanGeometryPreview ? `paint-plan-v3:${paintPlanGeometryPreview.targetV3Sha256}` : `${selectedItem?.id ?? 'sem-item'}:${displayedModel3D.assetId ?? displayedModel3D.filename}`} model={displayedModel3D} componentDefinitions={paintPlanGeometryPreview ? [] : componentDrafts} onSceneNodes={paintPlanGeometryPreview ? undefined : setSceneGeometryNodes} onComponentBindingError={paintPlanGeometryPreview ? undefined : receiveComponentBindingError} materialPreview={paintPlanGeometryPreview ? null : materialPreview} faceEvidenceOverlay={paintPlanGeometryPreview?.binding ?? null} faceEvidenceVisibility={paintPlanGeometryPreview ? paintPlanFaceEvidenceVisibility : undefined} faceTopologyEvidence={paintPlanGeometryPreview?.topologyEvidence ?? null} faceTopologyProposalVisible={showPaintPlanTopologyProposal} faceTopologyUncertainVisible={showPaintPlanTopologyProposal && showPaintPlanTopologyUncertain} onFaceTopologyProposal={receivePaintTopologyProposal} onFaceTopologyError={receivePaintTopologyError} faceSelectionEnabled={!paintPlanGeometryPreview && activeToolsTab === 'materials'} onFaceSelectionState={receiveRegionSelectionState} onInspection={paintPlanGeometryPreview ? ignorePaintPlanPreviewInspection : receiveModelInspection} onError={paintPlanGeometryPreview ? receivePaintPlanPreviewError : receiveModelViewerError} onFaceEvidenceError={paintPlanGeometryPreview ? receivePaintPlanPreviewError : undefined} />
+              ? <Model3DViewer ref={model3DViewerRef} key={paintPlanGeometryPreview ? `paint-plan-v3:${paintPlanGeometryPreview.targetV3Sha256}` : `${selectedItem?.id ?? 'sem-item'}:${displayedModel3D.assetId ?? displayedModel3D.filename}`} model={displayedModel3D} componentDefinitions={paintPlanGeometryPreview ? [] : componentDrafts} onSceneNodes={paintPlanGeometryPreview ? undefined : setSceneGeometryNodes} onComponentBindingError={paintPlanGeometryPreview ? undefined : receiveComponentBindingError} onEmbeddedRoundTripMetadata={paintPlanGeometryPreview ? undefined : receiveEmbeddedRoundTripMetadata} materialPreview={paintPlanGeometryPreview ? null : materialPreview} faceEvidenceOverlay={paintPlanGeometryPreview?.binding ?? null} faceEvidenceVisibility={paintPlanGeometryPreview ? paintPlanFaceEvidenceVisibility : undefined} faceTopologyEvidence={paintPlanGeometryPreview?.topologyEvidence ?? null} faceTopologyProposalVisible={showPaintPlanTopologyProposal} faceTopologyUncertainVisible={showPaintPlanTopologyProposal && showPaintPlanTopologyUncertain} onFaceTopologyProposal={receivePaintTopologyProposal} onFaceTopologyError={receivePaintTopologyError} faceSelectionEnabled={!paintPlanGeometryPreview && activeToolsTab === 'materials'} onFaceSelectionState={receiveRegionSelectionState} onInspection={paintPlanGeometryPreview ? ignorePaintPlanPreviewInspection : receiveModelInspection} onError={paintPlanGeometryPreview ? receivePaintPlanPreviewError : receiveModelViewerError} onFaceEvidenceError={paintPlanGeometryPreview ? receivePaintPlanPreviewError : undefined} />
              : modelLoadError
                ? <div className="model3d-workspace__placeholder"><Box size={54} strokeWidth={1.2} /><strong>GLB indisponível</strong><small>{modelLoadError}</small></div>
                : !selectedModelFile && referencePreview

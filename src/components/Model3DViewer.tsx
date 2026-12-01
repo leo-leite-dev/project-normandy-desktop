@@ -16,6 +16,7 @@ import {
   type Studio3DComponentHierarchy, type Studio3DGeometryNodeInventory,
   type Studio3DOriginalNodeState,
 } from '../services/studio3d-components';
+import { restoreStudio3DGlbRoundTripScene, type RestoredStudio3DGlbMetadata } from '../services/studio3d-glb-roundtrip';
 import { visiblePaintFaceIds, type Studio3DPaintFaceVisibility, type Studio3DPaintPlanFaceBinding } from '../services/studio3d-paint-plan-binding';
 import { proposeConnectedEngineFaces, type Studio3DTopologyFaceEvidence, type Studio3DTopologyProposal } from '../services/studio3d-face-topology';
 import {
@@ -442,6 +443,7 @@ export const Model3DViewer = forwardRef<Model3DViewerHandle, {
   componentDefinitions?: readonly Studio3DComponentDefinition[];
   onSceneNodes?: (nodes: Studio3DGeometryNodeBinding[]) => void;
   onComponentBindingError?: (message: string | null) => void;
+  onEmbeddedRoundTripMetadata?: (metadata: RestoredStudio3DGlbMetadata | null) => void;
   materialPreview?: Studio3DMaterial | null;
   faceEvidenceOverlay?: Studio3DPaintPlanFaceBinding | null;
   faceEvidenceVisibility?: Studio3DPaintFaceVisibility;
@@ -455,7 +457,7 @@ export const Model3DViewer = forwardRef<Model3DViewerHandle, {
   onFaceTopologyError?: (message: string | null) => void;
   onInspection: (inspection: Model3DInspection) => void;
   onError: (message: string | null) => void;
-}>(function Model3DViewer({ model, componentDefinitions = EMPTY_COMPONENT_DEFINITIONS, onSceneNodes, onComponentBindingError, materialPreview = null, faceEvidenceOverlay = null, faceEvidenceVisibility, faceTopologyEvidence = null, faceTopologyProposalVisible = false, faceTopologyUncertainVisible = true, faceSelectionEnabled = false, onFaceSelectionState, onFaceEvidenceError, onFaceTopologyProposal, onFaceTopologyError, onInspection, onError }, ref) {
+}>(function Model3DViewer({ model, componentDefinitions = EMPTY_COMPONENT_DEFINITIONS, onSceneNodes, onComponentBindingError, onEmbeddedRoundTripMetadata, materialPreview = null, faceEvidenceOverlay = null, faceEvidenceVisibility, faceTopologyEvidence = null, faceTopologyProposalVisible = false, faceTopologyUncertainVisible = true, faceSelectionEnabled = false, onFaceSelectionState, onFaceEvidenceError, onFaceTopologyProposal, onFaceTopologyError, onInspection, onError }, ref) {
   const canvasRef = useRef<HTMLCanvasElement>(null);
   const sceneRef = useRef<Scene | null>(null);
   const cameraRef = useRef<PerspectiveCamera | null>(null);
@@ -469,6 +471,8 @@ export const Model3DViewer = forwardRef<Model3DViewerHandle, {
   const componentStructureSignatureRef = useRef<string | null>(null);
   const onSceneNodesRef = useRef(onSceneNodes);
   const onComponentBindingErrorRef = useRef(onComponentBindingError);
+  const onEmbeddedRoundTripMetadataRef = useRef(onEmbeddedRoundTripMetadata);
+  onEmbeddedRoundTripMetadataRef.current = onEmbeddedRoundTripMetadata;
 
   const clearComponentHierarchy = () => {
     const inventory = nodeInventoryRef.current;
@@ -936,7 +940,9 @@ export const Model3DViewer = forwardRef<Model3DViewerHandle, {
       }
       let inventory: Studio3DGeometryNodeInventory;
       let originalNodeStates: Map<string, Studio3DOriginalNodeState>;
+      let embeddedRoundTrip: RestoredStudio3DGlbMetadata | null;
       try {
+        embeddedRoundTrip = restoreStudio3DGlbRoundTripScene(gltf.scene);
         const inspectedNodes = inspectStudio3DGeometryNodes(gltf.scene, model.assetId ?? null);
         inventory = gltf.animations.length === 0 ? inspectedNodes : {
           ...inspectedNodes,
@@ -981,6 +987,7 @@ export const Model3DViewer = forwardRef<Model3DViewerHandle, {
       modelRootRef.current = normalized;
       scene.add(normalized);
       onSceneNodesRef.current?.(inventory.bindings);
+      onEmbeddedRoundTripMetadataRef.current?.(embeddedRoundTrip);
       setModelLoaded(true);
       onInspection(inspectModel3DScene(gltf.scene, gltf.animations));
       requestAnimationFrame(fitModel);

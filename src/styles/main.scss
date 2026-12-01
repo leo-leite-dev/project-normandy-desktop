@@ -1830,6 +1830,25 @@ button:focus-visible, textarea:focus-visible { outline: 2px solid var(--cyan); o
 .studio3d-mechanical__result--incompatible > strong { color: #f0a28d; }
 .studio3d-mechanical__error { margin: 0; padding: 7px 9px; border: 1px solid #754334; border-radius: 6px; color: #f0ad98; background: #281917; font-size: 10px; line-height: 1.45; }
 
+.studio3d-roundtrip { display: grid; gap: 8px; min-width: 0; margin-top: 10px; padding: 12px; border: 1px solid #38536a; border-radius: 10px; color: #c4d5e0; background: #081522; }
+.studio3d-roundtrip__header { display: flex; align-items: flex-start; justify-content: space-between; gap: 10px; }
+.studio3d-roundtrip__header > div { display: grid; gap: 3px; min-width: 0; }
+.studio3d-roundtrip__header strong { color: #dcecf7; font-size: 12px; }
+.studio3d-roundtrip__header small,.studio3d-roundtrip__source,.studio3d-roundtrip__state { color: #8da8ba; font-size: 10px; line-height: 1.45; overflow-wrap: anywhere; }
+.studio3d-roundtrip__result { display: grid; gap: 6px; padding: 9px; border: 1px solid #32604c; border-radius: 7px; background: #0c2019; }
+.studio3d-roundtrip__result > strong { color: #9fe1bd; font-size: 11px; }
+.studio3d-roundtrip__result > small { color: #9cb8ad; font-size: 9px; overflow-wrap: anywhere; }
+.studio3d-roundtrip__result ul { display: grid; gap: 5px; margin: 0; padding-left: 18px; }
+.studio3d-roundtrip__check { font-size: 10px; line-height: 1.45; }
+.studio3d-roundtrip__check--warning { color: #e3c47f; }
+.studio3d-roundtrip__check--error { color: #f0a28d; }
+.studio3d-roundtrip__check--info { color: #a9c9bd; }
+.studio3d-roundtrip__result--warnings { border-color: #725b31; background: #211c11; }
+.studio3d-roundtrip__result--warnings > strong { color: #e3c47f; }
+.studio3d-roundtrip__result--blocked { border-color: #754334; background: #281917; }
+.studio3d-roundtrip__result--blocked > strong { color: #f0a28d; }
+.studio3d-roundtrip__error { margin: 0; padding: 7px 9px; border: 1px solid #754334; border-radius: 6px; color: #f0ad98; background: #281917; font-size: 10px; line-height: 1.45; }
+
 @media (max-width: 760px) {
   .model3d-viewer__selection-tools { left: 7px; bottom: 7px; width: min(390px, calc(100% - 14px)); padding: 7px; }
   .model3d-viewer--face-selection-enabled .model3d-viewer__mode { right: 9px; bottom: 9px; }
@@ -1837,4 +1856,5 @@ button:focus-visible, textarea:focus-visible { outline: 2px solid var(--cyan); o
   .studio3d-components__layout { grid-template-columns: minmax(0, 1fr); }
   .studio3d-components__grid { grid-template-columns: minmax(0, 1fr); }
   .studio3d-mechanical__assignment { grid-template-columns: minmax(0, 1fr); }
+  .studio3d-roundtrip__header { flex-direction: column; }
 }

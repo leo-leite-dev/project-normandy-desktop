@@ -704,6 +704,58 @@ export function setStudio3DModelMechanicalPreparation(
   });
 }
 
+/** Adds a verified GLB round-trip as a new linked version; the source Asset remains untouched. */
+export function linkStudio3DRoundTripModelVersion(
+  itemId: string,
+  sourceAssetId: string,
+  outputAssetId: string,
+  components: readonly Studio3DComponentDefinition[],
+  sceneNodes: readonly Studio3DGeometryNodeBinding[],
+  mechanicalPreparation: Studio3DMechanicalPreparation | null,
+): Studio3DLibraryItem {
+  if (!validAssetId(sourceAssetId) || !validAssetId(outputAssetId)
+    || !validateStudio3DComponentBindings(components, sceneNodes, outputAssetId)
+    || (mechanicalPreparation !== null && !validateStudio3DMechanicalPreparation(mechanicalPreparation))) {
+    throw new Error('O round-trip GLB, seus nós ou metadados não passaram na validação antes da persistência.');
+  }
+  return updateItem(itemId, (item) => {
+    if (!item.modelFiles.some((modelFile) => modelFile.assetId === sourceAssetId)) {
+      throw new Error('A versão GLB original não está vinculada ao item selecionado.');
+    }
+    const wheelComponentIds = components.filter((component) => component.componentType === 'wheel').map((component) => component.id);
+    if (mechanicalPreparation && (wheelComponentIds.length !== Object.keys(mechanicalPreparation.wheelMountAssignments).length
+      || wheelComponentIds.some((componentId) => !Object.hasOwn(mechanicalPreparation.wheelMountAssignments, componentId)))) {
+      throw new Error('A associação de perfil P1 do round-trip não corresponde a todas as rodas exportadas.');
+    }
+    const existingVersion = item.modelFiles.some((modelFile) => modelFile.assetId === outputAssetId);
+    const modelFiles = existingVersion ? item.modelFiles : [...item.modelFiles, { assetId: outputAssetId, source: 'imported' as const }];
+    if (modelFiles.length > MAX_ASSETS_PER_ITEM) throw new Error('O round-trip excederia o limite de versões GLB do item.');
+    const modelComponents = { ...item.modelComponents, [outputAssetId]: components.map((component) => ({
+      ...component,
+      geometryNodeIds: [...component.geometryNodeIds], materialIds: [...component.materialIds],
+      geometryOrigin: [...component.geometryOrigin] as [number, number, number],
+      position: [...component.position] as [number, number, number],
+      orientationQuaternion: [...component.orientationQuaternion] as [number, number, number, number],
+      scale: [...component.scale] as [number, number, number],
+      pivot: [...component.pivot] as [number, number, number],
+      movementAxis: component.movementAxis ? [...component.movementAxis] as [number, number, number] : null,
+      ...(component.rigging ? { rigging: { ...component.rigging, weightGroupNames: [...component.rigging.weightGroupNames] } } : {}),
+    })) };
+    const modelReviews = { ...item.modelReviews };
+    if (!modelReviews[outputAssetId]) modelReviews[outputAssetId] = { qualityStatus: 'draft', visualReview: 'not_reviewed', reviewedAt: Date.now() };
+    const modelMechanicalPreparations = { ...item.modelMechanicalPreparations };
+    if (mechanicalPreparation) modelMechanicalPreparations[outputAssetId] = {
+      ...mechanicalPreparation,
+      wheelMountAssignments: { ...mechanicalPreparation.wheelMountAssignments },
+    };
+    else delete modelMechanicalPreparations[outputAssetId];
+    return {
+      ...item, modelFiles, modelComponents, modelReviews, modelMechanicalPreparations,
+      status: 'needs_review', lastError: undefined,
+    };
+  });
+}
+
 export function setStudio3DPipelineStatus(itemId: string, status: Studio3DPipelineStatus, lastError?: string): Studio3DLibraryItem {
   if (!statuses.includes(status) || (lastError !== undefined && (lastError.length > 2_000 || status !== 'failed'))) {
     throw new Error('O status de pipeline ou seu diagnóstico não passou na validação.');
