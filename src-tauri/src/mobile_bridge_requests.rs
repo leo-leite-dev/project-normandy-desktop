@@ -172,10 +172,10 @@ pub(crate) struct MobileCatalogTarget {
     pub instance: String,
     pub project_id: Option<String>,
     pub worktree_id: Option<String>,
-    pub session_id: String,
+    pub session_id: Option<String>,
     pub project_label: String,
     pub worktree_label: Option<String>,
-    pub session_title: String,
+    pub session_title: Option<String>,
     pub model_provider_id: Option<String>,
     pub model_id: Option<String>,
     pub model_variant: Option<String>,
@@ -189,11 +189,67 @@ pub(crate) struct MobileCatalogTarget {
 pub(crate) struct MobileCatalogEntry {
     pub project_id: String,
     pub worktree_id: String,
-    pub session_id: String,
+    pub session_id: Option<String>,
     pub project_label: String,
     pub worktree_label: Option<String>,
-    pub session_title: String,
+    pub session_title: Option<String>,
+    pub model_provider_id: Option<String>,
+    pub model_id: Option<String>,
+    pub model_variant: Option<String>,
     pub model_label: Option<String>,
+}
+
+#[derive(Clone, Debug, Deserialize, Serialize, PartialEq, Eq)]
+#[serde(rename_all = "camelCase", deny_unknown_fields)]
+pub(crate) struct MobileModelOption {
+    pub project_id: String,
+    pub worktree_id: String,
+    pub provider_id: String,
+    pub provider_label: String,
+    pub model_id: String,
+    pub model_label: String,
+    pub variants: Vec<String>,
+}
+
+impl MobileModelOption {
+    pub(super) fn validate(&self) -> Result<(), String> {
+        if !valid_identifier(&self.project_id) || !valid_identifier(&self.worktree_id)
+            || !valid_optional_model(Some(&self.provider_id)) || !valid_optional_model(Some(&self.model_id))
+            || !valid_label(&self.provider_label) || !valid_label(&self.model_label)
+            || self.variants.len() > 100
+            || self.variants.iter().any(|variant| !valid_optional_model(Some(variant)))
+            || self.variants.iter().collect::<std::collections::HashSet<_>>().len() != self.variants.len()
+        {
+            return Err("O catálogo móvel contém uma opção de modelo inválida.".into());
+        }
+        Ok(())
+    }
+}
+
+#[derive(Clone, Debug, Deserialize, Serialize, PartialEq, Eq)]
+#[serde(rename_all = "camelCase", deny_unknown_fields)]
+pub(crate) struct MobileModelSelection {
+    pub provider_id: String,
+    pub model_id: String,
+    pub variant: Option<String>,
+}
+
+impl MobileModelSelection {
+    pub(super) fn validate(&self) -> Result<(), String> {
+        if !valid_optional_model(Some(&self.provider_id)) || !valid_optional_model(Some(&self.model_id))
+            || self.variant.as_deref().is_some_and(|variant| !valid_optional_model(Some(variant)))
+        {
+            return Err("A seleção de modelo móvel é inválida.".into());
+        }
+        Ok(())
+    }
+}
+
+#[derive(Serialize)]
+#[serde(rename_all = "camelCase")]
+pub(crate) struct MobileCatalogResponse {
+    pub targets: Vec<MobileCatalogEntry>,
+    pub models: Vec<MobileModelOption>,
 }
 
 #[derive(Deserialize)]
@@ -201,18 +257,45 @@ pub(crate) struct MobileCatalogEntry {
 pub(super) struct MobileSelectionPayload {
     pub project_id: String,
     pub worktree_id: String,
+    pub session_id: Option<String>,
+    #[serde(default)]
+    pub model: Option<MobileModelSelection>,
+}
+
+#[derive(Deserialize)]
+#[serde(rename_all = "camelCase", deny_unknown_fields)]
+pub(super) struct MobileSessionCreatePayload {
+    pub project_id: String,
+    pub worktree_id: String,
+    pub title: String,
+    pub model: MobileModelSelection,
+}
+
+#[derive(Deserialize)]
+#[serde(rename_all = "camelCase", deny_unknown_fields)]
+pub(super) struct MobileSessionDeletePayload {
+    pub project_id: String,
+    pub worktree_id: String,
     pub session_id: String,
 }
 
 impl MobileCatalogTarget {
     pub(super) fn validate(&self) -> Result<(), String> {
+        let session_is_valid = match (self.session_id.as_deref(), self.session_title.as_deref()) {
+            (Some(session_id), Some(session_title)) => valid_identifier(session_id) && valid_label(session_title),
+            (None, None) => self.model_provider_id.is_none()
+                && self.model_id.is_none()
+                && self.model_variant.is_none()
+                && self.model_label.is_none()
+                && !self.provider_ready,
+            _ => false,
+        };
         if self.instance != "project"
             || self.project_id.as_deref().is_none_or(|id| !valid_identifier(id))
             || self.worktree_id.as_deref().is_none_or(|id| !valid_identifier(id))
-            || !valid_identifier(&self.session_id)
+            || !session_is_valid
             || !valid_label(&self.project_label)
             || !valid_optional_label(self.worktree_label.as_deref())
-            || !valid_label(&self.session_title)
             || !valid_optional_model(self.model_provider_id.as_deref())
             || !valid_optional_model(self.model_id.as_deref())
             || !valid_optional_model(self.model_variant.as_deref())
@@ -228,23 +311,30 @@ impl MobileCatalogTarget {
 
     pub(super) fn public_snapshot(&self, revision: u64) -> MobileConversationContextSnapshot {
         let has_model = self.model_provider_id.is_some() && self.model_id.is_some();
-        let can_submit = self.provider_ready && has_model;
+        let can_submit = self.session_id.is_some() && self.provider_ready && has_model;
+        let blocked_reason = if can_submit {
+            None
+        } else if self.session_id.is_none() {
+            Some("Nenhuma conversa real está disponível nesta worktree.".into())
+        } else {
+            Some("Selecione um modelo explicitamente disponível no Desktop.".into())
+        };
         MobileConversationContextSnapshot {
             context_revision: revision,
             directory: self.directory.clone(),
             instance: self.instance.clone(),
             project_id: self.project_id.clone(),
             worktree_id: self.worktree_id.clone(),
-            session_id: Some(self.session_id.clone()),
+            session_id: self.session_id.clone(),
             project_label: self.project_label.clone(),
             worktree_label: self.worktree_label.clone(),
-            session_title: Some(self.session_title.clone()),
+            session_title: self.session_title.clone(),
             model_provider_id: self.model_provider_id.clone(),
             model_id: self.model_id.clone(),
             model_variant: self.model_variant.clone(),
             model_label: self.model_label.clone(),
             can_submit,
-            blocked_reason: (!can_submit).then(|| "Selecione um modelo explicitamente disponível no Desktop.".into()),
+            blocked_reason,
         }
     }
 }
@@ -253,56 +343,219 @@ impl MobileCatalogTarget {
 pub(super) struct MobileCatalogStore {
     revision: u64,
     targets: Vec<MobileCatalogTarget>,
-    selections: HashMap<String, (u64, String, String, String)>,
+    models: Vec<MobileModelOption>,
+    selections: HashMap<String, DeviceCatalogSelection>,
+    created_session_devices: HashMap<(String, String, String), String>,
+}
+
+#[derive(Clone, Debug, PartialEq, Eq)]
+struct DeviceCatalogSelection {
+    revision: u64,
+    project_id: String,
+    worktree_id: String,
+    session_id: Option<String>,
+    model: Option<MobileModelSelection>,
 }
 
 impl MobileCatalogStore {
-    pub(super) fn replace(&mut self, targets: Vec<MobileCatalogTarget>) -> Result<u64, String> {
+    pub(super) fn replace(&mut self, targets: Vec<MobileCatalogTarget>, models: Vec<MobileModelOption>) -> Result<u64, String> {
         if targets.len() > MAX_MOBILE_CATALOG_TARGETS {
             return Err("O catálogo móvel excede o limite permitido.".into());
         }
         for target in &targets { target.validate()?; }
+        if models.len() > MAX_MOBILE_CATALOG_TARGETS * 4 {
+            return Err("O catálogo de modelos móveis excede o limite permitido.".into());
+        }
+        for model in &models { model.validate()?; }
         let mut seen = std::collections::HashSet::new();
         if targets.iter().any(|target| !seen.insert((target.project_id.clone(), target.worktree_id.clone(), target.session_id.clone()))) {
             return Err("O catálogo móvel contém destinos duplicados.".into());
         }
-        if self.targets != targets {
+        let mut seen_models = std::collections::HashSet::new();
+        if models.iter().any(|model| !seen_models.insert((model.project_id.clone(), model.worktree_id.clone(), model.provider_id.clone(), model.model_id.clone()))) {
+            return Err("O catálogo de modelos móveis contém opções duplicadas.".into());
+        }
+        if self.targets != targets || self.models != models {
             self.revision = self.revision.checked_add(1).ok_or("A revisão do catálogo excedeu o limite local.")?;
             self.targets = targets;
+            self.models = models;
         }
         Ok(self.revision)
     }
 
-    pub(super) fn public_targets(&self) -> Vec<MobileCatalogEntry> {
-        self.targets.iter().map(|target| MobileCatalogEntry {
+    pub(super) fn public_catalog(&self) -> MobileCatalogResponse {
+        MobileCatalogResponse {
+            targets: self.targets.iter().map(|target| MobileCatalogEntry {
             project_id: target.project_id.clone().unwrap_or_default(),
             worktree_id: target.worktree_id.clone().unwrap_or_default(),
             session_id: target.session_id.clone(), project_label: target.project_label.clone(),
             worktree_label: target.worktree_label.clone(), session_title: target.session_title.clone(),
+            model_provider_id: target.model_provider_id.clone(),
+            model_id: target.model_id.clone(),
+            model_variant: target.model_variant.clone(),
             model_label: target.model_label.clone(),
-        }).collect()
+            }).collect(),
+            models: self.models.clone(),
+        }
     }
 
-    pub(super) fn select(&mut self, device_id: &str, project_id: &str, worktree_id: &str, session_id: &str) -> Result<MobileConversationContextSnapshot, String> {
+    pub(super) fn select(&mut self, device_id: &str, project_id: &str, worktree_id: &str, session_id: Option<&str>, model: Option<MobileModelSelection>) -> Result<MobileConversationContextSnapshot, String> {
         let target = self.resolve(project_id, worktree_id, session_id).cloned().ok_or("O projeto, worktree ou sessão não existe mais no catálogo validado.")?;
-        let ids = (project_id.to_string(), worktree_id.to_string(), session_id.to_string());
-        let current = self.selections.get(device_id);
-        if current.is_none_or(|(_, project, worktree, session)| (project, worktree, session) != (&ids.0, &ids.1, &ids.2)) {
-            self.revision = self.revision.checked_add(1).ok_or("A revisão do destino móvel excedeu o limite local.")?;
-            self.selections.insert(device_id.to_string(), (self.revision, ids.0, ids.1, ids.2));
+        let explicit_model = model.is_some();
+        let mut model = model.or_else(|| match (target.provider_ready, &target.model_provider_id, &target.model_id) {
+            (true, Some(provider_id), Some(model_id)) => Some(MobileModelSelection {
+                provider_id: provider_id.clone(), model_id: model_id.clone(), variant: target.model_variant.clone(),
+            }),
+            _ => None,
+        });
+        if let Some(selection) = &model {
+            selection.validate()?;
+            let available = self.models.iter().any(|option| option.project_id == project_id
+                && option.worktree_id == worktree_id && option.provider_id == selection.provider_id
+                && option.model_id == selection.model_id
+                && selection.variant.as_ref().is_none_or(|variant| option.variants.contains(variant)));
+            if !available {
+                if explicit_model { return Err("O provedor, modelo ou variant não está disponível neste projeto/worktree.".into()); }
+                model = None;
+            }
         }
-        let revision = self.selections.get(device_id).map(|selection| selection.0).unwrap_or(self.revision);
-        Ok(target.public_snapshot(revision))
+        let current = self.selections.get(device_id);
+        if current.is_none_or(|selection| selection.project_id != project_id || selection.worktree_id != worktree_id
+            || selection.session_id.as_deref() != session_id || selection.model != model) {
+            self.revision = self.revision.checked_add(1).ok_or("A revisão do destino móvel excedeu o limite local.")?;
+            self.selections.insert(device_id.to_string(), DeviceCatalogSelection {
+                revision: self.revision, project_id: project_id.into(), worktree_id: worktree_id.into(),
+                session_id: session_id.map(str::to_string), model: model.clone(),
+            });
+        }
+        let selection = self.selections.get(device_id).ok_or("A seleção móvel não foi persistida.")?;
+        Ok(self.snapshot_for_selection(&target, selection))
     }
 
     pub(super) fn selected(&self, device_id: &str) -> Option<(&MobileCatalogTarget, u64)> {
-        let (revision, project, worktree, session) = self.selections.get(device_id)?;
-        Some((self.resolve(project, worktree, session)?, *revision))
+        let selection = self.selections.get(device_id)?;
+        Some((self.resolve(&selection.project_id, &selection.worktree_id, selection.session_id.as_deref())?, selection.revision))
     }
 
-    pub(super) fn resolve(&self, project_id: &str, worktree_id: &str, session_id: &str) -> Option<&MobileCatalogTarget> {
+    pub(super) fn selected_snapshot(&self, device_id: &str) -> Option<MobileConversationContextSnapshot> {
+        let selection = self.selections.get(device_id)?;
+        let target = self.resolve(&selection.project_id, &selection.worktree_id, selection.session_id.as_deref())?;
+        Some(self.snapshot_for_selection(target, selection))
+    }
+
+    pub(super) fn register_created_session(
+        &mut self,
+        device_id: &str,
+        target: MobileCatalogTarget,
+        model: MobileModelSelection,
+    ) -> Result<MobileConversationContextSnapshot, String> {
+        target.validate()?;
+        model.validate()?;
+        if target.session_id.is_none() || target.project_id.is_none() || target.worktree_id.is_none()
+            || target.model_provider_id.as_deref() != Some(model.provider_id.as_str())
+            || target.model_id.as_deref() != Some(model.model_id.as_str())
+            || target.model_variant != model.variant
+        {
+            return Err("A conversa criada não corresponde ao destino/modelo autorizado.".into());
+        }
+        let duplicate = self.targets.iter().find(|existing| existing.project_id == target.project_id
+            && existing.worktree_id == target.worktree_id && existing.session_id == target.session_id);
+        if duplicate.is_some_and(|existing| existing != &target) {
+            return Err("A sessão retornada colide com outra conversa do catálogo.".into());
+        }
+        if duplicate.is_none() {
+            self.revision = self.revision.checked_add(1).ok_or("A revisão do catálogo excedeu o limite local.")?;
+            self.targets.push(target.clone());
+            let session_id = target.session_id.as_deref().ok_or("A conversa criada não possui sessão.")?;
+            self.created_session_devices.insert(
+                (target.project_id.clone().unwrap_or_default(), target.worktree_id.clone().unwrap_or_default(), session_id.to_string()),
+                device_id.to_string(),
+            );
+        }
+        let project_id = target.project_id.as_deref().ok_or("A conversa criada não possui projeto.")?;
+        let worktree_id = target.worktree_id.as_deref().ok_or("A conversa criada não possui worktree.")?;
+        let session_id = target.session_id.as_deref().ok_or("A conversa criada não possui sessão.")?;
+        self.select(device_id, project_id, worktree_id, Some(session_id), Some(model))
+    }
+
+    pub(super) fn target_for_deletion(
+        &self,
+        device_id: &str,
+        project_id: &str,
+        worktree_id: &str,
+        session_id: &str,
+    ) -> Result<MobileCatalogTarget, String> {
+        let target = self.resolve(project_id, worktree_id, Some(session_id))
+            .cloned().ok_or("A conversa não pertence ao projeto/worktree informado ou não está mais no catálogo.")?;
+        let key = (project_id.to_string(), worktree_id.to_string(), session_id.to_string());
+        if self.created_session_devices.get(&key).is_some_and(|owner| owner != device_id) {
+            return Err("Somente o dispositivo que criou esta conversa QA pode excluí-la pelo celular.".into());
+        }
+        if self.selections.iter().any(|(selected_device, selection)| selected_device != device_id
+            && selection.project_id == project_id && selection.worktree_id == worktree_id
+            && selection.session_id.as_deref() == Some(session_id)) {
+            return Err("Outro dispositivo está usando esta conversa; a exclusão foi bloqueada.".into());
+        }
+        Ok(target)
+    }
+
+    pub(super) fn remove_deleted_session(
+        &mut self,
+        device_id: &str,
+        target: &MobileCatalogTarget,
+    ) -> Result<(), String> {
+        target.validate()?;
+        let project_id = target.project_id.as_deref().ok_or("A conversa excluída não possui projeto.")?;
+        let worktree_id = target.worktree_id.as_deref().ok_or("A conversa excluída não possui worktree.")?;
+        let session_id = target.session_id.as_deref().ok_or("A conversa excluída não possui sessão.")?;
+        let index = self.targets.iter().position(|current| current == target)
+            .ok_or("O catálogo mudou antes da confirmação final da exclusão.")?;
+        if self.selections.iter().any(|(selected_device, selection)| selected_device != device_id
+            && selection.project_id == project_id && selection.worktree_id == worktree_id
+            && selection.session_id.as_deref() == Some(session_id)) {
+            return Err("Outro dispositivo selecionou esta conversa durante a exclusão; atualize o catálogo.".into());
+        }
+        let next_revision = self.revision.checked_add(1).ok_or("A revisão do catálogo excedeu o limite local.")?;
+        self.targets.remove(index);
+        self.created_session_devices.remove(&(project_id.to_string(), worktree_id.to_string(), session_id.to_string()));
+        self.revision = next_revision;
+
+        if self.selections.get(device_id).is_some_and(|selection| selection.project_id == project_id
+            && selection.worktree_id == worktree_id && selection.session_id.as_deref() == Some(session_id)) {
+            let model = self.selections.get(device_id).and_then(|selection| selection.model.clone());
+            if self.resolve(project_id, worktree_id, None).is_some() {
+                self.select(device_id, project_id, worktree_id, None, model)?;
+            } else {
+                self.selections.remove(device_id);
+            }
+        }
+        Ok(())
+    }
+
+    fn snapshot_for_selection(&self, target: &MobileCatalogTarget, selection: &DeviceCatalogSelection) -> MobileConversationContextSnapshot {
+        let mut snapshot = target.public_snapshot(selection.revision);
+        if let Some(model) = &selection.model {
+            let option = self.models.iter().find(|option| option.project_id == selection.project_id
+                && option.worktree_id == selection.worktree_id && option.provider_id == model.provider_id
+                && option.model_id == model.model_id);
+            snapshot.model_provider_id = Some(model.provider_id.clone());
+            snapshot.model_id = Some(model.model_id.clone());
+            snapshot.model_variant = model.variant.clone();
+            snapshot.model_label = option.map(|option| match model.variant.as_deref() {
+                Some(variant) => format!("{}/{} · {variant}", option.provider_label, option.model_label),
+                None => format!("{}/{}", option.provider_label, option.model_label),
+            });
+            snapshot.can_submit = target.session_id.is_some() && option.is_some();
+            snapshot.blocked_reason = if snapshot.can_submit { None }
+                else if target.session_id.is_none() { Some("Nenhuma conversa real está disponível nesta worktree.".into()) }
+                else { Some("Selecione um modelo explicitamente disponível neste projeto/worktree.".into()) };
+        }
+        snapshot
+    }
+
+    pub(super) fn resolve(&self, project_id: &str, worktree_id: &str, session_id: Option<&str>) -> Option<&MobileCatalogTarget> {
         self.targets.iter().find(|target| target.project_id.as_deref() == Some(project_id)
-            && target.worktree_id.as_deref() == Some(worktree_id) && target.session_id == session_id)
+            && target.worktree_id.as_deref() == Some(worktree_id) && target.session_id.as_deref() == session_id)
     }
 }
 
@@ -603,6 +856,7 @@ pub(super) enum MobileRequestError {
     StaleContext,
     ContextUnavailable,
     Busy,
+    RateLimited(u64),
     IdempotencyConflict,
     Capacity,
 }
@@ -627,6 +881,23 @@ impl Drop for MobileRequestRecord {
             text.zeroize();
         }
     }
+}
+
+fn request_is_unresolved(status: MobileRequestStatus) -> bool {
+    matches!(
+        status,
+        MobileRequestStatus::Queued | MobileRequestStatus::Dispatched | MobileRequestStatus::Unconfirmed
+    )
+}
+
+fn same_mobile_conversation(
+    left: &MobileConversationContextSnapshot,
+    right: &MobileConversationContextSnapshot,
+) -> bool {
+    left.instance == right.instance
+        && left.project_id == right.project_id
+        && left.worktree_id == right.worktree_id
+        && left.session_id == right.session_id
 }
 
 #[derive(Default)]
@@ -666,31 +937,37 @@ impl MobileRequestStore {
         let context_revision = payload.context_revision;
         let digest = request_digest(context_revision, payload.text.as_bytes());
         if let Some(existing) = self.records.get(&request_id) {
-            if existing.device_id != device_id || existing.payload_digest != digest {
+            if existing.device_id != device_id
+                || existing.payload_digest != digest
+                || MobileRequestTargetIdentity::from_snapshot(&existing.target)
+                    != MobileRequestTargetIdentity::from_snapshot(context)
+            {
                 return Err(MobileRequestError::IdempotencyConflict);
             }
             return Ok((existing.status_response(), false));
         }
         if self.records.values().any(|record| {
-            matches!(
-                record.status,
-                MobileRequestStatus::Queued
-                    | MobileRequestStatus::Dispatched
-                    | MobileRequestStatus::Unconfirmed
-            )
+            request_is_unresolved(record.status) && same_mobile_conversation(&record.target, context)
         }) {
             return Err(MobileRequestError::Busy);
         }
-        let rate_limited = {
+        let retry_after_seconds = {
             let attempts = self
                 .recent_submissions
                 .entry(device_id.to_string())
                 .or_default();
             attempts.retain(|attempt| attempt.elapsed() < MOBILE_MESSAGE_RATE_WINDOW);
-            attempts.len() >= MAX_MOBILE_MESSAGES_PER_MINUTE
+            if attempts.len() >= MAX_MOBILE_MESSAGES_PER_MINUTE {
+                attempts.front().map(|oldest| {
+                    let remaining = MOBILE_MESSAGE_RATE_WINDOW.saturating_sub(oldest.elapsed());
+                    (remaining.as_secs() + u64::from(remaining.subsec_nanos() > 0)).max(1)
+                })
+            } else {
+                None
+            }
         };
-        if rate_limited {
-            return Err(MobileRequestError::Busy);
+        if let Some(retry_after_seconds) = retry_after_seconds {
+            return Err(MobileRequestError::RateLimited(retry_after_seconds));
         }
         if self.records.len() >= MAX_REQUEST_RECORDS {
             self.remove_oldest_terminal();
@@ -837,16 +1114,17 @@ impl MobileRequestStore {
         })
     }
 
-    pub(super) fn has_unresolved_submission(&mut self) -> bool {
+    pub(super) fn has_unresolved_for_session(&mut self, target: &MobileCatalogTarget) -> bool {
         self.prune_expired();
         self.records.values().any(|record| {
-            matches!(
-                record.status,
-                MobileRequestStatus::Queued
-                    | MobileRequestStatus::Dispatched
-                    | MobileRequestStatus::Unconfirmed
-            )
+            request_is_unresolved(record.status) && record_target_matches_catalog(record, target)
         })
+    }
+
+    pub(super) fn has_unresolved_for_context(&mut self, target: &MobileConversationContextSnapshot) -> bool {
+        self.prune_expired();
+        self.records.values().any(|record| request_is_unresolved(record.status)
+            && same_mobile_conversation(&record.target, target))
     }
 
     fn prune_expired(&mut self) {
@@ -891,6 +1169,13 @@ impl MobileRequestStore {
             self.records.remove(&request_id);
         }
     }
+}
+
+fn record_target_matches_catalog(record: &MobileRequestRecord, target: &MobileCatalogTarget) -> bool {
+    record.target.instance == target.instance
+        && record.target.project_id == target.project_id
+        && record.target.worktree_id == target.worktree_id
+        && record.target.session_id == target.session_id
 }
 
 impl MobileRequestRecord {
@@ -1147,11 +1432,15 @@ mod tests {
     }
 
     #[test]
-    fn request_queue_rejects_missing_context_empty_text_and_parallel_pending_requests() {
+    fn request_queue_isolates_pending_work_by_conversation_and_serializes_the_same_session() {
         let context = ready_context(9);
+        let mut other_context = context.clone();
+        other_context.session_id = Some("ses_other_conversation".into());
+        other_context.session_title = Some("Outra conversa".into());
         let mut store = MobileRequestStore::default();
         let first_id = "a3df25a0-fc30-4f77-a9ad-a19629f0cae1";
         let second_id = "c3df25a0-fc30-4f77-a9ad-a19629f0cae3";
+        let other_conversation_id = "d3df25a0-fc30-4f77-a9ad-a19629f0cae4";
 
         assert_eq!(
             store.submit("DEVICE_A", payload(first_id, 8, "prompt fixture"), &context),
@@ -1165,6 +1454,13 @@ mod tests {
         store
             .submit("DEVICE_A", payload(first_id, 9, "prompt fixture"), &context)
             .expect("queue first request");
+        assert!(store.has_unresolved_for_context(&context));
+        assert!(!store.has_unresolved_for_context(&other_context));
+        assert_eq!(
+            store.submit("DEVICE_A", payload(first_id, 9, "prompt fixture"), &other_context),
+            Err(MobileRequestError::IdempotencyConflict),
+            "a RequestId/receipt must not be replayed into another session"
+        );
         assert_eq!(
             store.submit(
                 "DEVICE_B",
@@ -1173,6 +1469,11 @@ mod tests {
             ),
             Err(MobileRequestError::Busy)
         );
+        assert!(store.submit(
+            "DEVICE_A",
+            payload(other_conversation_id, 9, "conversation B fixture"),
+            &other_context,
+        ).is_ok(), "an unresolved receipt for conversation A must not block conversation B");
     }
 
     #[test]
@@ -1318,14 +1619,14 @@ mod tests {
             ));
         }
         let rate_limited_id = "ffffffff-ffff-4fff-bfff-ffffffffffff";
-        assert_eq!(
-            store.submit(
-                "DEVICE_A",
-                payload(rate_limited_id, 12, "one too many"),
-                &context
-            ),
-            Err(MobileRequestError::Busy)
-        );
+        match store.submit(
+            "DEVICE_A",
+            payload(rate_limited_id, 12, "one too many"),
+            &context,
+        ) {
+            Err(MobileRequestError::RateLimited(retry_after)) => assert!((1..=60).contains(&retry_after)),
+            other => panic!("esperava limite explícito por dispositivo com Retry-After, recebido {other:?}"),
+        }
     }
 
     #[test]

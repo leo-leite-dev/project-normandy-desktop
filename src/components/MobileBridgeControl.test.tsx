@@ -105,17 +105,21 @@ describe('MobileBridgeControl', () => {
     mobileBridge.claimPendingMessage.mockResolvedValue(null);
     mobileBridge.stop.mockResolvedValue(undefined);
     mobileBridge.status.mockResolvedValue({ running: false, endpoint: null, pairingExpiresAtUnixMs: null, pairedDevices: [] });
-    mobileBridge.start.mockResolvedValue({ running: true, endpoint: 'http://127.0.0.1:41731', pairingQrDataUrl: 'data:image/png;base64,aGVsbG8=', pairingExpiresAtUnixMs: Date.now() + 60_000, pairedDevices: [] });
+    mobileBridge.start.mockResolvedValue({ running: true, endpoint: 'http://127.0.0.1:41731', pairingQrDataUrl: null, pairingExpiresAtUnixMs: null, pairedDevices: [] });
+    mobileBridge.refreshPairing.mockResolvedValue({ pairingQrDataUrl: 'data:image/png;base64,aGVsbG8=', pairingExpiresAtUnixMs: Date.now() + 60_000 });
     mobileBridge.stop.mockResolvedValue(undefined);
     const user = userEvent.setup();
 
     renderControl();
 
-    const startButton = await screen.findByRole('button', { name: 'Iniciar pareamento do gateway móvel' });
+    const startButton = await screen.findByRole('button', { name: 'Iniciar gateway móvel' });
     expect(mobileBridge.status).toHaveBeenCalledTimes(1);
     await user.click(startButton);
     expect(await screen.findByRole('dialog', { name: 'Parear celular' })).toBeTruthy();
-    expect(screen.getByRole('img', { name: 'QR Code de pareamento temporário' })).toBeTruthy();
+    expect(screen.queryByRole('img', { name: 'QR Code de pareamento temporário' })).toBeNull();
+    expect(screen.getByText('Gateway ativo. Gere um QR temporário somente quando for parear um novo dispositivo.')).toBeTruthy();
+    await user.click(screen.getByRole('button', { name: /Gerar QR temporário/ }));
+    expect(await screen.findByRole('img', { name: 'QR Code de pareamento temporário' })).toBeTruthy();
     await user.click(screen.getByRole('button', { name: 'Parar e revogar todos' }));
     await waitFor(() => expect(mobileBridge.stop).toHaveBeenCalledTimes(1));
     expect(screen.getByText('Desligado')).toBeTruthy();
@@ -130,23 +134,43 @@ describe('MobileBridgeControl', () => {
     const user = userEvent.setup();
 
     renderControl();
-    await user.click(await screen.findByRole('button', { name: 'Iniciar pareamento do gateway móvel' }));
+    await user.click(await screen.findByRole('button', { name: 'Iniciar gateway móvel' }));
 
     const alert = await screen.findByRole('alert');
     expect(alert.querySelector('pre')?.textContent).toBe(startupError);
     expect(alert.querySelector('pre')?.getAttribute('title')).toBeNull();
-    expect(screen.getByRole('button', { name: 'Iniciar pareamento do gateway móvel' })).toBeTruthy();
+    expect(screen.getByRole('button', { name: 'Iniciar gateway móvel' })).toBeTruthy();
+  });
+
+  it('surfaces a failed automatic QA start and leaves a manual server retry available', async () => {
+    mobileBridge.setContext.mockResolvedValue(1);
+    mobileBridge.claimPendingMessage.mockResolvedValue(null);
+    const startupError = 'O Tailscale ainda não está conectado.';
+    mobileBridge.status.mockResolvedValue({
+      running: false,
+      endpoint: null,
+      pairingExpiresAtUnixMs: null,
+      pairedDevices: [],
+      startupError,
+    });
+
+    renderControl();
+
+    const alert = await screen.findByRole('alert');
+    expect(alert.querySelector('pre')?.textContent).toBe(startupError);
+    expect(screen.getByRole('button', { name: 'Iniciar gateway móvel' })).toBeTruthy();
+    expect(mobileBridge.start).not.toHaveBeenCalled();
   });
 
   it('starts the gateway even when OpenCode context synchronization fails', async () => {
     mobileBridge.setContext.mockRejectedValue(new Error('context unavailable'));
     mobileBridge.claimPendingMessage.mockResolvedValue(null);
     mobileBridge.status.mockResolvedValue({ running: false, endpoint: null, pairingExpiresAtUnixMs: null, pairedDevices: [] });
-    mobileBridge.start.mockResolvedValue({ running: true, endpoint: 'http://127.0.0.1:41731', pairingQrDataUrl: 'data:image/png;base64,aGVsbG8=', pairingExpiresAtUnixMs: Date.now() + 60_000, pairedDevices: [] });
+    mobileBridge.start.mockResolvedValue({ running: true, endpoint: 'http://127.0.0.1:41731', pairingQrDataUrl: null, pairingExpiresAtUnixMs: null, pairedDevices: [] });
     const user = userEvent.setup();
 
     renderControl();
-    await user.click(await screen.findByRole('button', { name: 'Iniciar pareamento do gateway móvel' }));
+    await user.click(await screen.findByRole('button', { name: 'Iniciar gateway móvel' }));
 
     expect(mobileBridge.start).toHaveBeenCalledTimes(1);
     expect(await screen.findByRole('dialog', { name: 'Parear celular' })).toBeTruthy();
@@ -156,12 +180,14 @@ describe('MobileBridgeControl', () => {
     mobileBridge.setContext.mockResolvedValue(1);
     mobileBridge.claimPendingMessage.mockResolvedValue(null);
     mobileBridge.status.mockResolvedValue({ running: false, endpoint: null, pairingExpiresAtUnixMs: null, pairedDevices: [] });
-    mobileBridge.start.mockResolvedValue({ running: true, endpoint: 'http://127.0.0.1:41731', pairingQrDataUrl: 'data:image/png;base64,aGVsbG8=', pairingExpiresAtUnixMs: Date.now() + 60_000, pairedDevices: [] });
+    mobileBridge.start.mockResolvedValue({ running: true, endpoint: 'http://127.0.0.1:41731', pairingQrDataUrl: null, pairingExpiresAtUnixMs: null, pairedDevices: [] });
+    mobileBridge.refreshPairing.mockResolvedValue({ pairingQrDataUrl: 'data:image/png;base64,aGVsbG8=', pairingExpiresAtUnixMs: Date.now() + 60_000 });
     mobileBridge.cancelPairing.mockResolvedValue(true);
     const user = userEvent.setup();
 
     renderControl();
-    await user.click(await screen.findByRole('button', { name: 'Iniciar pareamento do gateway móvel' }));
+    await user.click(await screen.findByRole('button', { name: 'Iniciar gateway móvel' }));
+    await user.click(await screen.findByRole('button', { name: /Gerar QR temporário/ }));
     await user.click(await screen.findByRole('button', { name: 'Fechar QR de pareamento' }));
 
     await waitFor(() => expect(mobileBridge.cancelPairing).toHaveBeenCalledTimes(1));
@@ -177,12 +203,14 @@ describe('MobileBridgeControl', () => {
       .mockResolvedValue({ running: true, endpoint: 'http://127.0.0.1:41731', pairingExpiresAtUnixMs: null, pairedDevices: [] })
       .mockResolvedValueOnce({ running: false, endpoint: null, pairingExpiresAtUnixMs: null, pairedDevices: [] })
       .mockResolvedValueOnce({ running: true, endpoint: 'http://127.0.0.1:41731', pairingExpiresAtUnixMs: null, pairedDevices: [{ deviceId, expiresAtUnixMs: Date.now() + 60_000 }] });
-    mobileBridge.start.mockResolvedValue({ running: true, endpoint: 'http://127.0.0.1:41731', pairingQrDataUrl: 'data:image/png;base64,aGVsbG8=', pairingExpiresAtUnixMs: Date.now() + 60_000, pairedDevices: [] });
+    mobileBridge.start.mockResolvedValue({ running: true, endpoint: 'http://127.0.0.1:41731', pairingQrDataUrl: null, pairingExpiresAtUnixMs: null, pairedDevices: [] });
+    mobileBridge.refreshPairing.mockResolvedValue({ pairingQrDataUrl: 'data:image/png;base64,aGVsbG8=', pairingExpiresAtUnixMs: Date.now() + 60_000 });
     mobileBridge.revokeDevice.mockResolvedValue(true);
     const user = userEvent.setup();
 
     renderControl();
-    await user.click(await screen.findByRole('button', { name: 'Iniciar pareamento do gateway móvel' }));
+    await user.click(await screen.findByRole('button', { name: 'Iniciar gateway móvel' }));
+    await user.click(await screen.findByRole('button', { name: /Gerar QR temporário/ }));
     await user.click(screen.getByRole('button', { name: 'Verificar pareamento' }));
     expect(await screen.findByText('Celular pareado')).toBeTruthy();
     await user.click(screen.getByRole('button', { name: 'Revogar' }));
@@ -194,11 +222,14 @@ describe('MobileBridgeControl', () => {
     mobileBridge.claimPendingMessage.mockResolvedValue(null);
     const deviceId = 'B'.repeat(22);
     mobileBridge.status.mockResolvedValue({ running: false, endpoint: null, pairingExpiresAtUnixMs: null, pairedDevices: [] });
-    mobileBridge.start.mockResolvedValue({ running: true, endpoint: 'http://127.0.0.1:41731', pairingQrDataUrl: 'data:image/png;base64,aGVsbG8=', pairingExpiresAtUnixMs: Date.now() + 60_000, pairedDevices: [] });
+    mobileBridge.start.mockResolvedValue({ running: true, endpoint: 'http://127.0.0.1:41731', pairingQrDataUrl: null, pairingExpiresAtUnixMs: null, pairedDevices: [] });
+    mobileBridge.refreshPairing.mockResolvedValue({ pairingQrDataUrl: 'data:image/png;base64,aGVsbG8=', pairingExpiresAtUnixMs: Date.now() + 60_000 });
     const user = userEvent.setup();
 
     renderControl();
-    await user.click(await screen.findByRole('button', { name: 'Iniciar pareamento do gateway móvel' }));
+    await user.click(await screen.findByRole('button', { name: 'Iniciar gateway móvel' }));
+    expect(screen.queryByRole('img', { name: 'QR Code de pareamento temporário' })).toBeNull();
+    await user.click(await screen.findByRole('button', { name: /Gerar QR temporário/ }));
     expect(await screen.findByRole('img', { name: 'QR Code de pareamento temporário' })).toBeTruthy();
     await waitFor(() => expect(pairEvent.callback).not.toBeNull());
 
@@ -215,13 +246,13 @@ describe('MobileBridgeControl', () => {
     mobileBridge.status
       .mockResolvedValue({ running: true, endpoint: 'http://127.0.0.1:41731', pairingExpiresAtUnixMs: null, pairedDevices: [] })
       .mockResolvedValueOnce({ running: false, endpoint: null, pairingExpiresAtUnixMs: null, pairedDevices: [] });
-    mobileBridge.start.mockResolvedValue({ running: true, endpoint: 'http://127.0.0.1:41731', pairingQrDataUrl: 'data:image/png;base64,b2xk', pairingExpiresAtUnixMs: Date.now() - 1, pairedDevices: [] });
+    mobileBridge.start.mockResolvedValue({ running: true, endpoint: 'http://127.0.0.1:41731', pairingQrDataUrl: null, pairingExpiresAtUnixMs: null, pairedDevices: [] });
     mobileBridge.refreshPairing.mockResolvedValue({ pairingQrDataUrl: 'data:image/png;base64,bmV3', pairingExpiresAtUnixMs: Date.now() + 60_000 });
     const user = userEvent.setup();
 
     renderControl();
-    await user.click(await screen.findByRole('button', { name: 'Iniciar pareamento do gateway móvel' }));
-    expect(await screen.findByText('O QR expirou ou ainda não foi gerado.')).toBeTruthy();
+    await user.click(await screen.findByRole('button', { name: 'Iniciar gateway móvel' }));
+    expect(await screen.findByText('Gateway ativo. Gere um QR temporário somente quando for parear um novo dispositivo.')).toBeTruthy();
     await user.click(screen.getByRole('button', { name: /Gerar QR temporário/ }));
 
     expect(await screen.findByRole('img', { name: 'QR Code de pareamento temporário' })).toBeTruthy();
@@ -270,7 +301,7 @@ describe('MobileBridgeControl', () => {
     const user = userEvent.setup();
 
     renderControl();
-    await user.click(await screen.findByRole('button', { name: 'Iniciar pareamento do gateway móvel' }));
+    await user.click(await screen.findByRole('button', { name: 'Iniciar gateway móvel' }));
 
     expect(await screen.findByRole('dialog', { name: 'Parear celular' })).toBeTruthy();
     expect(screen.getAllByText(/Celular pareado/)).toHaveLength(2);
@@ -360,6 +391,71 @@ describe('MobileBridgeControl', () => {
     await waitFor(() => expect(screen.queryByText(/Último envio ·/)).toBeNull());
     await waitFor(() => expect(screen.getAllByRole('alert').some((alert) =>
       alert.textContent?.includes('gateway não encontrou esse recibo'))).toBe(true));
+  });
+
+  it('authorizes a catalog-selected mobile target independently of the Desktop active session', async () => {
+    const requestId = 'acb3ec4d-1f2a-4fb8-8c3b-7342f78cc991';
+    const target = {
+      contextRevision: 2,
+      instance: 'project' as const,
+      projectId: 'c'.repeat(36),
+      worktreeId: 'd'.repeat(36),
+      sessionId: 'ses_mobile_selected',
+      projectLabel: 'Projeto selecionado no celular',
+      worktreeLabel: 'feature/chat',
+      sessionTitle: 'Conversa mobile',
+      modelProviderId: 'fixture-provider',
+      modelId: 'fixture-model',
+      modelVariant: null,
+      modelLabel: 'fixture-provider/fixture-model',
+      canSubmit: true,
+      blockedReason: null,
+    };
+    const validateTarget = vi.fn(async () => true);
+    mobileBridge.status.mockResolvedValue({ running: true, endpoint: 'http://127.0.0.1:41731', pairingExpiresAtUnixMs: null, pairedDevices: [] });
+    mobileBridge.setContext.mockResolvedValue(1);
+    mobileBridge.claimPendingMessage.mockResolvedValueOnce(null).mockResolvedValueOnce({
+      requestId, contextRevision: 2, text: 'mensagem no destino independente', target,
+    }).mockResolvedValue(null);
+    mobileBridge.completeMessage.mockResolvedValue(true);
+    mobileBridge.messageStatus.mockResolvedValue({
+      requestId, status: 'completed', error: null, contextRevision: 2,
+      target: {
+        instance: 'project', projectId: target.projectId, worktreeId: target.worktreeId,
+        sessionId: target.sessionId, modelProviderId: target.modelProviderId,
+        modelId: target.modelId, modelVariant: target.modelVariant,
+      },
+      openCodeRequestId: 'msg_mobile_selected',
+    });
+    submitPrompt.mockImplementationOnce(async (_id, _text, _target, onSubmitted, onOutcome) => {
+      onSubmitted();
+      onOutcome({ status: 'completed', openCodeRequestId: 'msg_mobile_selected' });
+      return true;
+    });
+
+    render(<MobileBridgeControl
+      nativeAvailable
+      activeContext={activeContext}
+      validateTarget={validateTarget}
+      onSendPrompt={submitPrompt}
+    />);
+    await waitFor(() => expect(messageEvent.callback).not.toBeNull());
+    await act(async () => { messageEvent.callback?.({ payload: requestId }); });
+
+    await waitFor(() => expect(submitPrompt).toHaveBeenCalledWith(
+      requestId,
+      'mensagem no destino independente',
+      target,
+      expect.any(Function),
+      expect.any(Function),
+    ));
+    expect(validateTarget).toHaveBeenCalledWith(target);
+    await waitFor(() => expect(mobileBridge.completeMessage).toHaveBeenCalledWith(requestId, 'completed', null, 'msg_mobile_selected'));
+    expect(mobileBridge.messageStatus).toHaveBeenCalledWith(requestId, {
+      instance: 'project', projectId: target.projectId, worktreeId: target.worktreeId,
+      sessionId: target.sessionId, modelProviderId: target.modelProviderId,
+      modelId: target.modelId, modelVariant: target.modelVariant,
+    });
   });
 
   it('rejects a queued mobile prompt when its context revision is stale', async () => {

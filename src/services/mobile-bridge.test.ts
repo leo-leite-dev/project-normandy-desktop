@@ -54,19 +54,42 @@ describe('mobileBridge service', () => {
     await expect(mobileBridge.status()).rejects.toThrow('fora do loopback local');
   });
 
-  it('returns a temporary QR image, never a text bearer token', async () => {
+  it('accepts bounded QA startup diagnostics without leaking into endpoint state', async () => {
+    invoke.mockResolvedValueOnce({
+      running: false,
+      endpoint: null,
+      pairingExpiresAtUnixMs: null,
+      pairedDevices: [],
+      startupError: 'O Tailscale ainda não está conectado.',
+    });
+    await expect(mobileBridge.status()).resolves.toMatchObject({
+      running: false,
+      startupError: 'O Tailscale ainda não está conectado.',
+    });
+
+    invoke.mockResolvedValueOnce({
+      running: false,
+      endpoint: null,
+      pairingExpiresAtUnixMs: null,
+      pairedDevices: [],
+      startupError: 'x'.repeat(2_001),
+    });
+    await expect(mobileBridge.status()).rejects.toThrow('diagnóstico de inicialização');
+  });
+
+  it('starts the local gateway without creating a temporary QR invitation', async () => {
     invoke.mockResolvedValueOnce({
       endpoint: 'http://127.0.0.1:41731',
-      pairingQrDataUrl: 'data:image/png;base64,aGVsbG8=',
-      pairingExpiresAtUnixMs: 1_900_000_000_000,
+      pairingQrDataUrl: null,
+      pairingExpiresAtUnixMs: null,
       pairedDevices: [],
     });
 
     await expect(mobileBridge.start()).resolves.toEqual({
       running: true,
       endpoint: 'http://127.0.0.1:41731',
-      pairingExpiresAtUnixMs: 1_900_000_000_000,
-      pairingQrDataUrl: 'data:image/png;base64,aGVsbG8=',
+      pairingExpiresAtUnixMs: null,
+      pairingQrDataUrl: null,
       pairedDevices: [],
     });
     expect(invoke).toHaveBeenCalledWith('mobile_bridge_start');

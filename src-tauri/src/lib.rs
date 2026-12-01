@@ -7390,6 +7390,261 @@ async fn opencode_auto_messages(
     Ok(chat_history_for_frontend(normalized))
 }
 
+const MOBILE_CHAT_HISTORY_LIMIT: usize = 80;
+const MOBILE_CHAT_MESSAGE_TEXT_LIMIT: usize = 4_000;
+const MOBILE_CHAT_HISTORY_RESPONSE_LIMIT: usize = 1024 * 1024;
+const LEGACY_QUESTION_TOOL_FALLBACK: &str = "[Normandy Desktop] Se precisar de esclarecimento, faça a pergunta diretamente em texto normal no chat. Não use a ferramenta `question`.";
+
+fn mobile_history_delivery_annotations(
+    messages: &[serde_json::Value],
+    session_active: Option<bool>,
+) -> HashMap<String, (String, Option<String>)> {
+    let mut annotations = HashMap::new();
+    let mut turn_user_ids = Vec::new();
+    let mut responded_user_ids = Vec::new();
+
+    for message in messages {
+        let info = &message["info"];
+        match info["role"].as_str() {
+            Some("user") => {
+                if let Some(id) = info["id"].as_str() {
+                    turn_user_ids.push(id.to_string());
+                }
+            }
+            Some("assistant") => {
+                let has_public_content = message["parts"].as_array().is_some_and(|parts| {
+                    parts.iter().any(|part| {
+                        part["type"].as_str() == Some("file")
+                            || (part["type"].as_str() == Some("text")
+                                && part["text"].as_str().is_some_and(|text| !text.trim().is_empty()))
+                    })
+                });
+                if has_public_content {
+                    if let Some(parent_id) = info["parentID"].as_str() {
+                        responded_user_ids.push(parent_id.to_string());
+                    }
+                }
+            }
+            Some("idle") => {
+                let outcome = info["outcome"].as_str().unwrap_or("interrupted");
+                let request_ids = info["requestIDs"]
+                    .as_array()
+                    .into_iter()
+                    .flatten()
+                    .filter_map(serde_json::Value::as_str)
+                    .map(str::to_string)
+                    .collect::<Vec<_>>();
+                let request_ids = if request_ids.is_empty() {
+                    info["parentID"].as_str().map(str::to_string).into_iter().collect()
+                } else {
+                    request_ids
+                };
+                let has_response = request_ids.iter().any(|id| responded_user_ids.contains(id));
+                let error = info["error"]["message"]
+                    .as_str()
+                    .map(|message| bounded_text(&redact_command_secrets(message), 2_000));
+                let (status, error) = match outcome {
+                    "succeeded" if has_response => ("completed", None),
+                    "succeeded" => (
+                        "failed",
+                        Some("OpenCode concluiu a execução sem publicar resposta pública.".into()),
+                    ),
+                    "failed" => (
+                        "failed",
+                        Some(error.unwrap_or_else(|| "OpenCode encerrou a execução com falha.".into())),
+                    ),
+                    _ => ("failed", Some("A execução OpenCode foi interrompida.".into())),
+                };
+                for id in request_ids {
+                    annotations.insert(id, (status.to_string(), error.clone()));
+                }
+                turn_user_ids.clear();
+                responded_user_ids.clear();
+            }
+            _ => {}
+        }
+    }
+
+    for id in turn_user_ids {
+        if responded_user_ids.contains(&id) {
+            annotations.insert(id, ("completed".into(), None));
+        } else if session_active == Some(true) {
+            annotations.insert(id, ("executing".into(), None));
+        } else {
+            annotations.insert(id, ("unknown".into(), None));
+        }
+    }
+    annotations
+}
+
+fn mobile_chat_display_text(role: &str, text: &str) -> String {
+    if role == "user" {
+        if let Some(original) = text.strip_suffix(LEGACY_QUESTION_TOOL_FALLBACK) {
+            return original.trim_end().to_string();
+        }
+    }
+    text.to_string()
+}
+
+async fn mobile_bridge_history_for_session(
+    service: OpenCodeService,
+    directory: String,
+    session_id: String,
+) -> Result<serde_json::Value, String> {
+    if !valid_session_id(&session_id) {
+        return Err("Identificador de sessão inválido.".into());
+    }
+    let target = service.target(true)?;
+    let directory = verified_project_session_directory(
+        &target.base_url,
+        directory,
+        &session_id,
+        &target.credentials,
+    )
+    .await?;
+    let raw_messages = opencode_v2::messages_for_directory(
+        &target.base_url,
+        &target.version,
+        &directory,
+        &session_id,
+        &target.credentials,
+    )
+    .await?;
+    let normalized = opencode_v2::history(&serde_json::json!({ "data": raw_messages }), &session_id)?;
+    let session_active = opencode_v2::session_is_active(
+        &target.base_url,
+        &session_id,
+        &target.credentials,
+    )
+    .await
+    .ok();
+    let annotations = mobile_history_delivery_annotations(&normalized, session_active);
+    let mut messages = chat_history_for_frontend(normalized)
+        .into_iter()
+        .filter_map(|message| {
+            let info = message.get("info")?;
+            let id = info.get("id")?.as_str()?;
+            let role = info.get("role")?.as_str()?;
+            if info.get("sessionID").and_then(serde_json::Value::as_str) != Some(session_id.as_str())
+                || !matches!(role, "user" | "assistant")
+            {
+                return None;
+            }
+            let text = message.get("parts")?.as_array()?.iter()
+                .filter(|part| part.get("type").and_then(serde_json::Value::as_str) == Some("text"))
+                .filter_map(|part| part.get("text").and_then(serde_json::Value::as_str))
+                .collect::<Vec<_>>().join("\n");
+            if text.trim().is_empty() { return None; }
+            let text = mobile_chat_display_text(role, &text);
+            let text = bounded_text(&redact_command_secrets(&text), MOBILE_CHAT_MESSAGE_TEXT_LIMIT);
+            let (delivery_status, delivery_error) = if role == "user" {
+                annotations.get(id).cloned().map_or((None, None), |(status, error)| {
+                    (Some(status), error)
+                })
+            } else {
+                (None, None)
+            };
+            Some(serde_json::json!({
+                "id": id,
+                "sessionId": session_id,
+                "role": role,
+                "text": text,
+                "deliveryStatus": delivery_status,
+                "deliveryError": delivery_error,
+                "createdAt": info.get("time").and_then(|time| time.get("created")).and_then(serde_json::Value::as_u64),
+            }))
+        })
+        .collect::<Vec<_>>();
+    let has_more = messages.len() > MOBILE_CHAT_HISTORY_LIMIT;
+    if has_more {
+        messages.drain(..messages.len() - MOBILE_CHAT_HISTORY_LIMIT);
+    }
+    let response = serde_json::json!({
+        "sessionId": session_id,
+        "messages": messages,
+        "hasMore": has_more,
+        "sessionActive": session_active,
+    });
+    if serde_json::to_vec(&response)
+        .map_err(|_| "O histórico do chat não pôde ser serializado.".to_string())?
+        .len() > MOBILE_CHAT_HISTORY_RESPONSE_LIMIT
+    {
+        return Err("O histórico excede o limite seguro do cliente móvel.".into());
+    }
+    Ok(response)
+}
+
+async fn mobile_bridge_create_session(
+    service: OpenCodeService,
+    mut target: mobile_bridge::requests::MobileCatalogTarget,
+    title: String,
+    model: mobile_bridge::requests::MobileModelSelection,
+) -> Result<mobile_bridge::requests::MobileCatalogTarget, String> {
+    let directory = project_catalog_directory(Some(target.directory.clone()))?;
+    let server = service.target(true)?;
+    let snapshot = opencode_v2::provider_snapshot(&server.base_url, &directory, &server.credentials).await?;
+    let connected = snapshot["catalog"]["connected"].as_array().is_some_and(|providers|
+        providers.iter().any(|provider| provider.as_str() == Some(model.provider_id.as_str())));
+    let provider = snapshot["catalog"]["all"].as_array().and_then(|providers| providers.iter()
+        .find(|provider| provider["id"].as_str() == Some(model.provider_id.as_str())));
+    let details = provider.and_then(|provider| provider["models"].get(&model.model_id));
+    let model_is_text_capable = details.is_some_and(|details| {
+        details["capabilities"]["input"]["text"].as_bool() == Some(true)
+            && details["capabilities"]["output"]["text"].as_bool() == Some(true)
+            && model.variant.as_deref().is_none_or(|variant| details["variants"].get(variant).is_some())
+    });
+    if !connected || !model_is_text_capable {
+        return Err("O modelo selecionado não está conectado ou não aceita entrada/saída de texto neste projeto.".into());
+    }
+
+    let session = opencode_v2::create_session_with_title(
+        &server.base_url, &directory, &title, &server.credentials,
+    ).await?;
+    validate_project_session_location(&directory, session.directory.as_deref())?;
+    if !valid_session_id(&session.id) {
+        return Err("O OpenCode criou uma sessão com identificador inválido.".into());
+    }
+    let provider_label = provider.and_then(|provider| provider["name"].as_str()).unwrap_or(&model.provider_id).to_string();
+    let model_label = details.and_then(|details| details["name"].as_str()).unwrap_or(&model.model_id).to_string();
+    let display_model_label = bounded_text(&format!("{provider_label}/{model_label}"), 160);
+    target.session_id = Some(session.id);
+    target.session_title = Some(bounded_text(&title, 160));
+    target.model_provider_id = Some(model.provider_id);
+    target.model_id = Some(model.model_id);
+    target.model_variant = model.variant;
+    target.model_label = Some(display_model_label);
+    target.provider_ready = true;
+    Ok(target)
+}
+
+async fn mobile_bridge_delete_session(
+    service: OpenCodeService,
+    target: mobile_bridge::requests::MobileCatalogTarget,
+) -> Result<bool, String> {
+    let project_id = target.project_id.as_deref().ok_or("A sessão não possui projeto.")?;
+    let worktree_id = target.worktree_id.as_deref().ok_or("A sessão não possui worktree.")?;
+    let session_id = target.session_id.as_deref().ok_or("A sessão não possui identificador.")?;
+    if target.instance != "project" || project_id.trim().is_empty() || worktree_id.trim().is_empty()
+        || !valid_session_id(session_id) {
+        return Err("A exclusão foi bloqueada porque o destino não corresponde a um projeto/worktree válido.".into());
+    }
+    let server = service.target(true)?;
+    verified_project_session_directory(
+        &server.base_url,
+        target.directory.clone(),
+        session_id,
+        &server.credentials,
+    ).await?;
+    let active_session_ids = opencode_v2::active_session_ids(&server.base_url, &server.credentials).await?;
+    if active_session_ids.contains(session_id) {
+        return Ok(false);
+    }
+    if !opencode_v2::delete_session(&server.base_url, session_id, &server.credentials).await? {
+        return Err("O OpenCode não confirmou a exclusão da conversa.".into());
+    }
+    Ok(true)
+}
+
 #[tauri::command]
 async fn opencode_auto_activity_history(
     directory: String,
@@ -11814,6 +12069,10 @@ pub fn run() {
             app.state::<mobile_bridge::MobileBridge>()
                 .configure_web_push_store(pairing_store_dir, &app.config().identifier)
                 .map_err(std::io::Error::other)?;
+            mobile_bridge::mobile_bridge_auto_start_qa(
+                app.handle().clone(),
+                app.state::<mobile_bridge::MobileBridge>().inner(),
+            );
             let service = app.state::<OpenCodeService>();
             let planning_enabled = read_structured_planning_preference(app.handle())
                 .map_err(|error| std::io::Error::other(error))?;
@@ -11823,6 +12082,43 @@ pub fn run() {
             service
                 .configure_project_profile(app.handle())
                 .map_err(|error| std::io::Error::other(error))?;
+            let mobile_history_service = service.inner().clone();
+            app.state::<mobile_bridge::MobileBridge>()
+                .set_history_reader(Arc::new(move |directory, session_id| {
+                    tauri::async_runtime::block_on(mobile_bridge_history_for_session(
+                        mobile_history_service.clone(), directory, session_id,
+                    ))
+                }))
+                .map_err(std::io::Error::other)?;
+            let mobile_session_service = service.inner().clone();
+            app.state::<mobile_bridge::MobileBridge>()
+                .set_session_creator(Arc::new(move |target, title, model| {
+                    tauri::async_runtime::block_on(mobile_bridge_create_session(
+                        mobile_session_service.clone(), target, title, model,
+                    ))
+                }))
+                .map_err(std::io::Error::other)?;
+            let mobile_session_delete_service = service.inner().clone();
+            let mobile_session_delete_app = app.handle().clone();
+            app.state::<mobile_bridge::MobileBridge>()
+                .set_session_deleter(Arc::new(move |target| {
+                    let deleted_identity = serde_json::json!({
+                        "projectId": target.project_id.clone(),
+                        "worktreeId": target.worktree_id.clone(),
+                        "sessionId": target.session_id.clone(),
+                    });
+                    let deleted = tauri::async_runtime::block_on(mobile_bridge_delete_session(
+                        mobile_session_delete_service.clone(), target,
+                    ))?;
+                    if deleted {
+                        let _ = mobile_session_delete_app.emit(
+                            mobile_bridge::MOBILE_BRIDGE_SESSION_DELETED_EVENT,
+                            deleted_identity,
+                        );
+                    }
+                    Ok(deleted)
+                }))
+                .map_err(std::io::Error::other)?;
             let bridge = app.state::<normandy_qa_bridge::NormandyQaBridge>();
             let registry = app.state::<project_registry::ProjectRegistryService>();
             bridge
@@ -12103,6 +12399,7 @@ mod tests {
         take_sse_frame, task_progress_from_todowrite, task_progress_proposal,
         validate_local_autonomy_schedule, validate_local_mirror_generation_prompt,
         validate_mirror_autonomy_start, validate_mirror_memory, validate_personal_model_selection,
+        mobile_chat_display_text, mobile_history_delivery_annotations,
         workspace_session_snapshot_from_messages,
         verify_generated_portrait_sources, verify_mirror_response_sources,
         verify_personal_reflection_source, wait_for_personal_provider_error,
@@ -12130,6 +12427,77 @@ mod tests {
     use url::Url;
 
     static NETWORK_TEST_LOCK: Mutex<()> = Mutex::new(());
+
+    #[test]
+    fn mobile_history_hides_only_legacy_internal_question_guidance() {
+        let legacy = format!(
+            "Pergunta real do usuário.\n\n{}",
+            super::LEGACY_QUESTION_TOOL_FALLBACK
+        );
+        assert_eq!(
+            mobile_chat_display_text("user", &legacy),
+            "Pergunta real do usuário."
+        );
+        assert_eq!(mobile_chat_display_text("assistant", &legacy), legacy);
+        assert_eq!(
+            mobile_chat_display_text("user", "Texto que apenas menciona Normandy Desktop"),
+            "Texto que apenas menciona Normandy Desktop"
+        );
+    }
+
+    #[test]
+    fn mobile_history_distinguishes_completed_failed_executing_and_unknown_turns() {
+        let messages = vec![
+            serde_json::json!({
+                "info":{"id":"msg_failed","role":"user"},
+                "parts":[{"type":"text","text":"falha"}]
+            }),
+            serde_json::json!({
+                "info":{"id":"idle_failed","role":"idle","outcome":"failed","requestIDs":["msg_failed"],"error":{"message":"Provider auth failed"}},
+                "parts":[]
+            }),
+            serde_json::json!({
+                "info":{"id":"msg_completed","role":"user"},
+                "parts":[{"type":"text","text":"concluída"}]
+            }),
+            serde_json::json!({
+                "info":{"id":"msg_assistant","role":"assistant","parentID":"msg_completed"},
+                "parts":[{"type":"text","text":"resposta real"}]
+            }),
+            serde_json::json!({
+                "info":{"id":"idle_completed","role":"idle","outcome":"succeeded","requestIDs":["msg_completed"]},
+                "parts":[]
+            }),
+            serde_json::json!({
+                "info":{"id":"msg_no_response","role":"user"},
+                "parts":[{"type":"text","text":"sem resposta textual"}]
+            }),
+            serde_json::json!({
+                "info":{"id":"idle_no_response","role":"idle","outcome":"succeeded","requestIDs":["msg_no_response"]},
+                "parts":[]
+            }),
+            serde_json::json!({
+                "info":{"id":"msg_unknown","role":"user"},
+                "parts":[{"type":"text","text":"sem recibo"}]
+            }),
+        ];
+        let inactive = mobile_history_delivery_annotations(&messages, Some(false));
+        assert_eq!(inactive["msg_failed"].0, "failed");
+        assert_eq!(inactive["msg_failed"].1.as_deref(), Some("Provider auth failed"));
+        assert_eq!(inactive["msg_completed"], ("completed".into(), None));
+        assert_eq!(inactive["msg_no_response"].0, "failed");
+        assert!(inactive["msg_no_response"].1.as_deref().unwrap_or_default().contains("resposta pública"));
+        assert_eq!(inactive["msg_unknown"], ("unknown".into(), None));
+
+        let active = mobile_history_delivery_annotations(
+            &[serde_json::json!({
+                "info":{"id":"msg_running","role":"user"},
+                "parts":[{"type":"text","text":"ainda processando"}]
+            })],
+            Some(true),
+        );
+        assert_eq!(active["msg_running"], ("executing".into(), None));
+    }
 
     #[test]
     fn workspace_session_snapshot_projects_messages_and_activity_from_one_history() {

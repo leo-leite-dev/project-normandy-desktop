@@ -1,0 +1,14 @@
+**/build/
+**/.gradle/
+**/node_modules/
+**/dist/
+**/.idea/
+**/.cxx/
+**/local.properties
+**/*.apk
+**/*.aab
+**/*.jks
+**/*.keystore
+.env
+.env.*
+!.env.example

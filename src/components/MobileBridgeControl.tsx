@@ -8,6 +8,8 @@ import '../styles/mobile-bridge.scss';
 interface Props {
   nativeAvailable: boolean;
   activeContext: MobileBridgeContextInput;
+  modelCatalogDiagnostic?: string | null;
+  validateTarget?: (target: MobileBridgeContextSnapshot) => Promise<boolean>;
   onSendPrompt: (
     requestId: string,
     text: string,
@@ -42,7 +44,7 @@ function mobileReceiptStatusLabel(status: MobileBridgeRequestReceipt['status']):
   }
 }
 
-export function MobileBridgeControl({ nativeAvailable, activeContext, onSendPrompt }: Props) {
+export function MobileBridgeControl({ nativeAvailable, activeContext, modelCatalogDiagnostic = null, validateTarget, onSendPrompt }: Props) {
   const [running, setRunning] = useState(false);
   const [loading, setLoading] = useState(nativeAvailable);
   const [busy, setBusy] = useState(false);
@@ -61,12 +63,12 @@ export function MobileBridgeControl({ nativeAvailable, activeContext, onSendProm
   const registeredContextSignatureRef = useRef<string | null>(null);
   const registeredContextRevisionRef = useRef<number | null>(null);
   const contextSyncQueueRef = useRef<Promise<unknown>>(Promise.resolve());
-  const mobileHandlerRef = useRef({ context: activeContext, onSendPrompt });
+  const mobileHandlerRef = useRef({ context: activeContext, validateTarget, onSendPrompt });
   const drainingMobileRequestsRef = useRef(false);
   const pendingMobileDrainRef = useRef(false);
   activeContextRef.current = activeContext;
   contextSignatureRef.current = contextSignature;
-  mobileHandlerRef.current = { context: activeContext, onSendPrompt };
+  mobileHandlerRef.current = { context: activeContext, validateTarget, onSendPrompt };
 
   const syncContext = async (context: MobileBridgeContextInput, signature: string): Promise<number> => {
     const pending = contextSyncQueueRef.current
@@ -154,11 +156,19 @@ export function MobileBridgeControl({ nativeAvailable, activeContext, onSendProm
         if (!request) continue;
         const current = mobileHandlerRef.current;
         const signature = JSON.stringify(current.context);
-        if (registeredContextSignatureRef.current !== signature
-          || registeredContextRevisionRef.current !== request.contextRevision
-          || request.target.contextRevision !== request.contextRevision
-          || !request.target.canSubmit
-          || !mobileTargetMatchesContext(request.target, current.context)) {
+        const matchesDesktopContext = mobileTargetMatchesContext(request.target, current.context);
+        let targetAuthorized = matchesDesktopContext
+          && registeredContextSignatureRef.current === signature
+          && registeredContextRevisionRef.current === request.contextRevision;
+        if (!targetAuthorized && current.validateTarget) {
+          try {
+            targetAuthorized = await current.validateTarget(request.target);
+          } catch {
+            targetAuthorized = false;
+          }
+        }
+        if (request.target.contextRevision !== request.contextRevision
+          || !request.target.canSubmit || !targetAuthorized) {
           const outcome: MobileBridgeSendOutcome = { status: 'failed', errorCode: 'contextChanged' };
           await completeAndReadReceipt(request.requestId, request.contextRevision, request.target, outcome).catch((reason: unknown) => {
             setError(mobileBridgeErrorMessage(reason));
@@ -213,6 +223,7 @@ export function MobileBridgeControl({ nativeAvailable, activeContext, onSendProm
           setRunning(status.running);
           setPairedDevices(status.pairedDevices);
           setPairingExpiresAt(status.pairingExpiresAtUnixMs);
+          setError(status.startupError ?? null);
         }
       })
       .catch((reason: unknown) => {
@@ -315,7 +326,6 @@ export function MobileBridgeControl({ nativeAvailable, activeContext, onSendProm
   const toggleBridge = async () => {
     if (running) {
       setPairingOpen(true);
-      if (!pairingQrDataUrl && pairedDevices.length === 0) await refreshPairing();
       return;
     }
     setBusy(true);
@@ -323,9 +333,10 @@ export function MobileBridgeControl({ nativeAvailable, activeContext, onSendProm
     try {
       const status = await mobileBridge.start();
       setRunning(status.running);
-      setPairingQrDataUrl(status.pairingQrDataUrl);
-      setPairingExpiresAt(status.pairingExpiresAtUnixMs);
+      setPairingQrDataUrl(null);
+      setPairingExpiresAt(null);
       setPairedDevices(status.pairedDevices);
+      setError(status.startupError ?? null);
       setPairingOpen(true);
     } catch (reason) {
       setError(mobileBridgeErrorMessage(reason));
@@ -338,11 +349,7 @@ export function MobileBridgeControl({ nativeAvailable, activeContext, onSendProm
     setBusy(true);
     setError(null);
     try {
-      const status = await mobileBridge.status();
-      setRunning(status.running);
-      setPairedDevices(status.pairedDevices);
-      setPairingExpiresAt(status.pairingExpiresAtUnixMs);
-      if (!status.running) throw new Error('Inicie o gateway e o Tailscale Serve antes de renovar o convite.');
+      if (!running) throw new Error('Inicie o gateway e o Tailscale Serve antes de renovar o convite.');
       const invitation = await mobileBridge.refreshPairing();
       setPairingQrDataUrl(invitation.pairingQrDataUrl);
       setPairingExpiresAt(invitation.pairingExpiresAtUnixMs);
@@ -426,7 +433,7 @@ export function MobileBridgeControl({ nativeAvailable, activeContext, onSendProm
       <button
         type="button"
         className="mobile-bridge-control__toggle"
-        aria-label={running ? 'Abrir pareamento do gateway móvel' : 'Iniciar pareamento do gateway móvel'}
+        aria-label={running ? 'Abrir pareamento do gateway móvel' : 'Iniciar gateway móvel'}
         aria-pressed={running}
         aria-busy={loading || busy}
         title={`${label}. Gateway HTTP restrito a 127.0.0.1; HTTPS Tailscale apenas para dispositivos autorizados.`}
@@ -438,6 +445,7 @@ export function MobileBridgeControl({ nativeAvailable, activeContext, onSendProm
         <span className="mobile-bridge-control__state">{loading ? 'Verificando' : running ? 'Local ativo' : 'Desligado'}</span>
         <span className="mobile-bridge-control__dot" aria-hidden="true" />
       </button>
+      {modelCatalogDiagnostic && <p className="mobile-bridge-model-catalog-status" role="status">{modelCatalogDiagnostic}</p>}
       {error && (
         <section className="mobile-bridge-error-toast" role="alert" aria-labelledby="mobile-bridge-error-title" aria-live="assertive">
           <div className="mobile-bridge-error-toast__heading">
@@ -483,7 +491,7 @@ export function MobileBridgeControl({ nativeAvailable, activeContext, onSendProm
             ) : pairedDevices.length >= 2 ? (
               <p className="mobile-bridge-pairing__expired" role="status">Limite de celulares pareados atingido. Revogue um dispositivo para gerar outro QR.</p>
             ) : pairedDevices.length === 0 ? (
-              <p className="mobile-bridge-pairing__expired" role="status">O QR expirou ou ainda não foi gerado.</p>
+              <p className="mobile-bridge-pairing__expired" role="status">Gateway ativo. Gere um QR temporário somente quando for parear um novo dispositivo.</p>
             ) : null}
             {lastReceipt
               && lastReceipt.target.instance === activeContext.instance

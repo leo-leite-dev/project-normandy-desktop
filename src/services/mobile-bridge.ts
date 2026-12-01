@@ -1,14 +1,32 @@
 import { invoke } from '@tauri-apps/api/core';
 import type { ModelSelection } from './opencode';
+import type { MobileCatalogModelOptionInput } from './mobile-catalog';
 
 export const MOBILE_BRIDGE_PAIRED_EVENT = 'normandy:mobile-bridge-paired';
 export const MOBILE_BRIDGE_MESSAGE_EVENT = 'normandy:mobile-bridge-message';
+export const MOBILE_BRIDGE_SESSION_DELETED_EVENT = 'normandy:mobile-bridge-session-deleted';
+
+export interface MobileBridgeSessionDeletedEvent {
+  projectId: string;
+  worktreeId: string;
+  sessionId: string;
+}
+
+export function parseMobileBridgeSessionDeletedEvent(value: unknown): MobileBridgeSessionDeletedEvent {
+  const event = objectValue(value);
+  const validId = (item: unknown): item is string => typeof item === 'string' && /^[A-Za-z0-9_-]{1,128}$/.test(item);
+  if (!validId(event.projectId) || !validId(event.worktreeId) || !validId(event.sessionId)) {
+    throw new Error('O aviso de exclusão de sessão móvel não passou na validação.');
+  }
+  return { projectId: event.projectId, worktreeId: event.worktreeId, sessionId: event.sessionId };
+}
 
 export interface MobileBridgeStatus {
   running: boolean;
   endpoint: string | null;
   pairingExpiresAtUnixMs: number | null;
   pairedDevices: PairedMobileDevice[];
+  startupError?: string | null;
 }
 
 export interface PairedMobileDevice {
@@ -52,10 +70,10 @@ export interface MobileBridgeCatalogTargetInput {
   instance: 'project';
   projectId: string;
   worktreeId: string;
-  sessionId: string;
+  sessionId: string | null;
   projectLabel: string;
   worktreeLabel: string;
-  sessionTitle: string;
+  sessionTitle: string | null;
   modelProviderId: string | null;
   modelId: string | null;
   modelVariant: string | null;
@@ -64,7 +82,7 @@ export interface MobileBridgeCatalogTargetInput {
   providerReady: boolean;
 }
 
-export interface MobileBridgeCatalogEntry extends Omit<MobileBridgeCatalogTargetInput, 'directory' | 'providerReady' | 'instance' | 'modelProviderId' | 'modelId' | 'modelVariant'> {}
+export interface MobileBridgeCatalogEntry extends Omit<MobileBridgeCatalogTargetInput, 'directory' | 'providerReady' | 'instance'> {}
 
 export interface MobileBridgeContextSnapshot extends Omit<MobileBridgeContextInput, 'connected' | 'sending' | 'targetReady' | 'providerReady' | 'directory'> {
   contextRevision: number;
@@ -164,12 +182,18 @@ function parseStatus(value: unknown): MobileBridgeStatus {
   if (pairingExpiry !== null && (typeof pairingExpiry !== 'number' || !Number.isFinite(pairingExpiry))) {
     throw new Error('A validade do pareamento retornada pelo sistema não é válida.');
   }
+  const startupError = result.startupError;
+  if (startupError !== undefined && startupError !== null
+    && (typeof startupError !== 'string' || startupError.length > 2_000 || /[\u0000-\u0008\u000b\u000c\u000e-\u001f\u007f]/.test(startupError))) {
+    throw new Error('O diagnóstico de inicialização do Mobile Bridge não é válido.');
+  }
   const pairedDevices = parsePairedDevices(result.pairedDevices);
   return {
     running: result.running,
     endpoint,
     pairingExpiresAtUnixMs: pairingExpiry as number | null,
     pairedDevices,
+    ...(startupError !== undefined ? { startupError: typeof startupError === 'string' ? startupError : null } : {}),
   };
 }
 
@@ -503,8 +527,8 @@ export const mobileBridge = {
     }
     return result;
   },
-  setCatalog: async (targets: MobileBridgeCatalogTargetInput[]): Promise<number> =>
-    invoke<number>('mobile_bridge_catalog_set', { targets }),
+  setCatalog: async (targets: MobileBridgeCatalogTargetInput[], models: MobileCatalogModelOptionInput[]): Promise<number> =>
+    invoke<number>('mobile_bridge_catalog_set', { targets, models }),
   publishOrchestratorApproval: async (card: MobileOrchestratorApprovalCard): Promise<void> => {
     await invoke<void>('mobile_bridge_orchestrator_approval_publish', { card });
   },

@@ -16,7 +16,7 @@ import { VisualPreviewPanel } from './components/VisualPreviewPanel';
 import { MainNavigation, type WorkspaceSection } from './components/MainNavigation';
 import { readStartupView, writeStartupView } from './services/startup-view';
 import { ExecutionPresentationContext, TaskOperationNavigationContext, WorkspaceSectionContext } from './components/WorkspaceSectionContext';
-import { ACTIVITY_STREAM_RECONNECT_EVENT, modelSelectionFromHistory, openCode, personalProvidersWithConfiguredModels, type ActivityStreamReconnectRequest } from './services/opencode';
+import { ACTIVITY_STREAM_RECONNECT_EVENT, modelSelectionFromHistory, openCode, personalProvidersWithConfiguredModels, type ActivityStreamReconnectRequest, type ProviderCatalogSnapshot } from './services/opencode';
 import type { ActivityDismissal, ChatAttachment, ChatMessage, ChatWorkMode, ConnectionState, InstructionContextStatus, LocalMirrorGeneratorStatus, LocalMirrorVisionRunResult, LocalMirrorVisionStatus, ManualTaskCompletion, MirrorImageGeneratorCatalog, OpenCodeHealth, OpenCodeRuntimeEvent, OpenCodeSession, OpenCodeSessionDisplayState, PersonalProviderCatalogState, ProjectPreviewImage, ProjectVisualAnalysis, ProjectVisualAssetSelection, SessionActivity, SessionExecutionStatus, StructuredPlanningSettings, TaskChangeRecord, TaskConclusion, TaskProgressSnapshot, VisualPreviewConversation, VisualPreviewRecord } from './types';
 import type { ImageGeneratorSelection, ModelSelection, Provider, ProviderAccount, ProviderAuthMethod } from './services/opencode';
 import { CONTINUATION_PROMPT, executionStatusFromRuntimeEvent, executionStatusLabel, mergeSessionActivity, reconcileQuestionActivity, unsupportedQuestionExpired } from './services/opencode-events';
@@ -50,7 +50,8 @@ import { normandyQaBridge } from './services/normandy-qa-bridge';
 import { requireOpenRpScreenshotResponse, sendCapturedOpenRpScreenshot } from './services/openrp-qa-screenshot';
 import { readTaskContinuationAuthorization, reserveAutomaticContinuation, setTaskContinuationAuthorization, TASK_CONTINUATION_AUTHORIZATION_EVENT, taskNeedsContinuation, type TaskContinuationAuthorizationRequest, type TaskContinuationScope } from './services/task-continuation';
 import { workspaceSlotsStore } from './services/workspace-slots';
-import { mobileModelSelectionFromTarget, mobileOpenCodeOutcome, mobileOpenCodeOutcomeFromHistory, mobileOutcomeAfterSendError, mobileRequestErrorCode, type MobileBridgeContextInput, type MobileBridgeContextSnapshot, type MobileBridgeSendOutcome } from './services/mobile-bridge';
+import { MOBILE_BRIDGE_SESSION_DELETED_EVENT, mobileBridge, mobileModelSelectionFromTarget, mobileOpenCodeOutcome, mobileOpenCodeOutcomeFromHistory, mobileOutcomeAfterSendError, mobileRequestErrorCode, parseMobileBridgeSessionDeletedEvent, type MobileBridgeCatalogTargetInput, type MobileBridgeContextInput, type MobileBridgeContextSnapshot, type MobileBridgeSendOutcome } from './services/mobile-bridge';
+import { buildMobileCatalogModelOptions, buildMobileCatalogTargets, diagnoseMobileModelCatalog, type MobileModelCatalogDiagnostic } from './services/mobile-catalog';
 
 const MirrorDialog = lazy(() => import('./components/MirrorDialog').then((module) => ({ default: module.MirrorDialog })));
 const ProjectPanel = lazy(() => import('./components/ProjectPanel').then((module) => ({ default: module.ProjectPanel })));
@@ -72,6 +73,29 @@ function executionStatusForOperation(operation: OperationReference): SessionExec
     case 'failed': return 'failed';
     case 'interrupted': return 'interrupted';
     case 'cancelled': return 'cancelled';
+  }
+}
+
+function mobileModelCatalogDiagnosticMessage(diagnostics: MobileModelCatalogDiagnostic[]): string {
+  if (diagnostics.length === 0) {
+    return 'OpenCode QA: a worktree Normandy-Mobile-Android não foi encontrada no catálogo de projetos publicado.';
+  }
+  if (diagnostics.length > 1) {
+    return 'OpenCode QA: há mais de uma worktree Normandy-Mobile-Android; o destino de modelos está ambíguo.';
+  }
+  const diagnostic = diagnostics[0];
+  if (!diagnostic) return 'OpenCode QA: o diagnóstico do catálogo não está disponível.';
+  switch (diagnostic.state) {
+    case 'provider_query_failed':
+      return 'OpenCode QA: a consulta autenticada do catálogo falhou para Normandy-Mobile-Android; a falha foi preservada como diagnóstico, não como lista vazia.';
+    case 'no_connected_provider':
+      return 'OpenCode QA: a consulta foi concluída, mas nenhum provider está conectado nesta worktree.';
+    case 'no_connected_text_model':
+      return `OpenCode QA: ${diagnostic.connectedProviderCount} provider(s) conectado(s), mas nenhum modelo de chat com texto foi publicado nesta worktree.`;
+    case 'models_available':
+      return diagnostic.gpt6LunaMediumAvailable
+        ? `OpenCode QA: ${diagnostic.connectedTextModelCount} modelo(s) de texto conectado(s); GPT-6 Luna/Medium está disponível.`
+        : `OpenCode QA: ${diagnostic.connectedTextModelCount} modelo(s) de texto conectado(s); GPT-6 Luna/Medium não consta no catálogo.`;
   }
 }
 
@@ -292,6 +316,7 @@ interface MobileSendTarget {
   modelProviderId: string;
   modelId: string;
   modelVariant: string | null;
+  deviceSelection?: boolean;
 }
 
 function mobileTargetMatches(expected: MobileSendTarget, current: MobileSendTarget | null): boolean {
@@ -314,6 +339,10 @@ function mobileSnapshotMatchesTarget(snapshot: MobileBridgeContextSnapshot, targ
     && snapshot.modelProviderId === target.modelProviderId
     && snapshot.modelId === target.modelId
     && snapshot.modelVariant === target.modelVariant;
+}
+
+function mobileCatalogTargetKey(projectId: string, worktreeId: string, sessionId: string): string {
+  return JSON.stringify([projectId, worktreeId, sessionId]);
 }
 
 function App() {
@@ -573,7 +602,79 @@ function App() {
     : sessionId ? selectedModels[workspaceSessionKey(workspaceContext, sessionId)] ?? workspaceSessionState.selectedModel ?? contextualDefaultModel : contextualDefaultModel;
   const mobileBridgeContextRef = useRef<MobileBridgeContextInput | null>(null);
   const mobileSendTargetRef = useRef<MobileSendTarget | null>(null);
+  const mobileCatalogTargetsRef = useRef(new Map<string, MobileBridgeCatalogTargetInput>());
+  const [mobileModelCatalogDiagnostic, setMobileModelCatalogDiagnostic] = useState<string | null>(null);
+  const [workspaceSlotsRevision, setWorkspaceSlotsRevision] = useState(0);
+  const mobileCatalogPublishRevisionRef = useRef(0);
+  const mobileCatalogPublishQueueRef = useRef<Promise<void>>(Promise.resolve());
+  useEffect(() => workspaceSlotsStore.subscribe(() => setWorkspaceSlotsRevision((revision) => revision + 1)), []);
+  const mobileSendTargetForSnapshot = async (snapshot: MobileBridgeContextSnapshot): Promise<{ mobileTarget: MobileSendTarget; sendTarget: SendCellTarget } | null> => {
+    if (snapshot.instance !== 'project' || !snapshot.canSubmit || !snapshot.projectId || !snapshot.worktreeId || !snapshot.sessionId) return null;
+    const projectRecord = projectRegistrySnapshotRef.current?.projects.find((item) => item.id === snapshot.projectId);
+    const worktree = projectRecord?.worktrees.find((item) => item.id === snapshot.worktreeId);
+    const model = mobileModelSelectionFromTarget(snapshot);
+    const published = mobileCatalogTargetsRef.current.get(mobileCatalogTargetKey(snapshot.projectId, snapshot.worktreeId, snapshot.sessionId));
+    if (!worktree || !model || (published
+      && normalizedDirectory(worktree.directory) !== normalizedDirectory(published.directory))) return null;
+    if (!published) {
+      const realSession = await openCode.sessions(worktree.directory)
+        .then((items) => items.some((item) => item.id === snapshot.sessionId))
+        .catch(() => false);
+      if (!realSession) return null;
+    }
+    const providers = await openCode.providerCatalog(worktree.directory).catch(() => null);
+    const provider = providers?.catalog.all.find((item) => item.id === model.providerID);
+    const details = provider?.models?.[model.modelID];
+    const modelReady = Boolean(providers
+      && providers.catalog.connected.includes(model.providerID)
+      && details?.capabilities?.input?.text === true
+      && details.capabilities.output?.text !== false
+      && (!model.variant || model.variant === 'default' || Object.prototype.hasOwnProperty.call(details.variants ?? {}, model.variant)));
+    if (!modelReady || !details) return null;
+    const modelLabel = `${provider?.name ?? model.providerID}/${details.name ?? model.modelID}${model.variant && model.variant !== 'default' ? ` · ${model.variant}` : ''}`;
+    const authorizedTarget: MobileBridgeCatalogTargetInput = {
+      instance: 'project',
+      projectId: snapshot.projectId,
+      worktreeId: snapshot.worktreeId,
+      sessionId: snapshot.sessionId,
+      projectLabel: snapshot.projectLabel,
+      worktreeLabel: snapshot.worktreeLabel ?? worktree.directory.split(/[\\/]/).filter(Boolean).at(-1) ?? 'Worktree',
+      sessionTitle: snapshot.sessionTitle ?? snapshot.sessionId,
+      modelProviderId: model.providerID,
+      modelId: model.modelID,
+      modelVariant: model.variant ?? null,
+      modelLabel,
+      directory: worktree.directory,
+      providerReady: true,
+    };
+    mobileCatalogTargetsRef.current.set(mobileCatalogTargetKey(snapshot.projectId, snapshot.worktreeId, snapshot.sessionId), authorizedTarget);
+    const context: WorkspaceContext = {
+      instance: 'project', projectId: snapshot.projectId, worktreeId: snapshot.worktreeId, directory: worktree.directory,
+    };
+    return {
+      mobileTarget: {
+        instance: 'project', projectId: snapshot.projectId, worktreeId: snapshot.worktreeId,
+        directory: worktree.directory, sessionId: snapshot.sessionId,
+        modelProviderId: model.providerID, modelId: model.modelID, modelVariant: model.variant ?? null,
+        deviceSelection: true,
+      },
+      sendTarget: {
+        slotIndex: workspaceSlotsStore.findSlotIndex(snapshot.projectId, snapshot.worktreeId) ?? -1,
+        context, sessionId: snapshot.sessionId, directory: worktree.directory, personal: false, model,
+      },
+    };
+  };
   const mobileTargetStillCurrent = (target: MobileSendTarget) => {
+    if (target.deviceSelection) {
+      const published = target.projectId && target.worktreeId
+        ? mobileCatalogTargetsRef.current.get(mobileCatalogTargetKey(target.projectId, target.worktreeId, target.sessionId))
+        : undefined;
+      return Boolean(published?.providerReady
+        && normalizedDirectory(published.directory) === normalizedDirectory(target.directory)
+        && published.modelProviderId === target.modelProviderId
+        && published.modelId === target.modelId
+        && (published.modelVariant ?? null) === (target.modelVariant ?? null));
+    }
     const current = mobileSendTargetRef.current;
     const context = mobileBridgeContextRef.current;
     return mobileTargetMatches(target, current)
@@ -1510,6 +1611,38 @@ function App() {
       void taskOperationListener.then((unlisten) => unlisten());
       void previewAcceptedListener.then((unlisten) => unlisten());
       void previewExecutionListener.then((unlisten) => unlisten());
+    };
+  }, []);
+
+  useEffect(() => {
+    let disposed = false;
+    let unlisten: (() => void) | null = null;
+    void listen<unknown>(MOBILE_BRIDGE_SESSION_DELETED_EVENT, (event) => {
+      let deleted: ReturnType<typeof parseMobileBridgeSessionDeletedEvent>;
+      try {
+        deleted = parseMobileBridgeSessionDeletedEvent(event.payload);
+      } catch {
+        return;
+      }
+      const projectRecord = projectRegistrySnapshotRef.current?.projects.find((project) => project.id === deleted.projectId);
+      const worktree = projectRecord?.worktrees.find((item) => item.id === deleted.worktreeId);
+      if (!worktree) return;
+      const context: WorkspaceContext = {
+        instance: 'project', projectId: deleted.projectId, worktreeId: deleted.worktreeId, directory: worktree.directory,
+      };
+      const workspace = workspaceStateStore.get(context);
+      if (!workspace.sessions.some((session) => session.id === deleted.sessionId)) return;
+      workspaceStateStore.patchWorkspace(context, {
+        sessions: workspace.sessions.filter((session) => session.id !== deleted.sessionId),
+        ...(workspace.selectedSessionId === deleted.sessionId ? { selectedSessionId: null } : {}),
+      });
+    }).then((stop) => {
+      if (disposed) stop();
+      else unlisten = stop;
+    }).catch(() => undefined);
+    return () => {
+      disposed = true;
+      unlisten?.();
     };
   }, []);
 
@@ -3938,6 +4071,7 @@ function App() {
     const cellSetExecutionStatus = (value: SessionExecutionStatus) => { if (!patchCellSession({ executionStatus: value })) setExecutionStatus(value); };
     const cellSetSessionId = (value: string | null) => {
       if (!sendTarget) { setSessionId(value); return; }
+      if (mobileTarget) return;
       if (sendTarget.context.projectId && sendTarget.context.worktreeId) {
         workspaceSlotsStore.setSessionForWorkspace(sendTarget.slotIndex, sendTarget.context.projectId, sendTarget.context.worktreeId, value);
       }
@@ -4548,9 +4682,10 @@ function App() {
     cellSetError(null); cellSetSending(true);
     cellSetExecutionError(null);
     cellSetExecutionStatus('preparing');
-    workspaceStateStore.patchWorkspace(requestWorkspaceContext, { selectedSessionId: existingSession });
+    if (!mobileTarget) workspaceStateStore.patchWorkspace(requestWorkspaceContext, { selectedSessionId: existingSession });
     if (existingSession) workspaceStateStore.patchSession(requestWorkspaceContext, existingSession, {
-      sending: true, canCancel: true, executionStatus: 'preparing', executionError: null, selectedModel: requestModel,
+      sending: true, canCancel: true, executionStatus: 'preparing', executionError: null,
+      ...(!mobileTarget ? { selectedModel: requestModel } : {}),
     });
     let activeSession = mobileTarget?.sessionId ?? cellActiveSession;
     let backendSessionStillActive: boolean | null = false;
@@ -4568,14 +4703,14 @@ function App() {
         activeSession = created.id;
         if (!sendTarget) activeSessionRef.current = created.id;
         cellActiveSession = created.id;
-        if (sendTarget && sendTarget.context.projectId && sendTarget.context.worktreeId) {
+        if (!mobileTarget && sendTarget && sendTarget.context.projectId && sendTarget.context.worktreeId) {
           workspaceSlotsStore.setSessionForWorkspace(sendTarget.slotIndex, sendTarget.context.projectId, sendTarget.context.worktreeId, created.id);
         }
         if (!sendTarget) cellSetSessionId(created.id);
         workspaceStateStore.patchSession(requestWorkspaceContext, created.id, { selectedModel: requestModel });
         await taskCoordinator.attachSession(requestWorkspaceContext, operationId, created.id);
         workspaceStateStore.patchWorkspace(requestWorkspaceContext, {
-          selectedSessionId: created.id,
+          ...(!mobileTarget ? { selectedSessionId: created.id } : {}),
           sessions: [...workspaceStateStore.get(requestWorkspaceContext).sessions.filter((session) => session.id !== created.id), created],
         });
         const progressKey = sessionActivityKey(cellPersonal ? 'personal' : 'project', created.id, cellDirectory);
@@ -4730,7 +4865,7 @@ function App() {
           : null,
         error: null,
       });
-      workspaceStateStore.patchWorkspace(requestWorkspaceContext, { selectedSessionId: receivedSessionId });
+      if (!mobileTarget) workspaceStateStore.patchWorkspace(requestWorkspaceContext, { selectedSessionId: receivedSessionId });
       trackedOperationStatus = mobileModelMismatch ? 'failed' : 'completed';
       if (reply.trim() && ownsVisibleConversation) {
         const time = new Date().toLocaleTimeString('pt-BR', { hour: '2-digit', minute: '2-digit' });
@@ -5409,6 +5544,88 @@ function App() {
       }
     : null;
 
+  const mobileCatalogInputSignature = useMemo(() => {
+    const registryWorktrees = projectRegistrySnapshot?.projects.flatMap((projectRecord) => {
+      const availability = projectRegistrySnapshot.availability.find((item) => item.projectId === projectRecord.id);
+      if (availability?.available === false) return [];
+      return projectRecord.worktrees.map((worktree) => {
+        const context = { instance: 'project' as const, projectId: projectRecord.id, worktreeId: worktree.id, directory: worktree.directory };
+        const state = workspaceStateStore.get(context);
+        return [projectRecord.id, worktree.id, worktree.directory, projectRecord.name,
+          state.sessions.map(({ id, title }) => [id, title]), state.defaultModel,
+          Object.entries(state.sessionStates).map(([id, session]) => [id, session.selectedModel])];
+      });
+    }) ?? [];
+    const providerModelSignature = providers ? {
+      connected: connectedProviders,
+      models: providers.map((provider) => [provider.id, Object.entries(provider.models ?? {}).map(([id, model]) => [id, model.capabilities, Object.keys(model.variants ?? {})])]),
+    } : null;
+    return JSON.stringify({ registryWorktrees, slotRefreshHint: workspaceSlotsStore.get().slots, providerModelSignature });
+  }, [projectRegistrySnapshot, workspaceRevision, workspaceSlotsRevision, providers, connectedProviders]);
+
+  useEffect(() => {
+    if (!isTauri() || !projectRegistrySnapshot) return;
+    const revision = ++mobileCatalogPublishRevisionRef.current;
+    void (async () => {
+      const projectHealth = await openCode.health(true);
+      if (!projectHealth.healthy) return;
+      const registryWorktrees = projectRegistrySnapshot.projects.flatMap((projectRecord) => {
+        const availability = projectRegistrySnapshot.availability.find((item) => item.projectId === projectRecord.id);
+        if (availability?.available === false) return [];
+        return projectRecord.worktrees.map((worktree) => ({ projectRecord, worktree }));
+      });
+      const worktrees = await Promise.all(registryWorktrees.map(async ({ projectRecord, worktree }) => {
+        const context = { instance: 'project' as const, projectId: projectRecord.id, worktreeId: worktree.id, directory: worktree.directory };
+        const workspace = workspaceStateStore.get(context);
+        let sessions: OpenCodeSession[];
+        try {
+          sessions = await openCode.sessions(worktree.directory);
+        } catch {
+          return null;
+        }
+        let providers: ProviderCatalogSnapshot | null = null;
+        let providerCatalogFailed = false;
+        try {
+          providers = await openCode.providerCatalog(worktree.directory);
+        } catch {
+          providerCatalogFailed = true;
+        }
+        return {
+          projectId: projectRecord.id,
+          worktreeId: worktree.id,
+          directory: worktree.directory,
+          projectLabel: projectRecord.name,
+          worktreeLabel: worktree.directory.split(/[\\/]/).filter(Boolean).at(-1) ?? 'principal',
+          sessions,
+          modelBySession: Object.fromEntries(Object.entries(workspace.sessionStates).map(([sessionId, state]) => [sessionId, state.selectedModel ?? undefined])),
+          defaultModel: workspace.defaultModel,
+          providers,
+          providerCatalogFailed,
+        };
+      }));
+      if (mobileCatalogPublishRevisionRef.current !== revision) return;
+      const availableWorktrees = worktrees.filter((worktree): worktree is NonNullable<typeof worktree> => worktree !== null);
+      if (registryWorktrees.length > 0 && availableWorktrees.length === 0) return;
+      const targets = buildMobileCatalogTargets(availableWorktrees);
+      const models = buildMobileCatalogModelOptions(availableWorktrees);
+      const targetWorktreeDiagnostics = availableWorktrees
+        .map((worktree) => diagnoseMobileModelCatalog(worktree, models))
+        .filter((diagnostic) => diagnostic.worktreeLabel.toLocaleLowerCase('en-US') === 'normandy-mobile-android');
+      setMobileModelCatalogDiagnostic(mobileModelCatalogDiagnosticMessage(targetWorktreeDiagnostics));
+      mobileCatalogPublishQueueRef.current = mobileCatalogPublishQueueRef.current
+        .catch(() => undefined)
+        .then(async () => {
+          if (mobileCatalogPublishRevisionRef.current === revision) {
+            await mobileBridge.setCatalog(targets, models);
+            mobileCatalogTargetsRef.current = new Map(targets
+              .filter((target): target is MobileBridgeCatalogTargetInput & { sessionId: string } => target.sessionId !== null)
+              .map((target) => [mobileCatalogTargetKey(target.projectId, target.worktreeId, target.sessionId), target]));
+          }
+        });
+      await mobileCatalogPublishQueueRef.current;
+    })().catch(() => undefined);
+  }, [connection, mobileCatalogInputSignature, personalMode]);
+
   if (!startupReady) {
     return <main className="startup-restore" role="status" aria-live="polite">Restaurando seu último espaço…</main>;
   }
@@ -5438,19 +5655,21 @@ function App() {
             currentModel={selectedModel}
             enabled={isTauri() && !personalMode && activeConnection === 'connected' && Boolean(sessionId && workspaceContext.projectId && workspaceContext.worktreeId)}
           />
-          <MobileBridgeControl
-            nativeAvailable={isTauri()}
-            activeContext={activeMobileContext}
-            onSendPrompt={(requestId, text, target, onSubmitted, onMobileOutcome) => {
-              const current = mobileSendTargetRef.current;
-              if (!current || !target.canSubmit) {
-                setExecutionError('O projeto, a sessão ou o modelo mudou. Atualize o contexto no celular antes de enviar.');
-                onMobileOutcome({ status: 'failed', errorCode: 'desktopBlocked' });
-                return Promise.resolve(false);
+            <MobileBridgeControl
+              nativeAvailable={isTauri()}
+              activeContext={activeMobileContext}
+              modelCatalogDiagnostic={mobileModelCatalogDiagnostic}
+            validateTarget={async (target) => (await mobileSendTargetForSnapshot(target)) !== null}
+            onSendPrompt={async (requestId, text, target, onSubmitted, onMobileOutcome) => {
+              const resolved = await mobileSendTargetForSnapshot(target);
+              if (resolved) {
+                return sendMessage(text, [], undefined, onSubmitted, 'general', null, undefined,
+                  resolved.mobileTarget, requestId, onMobileOutcome, resolved.sendTarget);
               }
-              if (!mobileSnapshotMatchesTarget(target, current)) {
-                setExecutionError('O contexto ativo mudou antes do envio. Atualize o destino no celular antes de tentar novamente.');
-                onMobileOutcome({ status: 'failed', errorCode: 'contextChanged' });
+              const current = mobileSendTargetRef.current;
+              if (!current || !target.canSubmit || !mobileSnapshotMatchesTarget(target, current)) {
+                setExecutionError('O projeto, worktree, sessão ou modelo não corresponde mais ao catálogo real. Atualize no celular antes de enviar.');
+                onMobileOutcome({ status: 'failed', errorCode: 'desktopBlocked' });
                 return Promise.resolve(false);
               }
               return sendMessage(text, [], undefined, onSubmitted, 'general', null, undefined, current, requestId, onMobileOutcome);

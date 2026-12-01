@@ -193,16 +193,8 @@ impl PairingState {
         ))
     }
 
-    pub(super) fn create_invitation_if_available(
-        &mut self,
-        https_origin: &str,
-    ) -> Result<Option<(PairingInvitation, Zeroizing<String>)>, String> {
-        self.prune_expired();
+    pub(super) fn set_expected_origin(&mut self, https_origin: &str) {
         self.expected_origin = Some(https_origin.trim_end_matches('/').to_string());
-        if self.devices.len() >= MAX_PAIRED_DEVICES {
-            return Ok(None);
-        }
-        self.create_invitation(https_origin).map(Some)
     }
 
     pub(super) fn pairing_expiry(&mut self) -> Option<u64> {
@@ -249,16 +241,24 @@ impl PairingState {
         self.prune_expired();
         self.failed_attempts
             .retain(|attempt| attempt.elapsed() < PAIRING_FAILURE_WINDOW);
-        if self.failed_attempts.len() >= MAX_PAIRING_FAILURES {
-            return Err(PairingError::TooManyRequests);
-        }
-
         let authenticated_device = session_cookie
             .and_then(|token| self.device_for_token(token))
             .or_else(|| authorization
                 .and_then(|value| value.strip_prefix("Bearer "))
                 .and_then(|token| self.device_for_token(token)));
-        authenticated_device.ok_or_else(|| self.record_failure_result(PairingError::Unauthorized))
+        if let Some(device_id) = authenticated_device {
+            return Ok(device_id);
+        }
+        if self.failed_attempts.len() >= MAX_PAIRING_FAILURES {
+            return Err(PairingError::TooManyRequests);
+        }
+        Err(self.record_failure_result(PairingError::Unauthorized))
+    }
+
+    pub(super) fn retry_after_seconds(&self) -> Option<u64> {
+        let oldest_failure = self.failed_attempts.first()?;
+        let remaining = PAIRING_FAILURE_WINDOW.saturating_sub(oldest_failure.elapsed());
+        Some((remaining.as_secs() + u64::from(remaining.subsec_nanos() > 0)).max(1))
     }
 
     fn device_for_token(&self, token: &str) -> Option<String> {
@@ -419,6 +419,38 @@ impl PairingState {
             device.expires_at = Instant::now() - Duration::from_secs(1);
             device.expires_at_unix_ms = 0;
         }
+    }
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+
+    #[test]
+    fn pairing_rate_limit_preserves_valid_auth_and_exposes_retry_after() {
+        let mut state = PairingState::default();
+        let device_id = "D".repeat(22);
+        let token = "T".repeat(43);
+        state.devices.insert(device_id.clone(), DeviceCredential {
+            token_digest: Sha256::digest(token.as_bytes()).into(),
+            expires_at: Instant::now() + DEVICE_TOKEN_TTL,
+            expires_at_unix_ms: SystemTime::now()
+                .duration_since(UNIX_EPOCH)
+                .expect("system clock")
+                .as_millis() as u64 + DEVICE_TOKEN_TTL_SECONDS * 1_000,
+        });
+
+        for attempt in 0..MAX_PAIRING_FAILURES {
+            let result = state.authenticate(Some("Bearer invalid-token"), None);
+            if attempt + 1 == MAX_PAIRING_FAILURES {
+                assert_eq!(result, Err(PairingError::TooManyRequests));
+            } else {
+                assert_eq!(result, Err(PairingError::Unauthorized));
+            }
+        }
+        assert!(state.retry_after_seconds().is_some_and(|seconds| (1..=60).contains(&seconds)));
+        assert_eq!(state.authenticate(Some(&format!("Bearer {token}")), None), Ok(device_id));
+        assert_eq!(state.authenticate(Some("Bearer invalid-token"), None), Err(PairingError::TooManyRequests));
     }
 }
 

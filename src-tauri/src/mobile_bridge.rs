@@ -28,6 +28,7 @@ const MAX_HEADER_BYTES: usize = 8 * 1024;
 const MAX_HEADERS: usize = 32;
 const MAX_BODY_BYTES: usize = 16 * 1024;
 const MAX_PAIRING_PAGE_BYTES: u64 = 60 * 1024;
+const MAX_MOBILE_HISTORY_RESPONSE_BYTES: usize = 1024 * 1024;
 const IO_TIMEOUT: Duration = Duration::from_secs(2);
 const HEALTH_BODY: &[u8] = br#"{"healthy":true,"apiVersion":1}"#;
 const PAIR_PAGE: &str = include_str!("mobile_bridge_pairing.html");
@@ -37,19 +38,28 @@ const PWA_MANIFEST: &str = r##"{"name":"Normandy Mobile Bridge","short_name":"No
 const TAURI_ICON_ICO: &[u8] = include_bytes!("../icons/icon.ico");
 const MOBILE_BRIDGE_PAIRED_EVENT: &str = "normandy:mobile-bridge-paired";
 const MOBILE_BRIDGE_MESSAGE_EVENT: &str = "normandy:mobile-bridge-message";
+pub(crate) const MOBILE_BRIDGE_SESSION_DELETED_EVENT: &str = "normandy:mobile-bridge-session-deleted";
+const MOBILE_BRIDGE_QA_IDENTIFIER: &str = "com.normandy.desktop.qa";
 const MOBILE_SESSION_COOKIE: &str = "normandy_mobile_session";
 const MOBILE_SESSION_COOKIE_MAX_AGE_SECONDS: u64 = pairing::DEVICE_TOKEN_TTL_SECONDS;
 
 type PairEventEmitter = Arc<dyn Fn(pairing::PairedDeviceSummary) + Send + Sync>;
 type MobileMessageEmitter = Arc<dyn Fn(String) -> Result<(), String> + Send + Sync>;
+type MobileHistoryReader = Arc<dyn Fn(String, String) -> Result<serde_json::Value, String> + Send + Sync>;
+type MobileSessionCreator = Arc<dyn Fn(requests::MobileCatalogTarget, String, requests::MobileModelSelection) -> Result<requests::MobileCatalogTarget, String> + Send + Sync>;
+type MobileSessionDeleter = Arc<dyn Fn(requests::MobileCatalogTarget) -> Result<bool, String> + Send + Sync>;
 
 pub(crate) struct MobileBridge {
     running: Mutex<Option<RunningBridge>>,
+    startup_error: Mutex<Option<String>>,
     pairing_store: Mutex<Option<Arc<pairing_store::ProtectedPairingStore>>>,
     web_push_store: Arc<Mutex<Option<Arc<Mutex<push_store::ProtectedPushStore>>>>>,
     tailscale: Arc<dyn ServeController>,
     mobile_context: Arc<Mutex<requests::MobileContextStore>>,
     mobile_catalog: Arc<Mutex<requests::MobileCatalogStore>>,
+    history_reader: Arc<Mutex<Option<MobileHistoryReader>>>,
+    session_creator: Arc<Mutex<Option<MobileSessionCreator>>>,
+    session_deleter: Arc<Mutex<Option<MobileSessionDeleter>>>,
     orchestrator_approvals: Arc<Mutex<requests::OrchestratorApprovalStore>>,
 }
 
@@ -74,6 +84,7 @@ struct RunningBridge {
     pairing: Arc<Mutex<pairing::PairingState>>,
     mobile_requests: Arc<Mutex<requests::MobileRequestStore>>,
     serve_route: ServeRoute,
+    _serve_guard: Option<ServeStartupGuard>,
 }
 
 #[derive(Serialize)]
@@ -92,6 +103,7 @@ pub(crate) struct BridgeStatus {
     endpoint: Option<String>,
     pairing_expires_at_unix_ms: Option<u64>,
     paired_devices: Vec<pairing::PairedDeviceSummary>,
+    startup_error: Option<String>,
 }
 
 #[derive(Serialize)]
@@ -109,8 +121,64 @@ struct ServeRoute {
 }
 
 trait ServeController: Send + Sync {
+    fn acquire_start_guard(&self) -> Result<Option<ServeStartupGuard>, String> {
+        Ok(None)
+    }
+
+    fn recovery_target(&self) -> Result<Option<SocketAddr>, String> {
+        Ok(None)
+    }
+
     fn start(&self, target: SocketAddr) -> Result<ServeRoute, String>;
     fn stop(&self, route: &ServeRoute) -> Result<(), String>;
+}
+
+#[cfg(windows)]
+struct ServeStartupGuard(windows_sys::Win32::Foundation::HANDLE);
+
+#[cfg(windows)]
+unsafe impl Send for ServeStartupGuard {}
+
+#[cfg(windows)]
+impl ServeStartupGuard {
+    fn acquire() -> Result<Self, String> {
+        use windows_sys::Win32::Foundation::{CloseHandle, WAIT_OBJECT_0};
+        use windows_sys::Win32::System::Threading::{CreateSemaphoreW, WaitForSingleObject};
+
+        let name = "Local\\Normandy.MobileBridge.TailscaleServe.v1"
+            .encode_utf16()
+            .chain(std::iter::once(0))
+            .collect::<Vec<_>>();
+        let handle = unsafe { CreateSemaphoreW(std::ptr::null(), 1, 1, name.as_ptr()) };
+        if handle.is_null() {
+            return Err("Não foi possível reservar a inicialização única do Mobile Bridge.".into());
+        }
+        if unsafe { WaitForSingleObject(handle, 0) } != WAIT_OBJECT_0 {
+            unsafe { CloseHandle(handle) };
+            return Err("Outra instância Normandy já está inicializando ou mantém o Mobile Bridge.".into());
+        }
+        Ok(Self(handle))
+    }
+}
+
+#[cfg(windows)]
+impl Drop for ServeStartupGuard {
+    fn drop(&mut self) {
+        use windows_sys::Win32::Foundation::CloseHandle;
+        use windows_sys::Win32::System::Threading::ReleaseSemaphore;
+        unsafe {
+            ReleaseSemaphore(self.0, 1, std::ptr::null_mut());
+            CloseHandle(self.0);
+        }
+    }
+}
+
+#[cfg(not(windows))]
+struct ServeStartupGuard;
+
+#[cfg(not(windows))]
+impl ServeStartupGuard {
+    fn acquire() -> Result<Self, String> { Ok(Self) }
 }
 
 struct SystemServeController;
@@ -119,60 +187,61 @@ impl Default for MobileBridge {
     fn default() -> Self {
         Self {
             running: Mutex::new(None),
+            startup_error: Mutex::new(None),
             pairing_store: Mutex::new(None),
             web_push_store: Arc::new(Mutex::new(None)),
             tailscale: Arc::new(SystemServeController),
             mobile_context: Arc::new(Mutex::new(requests::MobileContextStore::default())),
             mobile_catalog: Arc::new(Mutex::new(requests::MobileCatalogStore::default())),
+            history_reader: Arc::new(Mutex::new(None)),
+            session_creator: Arc::new(Mutex::new(None)),
+            session_deleter: Arc::new(Mutex::new(None)),
             orchestrator_approvals: Arc::new(Mutex::new(requests::OrchestratorApprovalStore::default())),
         }
     }
 }
 
 impl ServeController for SystemServeController {
+    fn acquire_start_guard(&self) -> Result<Option<ServeStartupGuard>, String> {
+        ServeStartupGuard::acquire().map(Some)
+    }
+
+    fn recovery_target(&self) -> Result<Option<SocketAddr>, String> {
+        let executable = tailscale_executable()?;
+        let origin = tailscale_https_origin(&executable)?;
+        let status = run_tailscale(&executable, &["serve", "status", "--json"])?;
+        serve_target_from_status(&status, &origin)
+    }
+
     fn start(&self, target: SocketAddr) -> Result<ServeRoute, String> {
         let executable = tailscale_executable()?;
-        let status = run_tailscale(&executable, &["status", "--json"])?;
-        let status: serde_json::Value = serde_json::from_str(&status)
-            .map_err(|_| "O estado local do Tailscale não é JSON válido.".to_string())?;
-        if status["BackendState"].as_str() != Some("Running") {
-            return Err("Conecte o Tailscale ao tailnet antes de parear o celular.".into());
-        }
-        let dns_name = status["Self"]["DNSName"]
-            .as_str()
-            .ok_or("O Tailscale não informou o nome MagicDNS deste computador.")?
-            .trim_end_matches('.')
-            .to_ascii_lowercase();
-        let origin = format!("https://{dns_name}");
-        let parsed_origin = Url::parse(&origin).map_err(|_| {
-            "O nome MagicDNS deste computador não é uma origem HTTPS válida.".to_string()
-        })?;
-        if parsed_origin.scheme() != "https"
-            || !parsed_origin.username().is_empty()
-            || parsed_origin.password().is_some()
-            || parsed_origin
-                .host_str()
-                .is_none_or(|host| !host.ends_with(".ts.net"))
-        {
-            return Err(
-                "O nome MagicDNS não corresponde a um domínio HTTPS Tailscale válido.".into(),
-            );
-        }
-
-        ensure_no_existing_serve(&executable)?;
+        let origin = tailscale_https_origin(&executable)?;
         let target = format!("127.0.0.1:{}", target.port());
         let target_url = format!("http://{target}");
         let route = ServeRoute {
             executable: executable.clone(),
-            origin,
+            origin: origin.clone(),
             target,
         };
-        if let Err(error) = run_tailscale(
-            &executable,
-            &["serve", "--bg", "--https=443", target_url.as_str()],
-        ) {
-            let _ = SystemServeController.stop(&route);
-            return Err(error);
+        let serve_status = run_tailscale(&executable, &["serve", "status", "--json"])?;
+        if let Some(existing_target) = serve_target_from_status(&serve_status, &origin)? {
+            if existing_target != route.target.parse::<SocketAddr>()
+                .map_err(|_| "O destino loopback do Mobile Bridge é inválido.")?
+            {
+                return Err("A rota Tailscale existente aponta para outro destino; ela foi preservada.".into());
+            }
+            // The existing root route is the recorded local Mobile Bridge target. Rebinding
+            // the same port restores it without deleting or replacing other Serve routes.
+        } else if serve_status_is_empty(&serve_status)? {
+            if let Err(error) = run_tailscale(
+                &executable,
+                &["serve", "--bg", "--https=443", target_url.as_str()],
+            ) {
+                let _ = SystemServeController.stop(&route);
+                return Err(error);
+            }
+        } else {
+            return Err("A configuração Tailscale Serve não corresponde à rota Normandy; ela foi preservada.".into());
         }
         if let Err(error) = verify_serve_route(&route) {
             let _ = SystemServeController.stop(&route);
@@ -192,23 +261,126 @@ impl ServeController for SystemServeController {
 
     fn stop(&self, route: &ServeRoute) -> Result<(), String> {
         let status = run_tailscale(&route.executable, &["serve", "status", "--json"])?;
-        let target_count = status.matches(&route.target).count();
-        if target_count == 0 {
-            return Ok(());
-        }
-        if target_count != 1 {
-            return Err(
-                "A configuração Serve do gateway não pôde ser identificada sem ambiguidade; ela foi preservada.".into(),
-            );
+        let current_target = serve_target_from_status(&status, &route.origin)?;
+        let expected_target = route.target.parse::<SocketAddr>()
+            .map_err(|_| "O destino loopback do gateway não é válido.".to_string())?;
+        match current_target {
+            None => return Ok(()),
+            Some(target) if target == expected_target && status.matches(&route.target).count() == 1 => {}
+            Some(_) => return Err("A rota Serve foi alterada; a configuração atual foi preservada.".into()),
         }
 
-        run_tailscale(&route.executable, &["serve", "--bg", "--https=443", "off"])?;
+        let stop_result = run_tailscale(&route.executable, &["serve", "--bg", "--https=443", "off"]);
         let after = run_tailscale(&route.executable, &["serve", "status", "--json"])?;
+        if !after.contains(&route.target) {
+            return Ok(());
+        }
+        if let Err(error) = stop_result {
+            return Err(error);
+        }
         if after.contains(&route.target) {
             return Err("O Tailscale ainda informa uma rota Serve ativa após a parada.".into());
         }
         Ok(())
     }
+}
+
+fn tailscale_https_origin(executable: &std::path::Path) -> Result<String, String> {
+    let status = run_tailscale(executable, &["status", "--json"])?;
+    let status: serde_json::Value = serde_json::from_str(&status)
+        .map_err(|_| "O estado local do Tailscale não é JSON válido.".to_string())?;
+    if status["BackendState"].as_str() != Some("Running") {
+        return Err("Conecte o Tailscale ao tailnet antes de iniciar o Mobile Bridge.".into());
+    }
+    let dns_name = status["Self"]["DNSName"]
+        .as_str()
+        .ok_or("O Tailscale não informou o nome MagicDNS deste computador.")?
+        .trim_end_matches('.')
+        .to_ascii_lowercase();
+    let origin = format!("https://{dns_name}");
+    let parsed_origin = Url::parse(&origin)
+        .map_err(|_| "O nome MagicDNS deste computador não é uma origem HTTPS válida.".to_string())?;
+    if parsed_origin.scheme() != "https"
+        || !parsed_origin.username().is_empty()
+        || parsed_origin.password().is_some()
+        || parsed_origin.host_str().is_none_or(|host| !host.ends_with(".ts.net"))
+    {
+        return Err("O nome MagicDNS não corresponde a um domínio HTTPS Tailscale válido.".into());
+    }
+    Ok(origin)
+}
+
+fn serve_target_from_status(status: &str, origin: &str) -> Result<Option<SocketAddr>, String> {
+    if serve_status_is_empty(status)? {
+        return Ok(None);
+    }
+    let config: serde_json::Value = serde_json::from_str(status)
+        .map_err(|_| "A configuração Tailscale Serve não é JSON válido.".to_string())?;
+    if config.get("Services").and_then(serde_json::Value::as_object).is_some_and(|services| !services.is_empty()) {
+        return Err("A configuração Tailscale contém serviços adicionais; ela foi preservada.".into());
+    }
+    let web = config["Web"].as_object()
+        .ok_or("A configuração Serve existente não é a rota Web do Mobile Bridge; ela foi preservada.")?;
+    let expected_host = Url::parse(origin)
+        .ok()
+        .and_then(|url| url.host_str().map(|host| format!("{host}:443")))
+        .ok_or("A origem HTTPS Tailscale não pôde ser identificada.")?;
+    if web.len() != 1 || !web.contains_key(&expected_host) {
+        return Err("A rota Serve existente não corresponde ao hostname Tailscale atual; ela foi preservada.".into());
+    }
+    let handlers = web[&expected_host]["Handlers"].as_object()
+        .ok_or("Os handlers da rota Serve não puderam ser validados; ela foi preservada.")?;
+    if handlers.len() != 1 {
+        return Err("A rota Serve contém handlers adicionais; ela foi preservada.".into());
+    }
+    let proxy = handlers.get("/")
+        .and_then(|handler| handler["Proxy"].as_str())
+        .ok_or("A rota raiz Serve não aponta para um proxy validável; ela foi preservada.")?;
+    let target = Url::parse(proxy)
+        .map_err(|_| "O destino da rota Serve não é uma URL local válida; ela foi preservada.".to_string())?;
+    let port = target.port().ok_or("A rota Serve não contém uma porta local válida.")?;
+    if target.scheme() != "http"
+        || target.host_str() != Some("127.0.0.1")
+        || !target.username().is_empty()
+        || target.password().is_some()
+        || !matches!(target.path(), "" | "/")
+        || target.query().is_some()
+        || target.fragment().is_some()
+    {
+        return Err("A rota Serve não é um proxy loopback simples; ela foi preservada.".into());
+    }
+    let tcp = config["TCP"].as_object();
+    if tcp.is_some_and(|routes| {
+        routes.len() != 1
+            || routes.get("443").and_then(|route| route["HTTPS"].as_bool()) != Some(true)
+    }) {
+        return Err("A configuração Serve contém outros encaminhamentos TCP; ela foi preservada.".into());
+    }
+    Ok(Some(SocketAddr::V4(SocketAddrV4::new(Ipv4Addr::LOCALHOST, port))))
+}
+
+fn serve_status_is_empty(status: &str) -> Result<bool, String> {
+    let config: serde_json::Value = serde_json::from_str(status)
+        .map_err(|_| "A configuração Tailscale Serve não é JSON válido.".to_string())?;
+    let root = config.as_object()
+        .ok_or("A configuração Tailscale Serve tem uma estrutura inesperada; ela foi preservada.")?;
+    if root.keys().any(|key| !matches!(key.as_str(), "TCP" | "Web" | "Services")) {
+        return Ok(false);
+    }
+    for key in ["TCP", "Web", "Services"] {
+        match config.get(key) {
+            Some(value) if value.is_null() => {}
+            Some(value) => {
+                let routes = value.as_object()
+                    .ok_or("A configuração Tailscale Serve tem rotas não reconhecidas; ela foi preservada.")?;
+                if !routes.is_empty() {
+                    return Ok(false);
+                }
+            }
+            None => {}
+        }
+    }
+    Ok(true)
 }
 
 fn tailscale_executable() -> Result<PathBuf, String> {
@@ -254,17 +426,13 @@ fn run_tailscale(executable: &std::path::Path, arguments: &[&str]) -> Result<Str
         .map_err(|_| "A resposta do Tailscale não é texto UTF-8 válido.".into())
 }
 
-fn ensure_no_existing_serve(executable: &std::path::Path) -> Result<(), String> {
-    let status = run_tailscale(executable, &["serve", "status", "--json"])?;
-    if count_serve_endpoints(&status) != 0 {
-        return Err("Já existe uma configuração Tailscale Serve. Ela não será sobrescrita.".into());
-    }
-    Ok(())
-}
-
 fn verify_serve_route(route: &ServeRoute) -> Result<(), String> {
     let status = run_tailscale(&route.executable, &["serve", "status", "--json"])?;
-    if status.matches(&route.target).count() == 1 {
+    let expected_target = route.target.parse::<SocketAddr>()
+        .map_err(|_| "O destino loopback do gateway não é válido.".to_string())?;
+    if status.matches(&route.target).count() == 1
+        && serve_target_from_status(&status, &route.origin)? == Some(expected_target)
+    {
         Ok(())
     } else {
         Err("A rota temporária Tailscale Serve não corresponde ao gateway local esperado.".into())
@@ -351,13 +519,6 @@ fn verify_serve_https(origin: &str) -> Result<(), String> {
         .map_err(|_| "A validação HTTPS local excedeu o tempo permitido.".to_string())?
 }
 
-fn count_serve_endpoints(config: &str) -> usize {
-    ["http://", "https://", "tcp://", "tls-terminated-tcp://"]
-        .iter()
-        .map(|scheme| config.matches(scheme).count())
-        .sum()
-}
-
 #[derive(Clone, Copy, Debug, PartialEq, Eq)]
 enum Response {
     Ok,
@@ -367,6 +528,7 @@ enum Response {
     Forbidden,
     Unauthorized,
     Conflict,
+    Locked,
     NotFound,
     InternalServerError,
     MethodNotAllowed,
@@ -387,6 +549,7 @@ impl Response {
             Self::Forbidden => (403, "Forbidden"),
             Self::Unauthorized => (401, "Unauthorized"),
             Self::Conflict => (409, "Conflict"),
+            Self::Locked => (423, "Locked"),
             Self::NotFound => (404, "Not Found"),
             Self::InternalServerError => (500, "Internal Server Error"),
             Self::MethodNotAllowed => (405, "Method Not Allowed"),
@@ -479,11 +642,15 @@ impl MobileBridge {
     fn with_serve_controller(tailscale: Arc<dyn ServeController>) -> Self {
         Self {
             running: Mutex::new(None),
+            startup_error: Mutex::new(None),
             pairing_store: Mutex::new(None),
             web_push_store: Arc::new(Mutex::new(None)),
             tailscale,
             mobile_context: Arc::new(Mutex::new(requests::MobileContextStore::default())),
             mobile_catalog: Arc::new(Mutex::new(requests::MobileCatalogStore::default())),
+            history_reader: Arc::new(Mutex::new(None)),
+            session_creator: Arc::new(Mutex::new(None)),
+            session_deleter: Arc::new(Mutex::new(None)),
             orchestrator_approvals: Arc::new(Mutex::new(requests::OrchestratorApprovalStore::default())),
         }
     }
@@ -494,7 +661,14 @@ impl MobileBridge {
         &self,
         pair_event: Option<PairEventEmitter>,
     ) -> Result<(BridgeStarted, Zeroizing<String>), String> {
-        self.start_internal_with_events(pair_event, None)
+        let (mut started, _) = self.start_internal_with_events(pair_event, None)?;
+        if started.paired_devices.len() >= pairing::MAX_PAIRED_DEVICES {
+            return Ok((started, Zeroizing::new(String::new())));
+        }
+        let (invitation, bootstrap) = self.create_pairing_invitation_with_bootstrap()?;
+        started.pairing_qr_data_url = Some(invitation.qr_data_url);
+        started.pairing_expires_at_unix_ms = Some(invitation.expires_at_unix_ms);
+        Ok((started, bootstrap))
     }
 
     fn start_internal_with_events(
@@ -509,6 +683,7 @@ impl MobileBridge {
         if running.is_some() {
             return Err("O Mobile Bridge já está ativo.".into());
         }
+        let startup_guard = self.tailscale.acquire_start_guard()?;
 
         let pairing_storage = self
             .pairing_store
@@ -524,9 +699,14 @@ impl MobileBridge {
             }
         }
 
-        let address = SocketAddr::V4(SocketAddrV4::new(Ipv4Addr::LOCALHOST, 0));
-        let listener = TcpListener::bind(address).map_err(|_| {
-            "Não foi possível iniciar o gateway local do Mobile Bridge.".to_string()
+        let address = self.tailscale.recovery_target()?
+            .unwrap_or_else(|| SocketAddr::V4(SocketAddrV4::new(Ipv4Addr::LOCALHOST, 0)));
+        let listener = TcpListener::bind(address).map_err(|error| {
+            if error.kind() == std::io::ErrorKind::AddrInUse {
+                "O listener do Mobile Bridge já está ativo em outra instância; nenhum segundo listener foi iniciado.".to_string()
+            } else {
+                "Não foi possível iniciar o gateway local do Mobile Bridge.".to_string()
+            }
         })?;
         let address = listener.local_addr().map_err(|_| {
             "Não foi possível consultar o endpoint local do Mobile Bridge.".to_string()
@@ -542,6 +722,9 @@ impl MobileBridge {
         let thread_pair_event = pair_event.clone();
         let mobile_context = Arc::clone(&self.mobile_context);
         let mobile_catalog = Arc::clone(&self.mobile_catalog);
+        let history_reader = Arc::clone(&self.history_reader);
+        let session_creator = Arc::clone(&self.session_creator);
+        let session_deleter = Arc::clone(&self.session_deleter);
         let orchestrator_approvals = Arc::clone(&self.orchestrator_approvals);
         let web_push_store = self.web_push_store.lock()
             .map_err(|_| "O armazenamento Web Push está indisponível.".to_string())?
@@ -549,6 +732,9 @@ impl MobileBridge {
         let mobile_requests = Arc::new(Mutex::new(requests::MobileRequestStore::default()));
         let thread_mobile_context = Arc::clone(&mobile_context);
         let thread_mobile_catalog = Arc::clone(&mobile_catalog);
+        let thread_history_reader = Arc::clone(&history_reader);
+        let thread_session_creator = Arc::clone(&session_creator);
+        let thread_session_deleter = Arc::clone(&session_deleter);
         let thread_orchestrator_approvals = Arc::clone(&orchestrator_approvals);
         let thread_web_push_store = web_push_store.clone();
         let thread_mobile_requests = Arc::clone(&mobile_requests);
@@ -562,6 +748,9 @@ impl MobileBridge {
                     thread_pairing,
                     thread_mobile_context,
                     thread_mobile_catalog,
+                    thread_history_reader,
+                    thread_session_creator,
+                    thread_session_deleter,
                     thread_orchestrator_approvals,
                     thread_web_push_store,
                     thread_mobile_requests,
@@ -578,26 +767,14 @@ impl MobileBridge {
                 return Err(error);
             }
         };
-        let invitation = match pairing
-            .lock()
-            .map_err(|_| "O estado de pareamento está indisponível.".to_string())
-            .and_then(|mut state| state.create_invitation_if_available(&serve_route.origin))
-        {
-            Ok(invitation) => invitation,
-            Err(error) => {
+        match pairing.lock() {
+            Ok(mut state) => state.set_expected_origin(&serve_route.origin),
+            Err(_) => {
                 let _ = self.tailscale.stop(&serve_route);
                 stop_listener(address, &shutdown, listener_thread);
-                return Err(error);
+                return Err("O estado de pareamento está indisponível.".into());
             }
-        };
-        let (pairing_qr_data_url, pairing_expires_at_unix_ms, bootstrap) = match invitation {
-            Some((invitation, bootstrap)) => (
-                Some(invitation.qr_data_url),
-                Some(invitation.expires_at_unix_ms),
-                bootstrap,
-            ),
-            None => (None, None, Zeroizing::new(String::new())),
-        };
+        }
         let paired_devices = match pairing.lock() {
             Ok(mut state) => state.paired_devices(),
             Err(_) => {
@@ -614,17 +791,34 @@ impl MobileBridge {
             pairing,
             mobile_requests,
             serve_route,
+            _serve_guard: startup_guard,
         });
+        if let Ok(mut startup_error) = self.startup_error.lock() {
+            *startup_error = None;
+        }
 
         Ok((
             BridgeStarted {
                 endpoint: format!("http://{address}"),
-                pairing_qr_data_url,
-                pairing_expires_at_unix_ms,
+                pairing_qr_data_url: None,
+                pairing_expires_at_unix_ms: None,
                 paired_devices,
             },
-            bootstrap,
+            Zeroizing::new(String::new()),
         ))
+    }
+
+    fn start_server_with_events(
+        &self,
+        pair_event: Option<PairEventEmitter>,
+        mobile_message_event: Option<MobileMessageEmitter>,
+    ) -> Result<BridgeStarted, String> {
+        let result = self.start_internal_with_events(pair_event, mobile_message_event)
+            .map(|(started, _bootstrap)| started);
+        if let Ok(mut startup_error) = self.startup_error.lock() {
+            *startup_error = result.as_ref().err().cloned();
+        }
+        result
     }
 
     fn set_mobile_context(
@@ -637,10 +831,28 @@ impl MobileBridge {
             .update(context)
     }
 
-    fn set_mobile_catalog(&self, targets: Vec<requests::MobileCatalogTarget>) -> Result<u64, String> {
+    fn set_mobile_catalog(&self, targets: Vec<requests::MobileCatalogTarget>, models: Vec<requests::MobileModelOption>) -> Result<u64, String> {
         self.mobile_catalog.lock()
             .map_err(|_| "O catálogo móvel está indisponível.".to_string())?
-            .replace(targets)
+            .replace(targets, models)
+    }
+
+    pub(super) fn set_history_reader(&self, reader: MobileHistoryReader) -> Result<(), String> {
+        *self.history_reader.lock()
+            .map_err(|_| "O leitor de histórico móvel está indisponível.".to_string())? = Some(reader);
+        Ok(())
+    }
+
+    pub(super) fn set_session_creator(&self, creator: MobileSessionCreator) -> Result<(), String> {
+        *self.session_creator.lock()
+            .map_err(|_| "O criador de conversas móveis está indisponível.".to_string())? = Some(creator);
+        Ok(())
+    }
+
+    pub(super) fn set_session_deleter(&self, deleter: MobileSessionDeleter) -> Result<(), String> {
+        *self.session_deleter.lock()
+            .map_err(|_| "O exclusor de conversas móveis está indisponível.".to_string())? = Some(deleter);
+        Ok(())
     }
 
     fn publish_orchestrator_approval(&self, card: requests::OrchestratorApprovalCard) -> Result<(), String> {
@@ -803,6 +1015,9 @@ impl MobileBridge {
             };
             Some((None, None, paired_devices))
         };
+        let startup_error = self.startup_error.lock()
+            .map_err(|_| "O estado de inicialização do Mobile Bridge está indisponível.".to_string())?
+            .clone();
         Ok(BridgeStatus {
             running: running.is_some(),
             endpoint: snapshot.as_ref().and_then(|(endpoint, _, _)| endpoint.clone()),
@@ -810,6 +1025,7 @@ impl MobileBridge {
                 .as_ref()
                 .and_then(|(_, expiration, _)| *expiration),
             paired_devices: snapshot.map_or_else(Vec::new, |(_, _, devices)| devices),
+            startup_error,
         })
     }
 
@@ -818,10 +1034,21 @@ impl MobileBridge {
             .running
             .lock()
             .map_err(|_| "O estado do Mobile Bridge está indisponível.".to_string())?;
-        self.stop_locked(&mut running)
+        let result = self.stop_locked(&mut running);
+        if result.is_ok() {
+            if let Ok(mut startup_error) = self.startup_error.lock() {
+                *startup_error = None;
+            }
+        }
+        result
     }
 
     fn refresh_pairing(&self) -> Result<PairingInvitation, String> {
+        self.create_pairing_invitation_with_bootstrap()
+            .map(|(invitation, _bootstrap)| invitation)
+    }
+
+    fn create_pairing_invitation_with_bootstrap(&self) -> Result<(PairingInvitation, Zeroizing<String>), String> {
         let running = self
             .running
             .lock()
@@ -829,13 +1056,13 @@ impl MobileBridge {
         let bridge = running
             .as_ref()
             .ok_or("Inicie o gateway antes de gerar um QR de pareamento.")?;
-        let invitation = bridge
+        let origin = bridge.serve_route.origin.clone();
+        let result = bridge
             .pairing
             .lock()
             .map_err(|_| "O estado de pareamento está indisponível.".to_string())?
-            .create_invitation(&bridge.serve_route.origin)
-            .map(|(invitation, _bootstrap)| invitation)?;
-        Ok(invitation)
+            .create_invitation(&origin);
+        result
     }
 
     fn revoke_device(&self, device_id: &str) -> Result<bool, String> {
@@ -899,17 +1126,15 @@ impl MobileBridge {
     }
 
     fn stop_locked(&self, running: &mut Option<RunningBridge>) -> Result<(), String> {
-        let Some(bridge) = running.as_mut() else {
+        let Some(mut bridge) = running.take() else {
             return Ok(());
         };
-        self.tailscale.stop(&bridge.serve_route)?;
-        if let Some(mut bridge) = running.take() {
-            bridge.stop_local();
-        }
+        let serve_result = self.tailscale.stop(&bridge.serve_route);
+        bridge.stop_local();
         if let Ok(mut approvals) = self.orchestrator_approvals.lock() {
             approvals.clear();
         }
-        Ok(())
+        serve_result
     }
 }
 
@@ -945,10 +1170,17 @@ pub(crate) fn mobile_bridge_start<R: tauri::Runtime>(
     app: AppHandle<R>,
     bridge: State<'_, MobileBridge>,
 ) -> Result<BridgeStarted, String> {
+    mobile_bridge_start_with_app(app, &bridge)
+}
+
+fn mobile_bridge_start_with_app<R: tauri::Runtime>(
+    app: AppHandle<R>,
+    bridge: &MobileBridge,
+) -> Result<BridgeStarted, String> {
     let pair_app = app.clone();
     let message_app = app;
     bridge
-        .start_internal_with_events(
+        .start_server_with_events(
             Some(Arc::new(move |device| {
                 let _ = pair_app.emit(MOBILE_BRIDGE_PAIRED_EVENT, device);
             })),
@@ -961,7 +1193,20 @@ pub(crate) fn mobile_bridge_start<R: tauri::Runtime>(
                     })
             })),
         )
-        .map(|(started, _bootstrap)| started)
+}
+
+pub(crate) fn mobile_bridge_auto_start_qa<R: tauri::Runtime>(
+    app: AppHandle<R>,
+    bridge: &MobileBridge,
+) {
+    if !should_auto_start_mobile_bridge(&app.config().identifier) {
+        return;
+    }
+    let _ = mobile_bridge_start_with_app(app, bridge);
+}
+
+fn should_auto_start_mobile_bridge(identifier: &str) -> bool {
+    identifier == MOBILE_BRIDGE_QA_IDENTIFIER
 }
 
 #[tauri::command]
@@ -1013,9 +1258,10 @@ pub(crate) fn mobile_bridge_context_set(
 #[tauri::command]
 pub(crate) fn mobile_bridge_catalog_set(
     targets: Vec<requests::MobileCatalogTarget>,
+    models: Vec<requests::MobileModelOption>,
     bridge: State<'_, MobileBridge>,
 ) -> Result<u64, String> {
-    bridge.set_mobile_catalog(targets)
+    bridge.set_mobile_catalog(targets, models)
 }
 
 #[tauri::command]
@@ -1119,6 +1365,9 @@ fn serve(
     pairing: Arc<Mutex<pairing::PairingState>>,
     mobile_context: Arc<Mutex<requests::MobileContextStore>>,
     mobile_catalog: Arc<Mutex<requests::MobileCatalogStore>>,
+    history_reader: Arc<Mutex<Option<MobileHistoryReader>>>,
+    session_creator: Arc<Mutex<Option<MobileSessionCreator>>>,
+    session_deleter: Arc<Mutex<Option<MobileSessionDeleter>>>,
     orchestrator_approvals: Arc<Mutex<requests::OrchestratorApprovalStore>>,
     web_push_store: Option<Arc<Mutex<push_store::ProtectedPushStore>>>,
     mobile_requests: Arc<Mutex<requests::MobileRequestStore>>,
@@ -1142,6 +1391,9 @@ fn serve(
                     &pairing,
                     &mobile_context,
                     &mobile_catalog,
+                    &history_reader,
+                    &session_creator,
+                    &session_deleter,
                     &orchestrator_approvals,
                     web_push_store.as_ref(),
                     &mobile_requests,
@@ -1165,9 +1417,7 @@ fn mobile_context_for_device(
     // the authenticated mobile page follows the active context published by Desktop.
     let selected_target = {
         let catalog = mobile_catalog.lock().map_err(|_| ())?;
-        catalog
-            .selected(device_id)
-            .map(|(target, revision)| target.public_snapshot(revision))
+        catalog.selected_snapshot(device_id)
     };
     if selected_target.is_some() {
         return Ok(selected_target);
@@ -1183,6 +1433,9 @@ fn handle_request(
     pairing: &Mutex<pairing::PairingState>,
     mobile_context: &Mutex<requests::MobileContextStore>,
     mobile_catalog: &Mutex<requests::MobileCatalogStore>,
+    history_reader: &Mutex<Option<MobileHistoryReader>>,
+    session_creator: &Mutex<Option<MobileSessionCreator>>,
+    session_deleter: &Mutex<Option<MobileSessionDeleter>>,
     orchestrator_approvals: &Mutex<requests::OrchestratorApprovalStore>,
     web_push_store: Option<&Arc<Mutex<push_store::ProtectedPushStore>>>,
     mobile_requests: &Mutex<requests::MobileRequestStore>,
@@ -1243,8 +1496,14 @@ fn handle_request(
         {
             return HttpResponse::empty(Response::UnsupportedMediaType);
         }
-        let result = match pairing.lock() {
-            Ok(mut state) => state.pair(&request.body, request.origin.as_deref()),
+        let (result, retry_after_seconds) = match pairing.lock() {
+            Ok(mut state) => {
+                let result = state.pair(&request.body, request.origin.as_deref());
+                let retry_after = matches!(&result, Err(pairing::PairingError::TooManyRequests))
+                    .then(|| state.retry_after_seconds())
+                    .flatten();
+                (result, retry_after)
+            }
             Err(_) => return HttpResponse::empty(Response::Conflict),
         };
         return match result {
@@ -1262,28 +1521,35 @@ fn handle_request(
                 ));
                 response
             }
-            Err(error) => HttpResponse::empty(pairing_error_response(error)),
+            Err(error) => pairing_error_http_response(error, retry_after_seconds),
         };
     }
 
-    let device_id = match pairing.lock() {
-        Ok(mut state) => match state.authenticate(
-            request.authorization.as_ref().map(|value| value.as_str()),
-            request.session_cookie.as_ref().map(|token| token.as_str()),
-        ) {
-            Ok(device_id) => device_id,
-            Err(error) => {
-                let mut response = HttpResponse::empty(pairing_error_response(error));
-                if request.session_cookie.is_some() {
-                    response.headers.push((
-                        "Set-Cookie",
-                        Zeroizing::new(format!("{MOBILE_SESSION_COOKIE}=; Max-Age=0; Path=/; Secure; HttpOnly; SameSite=Strict")),
-                    ));
-                }
-                return response;
-            }
-        },
+    let (authentication, retry_after_seconds) = match pairing.lock() {
+        Ok(mut state) => {
+            let authentication = state.authenticate(
+                request.authorization.as_ref().map(|value| value.as_str()),
+                request.session_cookie.as_ref().map(|token| token.as_str()),
+            );
+            let retry_after = matches!(&authentication, Err(pairing::PairingError::TooManyRequests))
+                .then(|| state.retry_after_seconds())
+                .flatten();
+            (authentication, retry_after)
+        }
         Err(_) => return HttpResponse::empty(Response::Conflict),
+    };
+    let device_id = match authentication {
+        Ok(device_id) => device_id,
+        Err(error) => {
+            let mut response = pairing_error_http_response(error, retry_after_seconds);
+            if request.session_cookie.is_some() {
+                response.headers.push((
+                    "Set-Cookie",
+                    Zeroizing::new(format!("{MOBILE_SESSION_COOKIE}=; Max-Age=0; Path=/; Secure; HttpOnly; SameSite=Strict")),
+                ));
+            }
+            return response;
+        }
     };
     if request.path == "/v1/health" {
         if request.method != "GET" {
@@ -1412,7 +1678,7 @@ fn handle_request(
         }
         if !origin_allowed() { return HttpResponse::empty(Response::Forbidden); }
         let catalog = match mobile_catalog.lock() {
-            Ok(catalog) => catalog.public_targets(),
+            Ok(catalog) => catalog.public_catalog(),
             Err(_) => return HttpResponse::empty(Response::Conflict),
         };
         return json_response(Response::Ok, &catalog);
@@ -1429,7 +1695,7 @@ fn handle_request(
             Err(_) => return HttpResponse::empty(Response::BadRequest),
         };
         let snapshot = match mobile_catalog.lock() {
-            Ok(mut catalog) => match catalog.select(&device_id, &selection.project_id, &selection.worktree_id, &selection.session_id) {
+            Ok(mut catalog) => match catalog.select(&device_id, &selection.project_id, &selection.worktree_id, selection.session_id.as_deref(), selection.model) {
                 Ok(snapshot) => snapshot,
                 Err(_) => return HttpResponse::empty(Response::Conflict),
             },
@@ -1457,7 +1723,7 @@ fn handle_request(
             return HttpResponse::empty(Response::Conflict);
         }
         let unresolved = match mobile_requests.lock() {
-            Ok(mut requests) => requests.has_unresolved_submission(),
+            Ok(mut requests) => requests.has_unresolved_for_context(&snapshot),
             Err(_) => return HttpResponse::empty(Response::Conflict),
         };
         if unresolved {
@@ -1466,6 +1732,157 @@ fn handle_request(
                 Some("Um envio móvel anterior ainda está sem estado terminal confirmado.".into());
         }
         return json_response(Response::Ok, &snapshot);
+    }
+
+    if request.path == "/v1/sessions/delete" {
+        if request.method == "POST" {
+            if !request.content_type.as_deref().is_some_and(|value| value.split(';').next().unwrap_or("").trim() == "application/json") {
+                return HttpResponse::empty(Response::UnsupportedMediaType);
+            }
+            if !strict_origin_allowed() { return HttpResponse::empty(Response::Forbidden); }
+            let payload: requests::MobileSessionDeletePayload = match serde_json::from_slice(&request.body) {
+                Ok(payload) => payload,
+                Err(_) => return HttpResponse::empty(Response::BadRequest),
+            };
+            let target = match mobile_catalog.lock() {
+                Ok(catalog) => match catalog.target_for_deletion(
+                    &device_id, &payload.project_id, &payload.worktree_id, &payload.session_id,
+                ) {
+                    Ok(target) => target,
+                    Err(_) => return HttpResponse::empty(Response::Conflict),
+                },
+                Err(_) => return HttpResponse::empty(Response::Conflict),
+            };
+            let unresolved = match mobile_requests.lock() {
+                Ok(mut requests) => requests.has_unresolved_for_session(&target),
+                Err(_) => return HttpResponse::empty(Response::Conflict),
+            };
+            if unresolved {
+                return json_response(Response::Locked, &serde_json::json!({ "code": "sessionActive" }));
+            }
+            let desktop_context = match mobile_context.lock() {
+                Ok(context) => context.snapshot(),
+                Err(_) => return HttpResponse::empty(Response::Conflict),
+            };
+            if desktop_context.as_ref().is_some_and(|context| context.instance == "project"
+                && context.project_id == target.project_id && context.worktree_id == target.worktree_id
+                && context.session_id == target.session_id) {
+                return json_response(Response::Locked, &serde_json::json!({ "code": "sessionActive" }));
+            }
+            let deleter = match session_deleter.lock() {
+                Ok(deleter) => deleter.clone(),
+                Err(_) => return HttpResponse::empty(Response::ServiceUnavailable),
+            };
+            let Some(deleter) = deleter else { return HttpResponse::empty(Response::ServiceUnavailable); };
+            match deleter(target.clone()) {
+                Ok(true) => {}
+                Ok(false) => return json_response(Response::Locked, &serde_json::json!({ "code": "sessionActive" })),
+                Err(_) => return HttpResponse::empty(Response::ServiceUnavailable),
+            }
+            match mobile_catalog.lock() {
+                Ok(mut catalog) => {
+                    if catalog.remove_deleted_session(&device_id, &target).is_err() {
+                        return HttpResponse::empty(Response::Conflict);
+                    }
+                }
+                Err(_) => return HttpResponse::empty(Response::Conflict),
+            }
+            return json_response(Response::Ok, &serde_json::json!({
+                "deleted": true,
+                "projectId": payload.project_id,
+                "worktreeId": payload.worktree_id,
+                "sessionId": payload.session_id,
+            }));
+        }
+    }
+
+    if request.path == "/v1/sessions" {
+        if request.method != "POST" { return HttpResponse::empty(Response::MethodNotAllowed); }
+        if !request.content_type.as_deref().is_some_and(|value| value.split(';').next().unwrap_or("").trim() == "application/json") {
+            return HttpResponse::empty(Response::UnsupportedMediaType);
+        }
+        if !strict_origin_allowed() { return HttpResponse::empty(Response::Forbidden); }
+        let payload: requests::MobileSessionCreatePayload = match serde_json::from_slice(&request.body) {
+            Ok(payload) => payload,
+            Err(_) => return HttpResponse::empty(Response::BadRequest),
+        };
+        if payload.title.trim().is_empty() || payload.title.len() > 160 || payload.title.chars().any(char::is_control)
+            || payload.model.validate().is_err() {
+            return HttpResponse::empty(Response::BadRequest);
+        }
+        let base_target = {
+            let mut catalog = match mobile_catalog.lock() {
+                Ok(catalog) => catalog,
+                Err(_) => return HttpResponse::empty(Response::Conflict),
+            };
+            let Some(target) = catalog.resolve(&payload.project_id, &payload.worktree_id, None).cloned() else {
+                return HttpResponse::empty(Response::Conflict);
+            };
+            match catalog.select(&device_id, &payload.project_id, &payload.worktree_id, None, Some(payload.model.clone())) {
+                Ok(_) => (),
+                Err(_) => return HttpResponse::empty(Response::Conflict),
+            }
+            target
+        };
+        let creator = match session_creator.lock() {
+            Ok(creator) => creator.clone(),
+            Err(_) => return HttpResponse::empty(Response::ServiceUnavailable),
+        };
+        let Some(creator) = creator else { return HttpResponse::empty(Response::ServiceUnavailable); };
+        let created = match creator(base_target.clone(), payload.title.trim().to_string(), payload.model.clone()) {
+            Ok(target) => target,
+            Err(_) => return HttpResponse::empty(Response::ServiceUnavailable),
+        };
+        if created.project_id != base_target.project_id || created.worktree_id != base_target.worktree_id
+            || created.directory != base_target.directory || created.session_id.is_none()
+            || created.model_provider_id.as_deref() != Some(payload.model.provider_id.as_str())
+            || created.model_id.as_deref() != Some(payload.model.model_id.as_str())
+            || created.model_variant != payload.model.variant || created.validate().is_err() {
+            return HttpResponse::empty(Response::Conflict);
+        }
+        let selected = match mobile_catalog.lock() {
+            Ok(mut catalog) => match catalog.register_created_session(
+                &device_id, created, payload.model,
+            ) {
+                Ok(snapshot) => snapshot,
+                Err(_) => return HttpResponse::empty(Response::Conflict),
+            },
+            Err(_) => return HttpResponse::empty(Response::Conflict),
+        };
+        return json_response(Response::Created, &selected);
+    }
+
+    if request.path == "/v1/history" {
+        if request.method != "GET" || !request.body.is_empty() {
+            return HttpResponse::empty(if request.method == "GET" { Response::PayloadTooLarge } else { Response::MethodNotAllowed });
+        }
+        let _ = stream.set_write_timeout(Some(Duration::from_secs(30)));
+        if !origin_allowed() { return HttpResponse::empty(Response::Forbidden); }
+        let selected = match mobile_catalog.lock() {
+            Ok(catalog) => catalog.selected(&device_id).map(|(target, _)| target.clone()),
+            Err(_) => return HttpResponse::empty(Response::Conflict),
+        };
+        let Some(target) = selected else { return HttpResponse::empty(Response::Conflict); };
+        let Some(session_id) = target.session_id.as_deref() else { return HttpResponse::empty(Response::Conflict); };
+        if target.instance != "project" || target.project_id.is_none() || target.worktree_id.is_none() {
+            return HttpResponse::empty(Response::Conflict);
+        }
+        let reader = match history_reader.lock() {
+            Ok(reader) => reader.clone(),
+            Err(_) => return HttpResponse::empty(Response::ServiceUnavailable),
+        };
+        let Some(reader) = reader else { return HttpResponse::empty(Response::ServiceUnavailable); };
+        let history = match reader(target.directory.clone(), session_id.to_string()) {
+            Ok(history) if history["sessionId"].as_str() == Some(session_id) => history,
+            Ok(_) => return HttpResponse::empty(Response::Conflict),
+            Err(_) => return HttpResponse::empty(Response::ServiceUnavailable),
+        };
+        let body = match serde_json::to_vec(&history) {
+            Ok(body) if body.len() <= MAX_MOBILE_HISTORY_RESPONSE_BYTES => body,
+            Ok(_) => return HttpResponse::empty(Response::PayloadTooLarge),
+            Err(_) => return HttpResponse::empty(Response::ServiceUnavailable),
+        };
+        return HttpResponse::json(Response::Ok, Zeroizing::new(body));
     }
 
     if request.path == "/v1/messages" {
@@ -1500,7 +1917,7 @@ fn handle_request(
         let (status, emit_request) = match mobile_requests.lock() {
             Ok(mut requests) => match requests.submit(&device_id, payload, &context) {
                 Ok(result) => result,
-                Err(error) => return HttpResponse::empty(mobile_request_error_response(error)),
+                Err(error) => return mobile_request_error_http_response(error),
             },
             Err(_) => return HttpResponse::empty(Response::Conflict),
         };
@@ -1567,10 +1984,26 @@ fn mobile_request_error_response(error: requests::MobileRequestError) -> Respons
         requests::MobileRequestError::PayloadTooLarge => Response::PayloadTooLarge,
         requests::MobileRequestError::StaleContext
         | requests::MobileRequestError::ContextUnavailable
-        | requests::MobileRequestError::IdempotencyConflict => Response::Conflict,
-        requests::MobileRequestError::Busy | requests::MobileRequestError::Capacity => {
-            Response::TooManyRequests
+        | requests::MobileRequestError::IdempotencyConflict
+        | requests::MobileRequestError::Busy => Response::Conflict,
+        requests::MobileRequestError::RateLimited(_) => Response::TooManyRequests,
+        requests::MobileRequestError::Capacity => Response::ServiceUnavailable,
+    }
+}
+
+fn mobile_request_error_http_response(error: requests::MobileRequestError) -> HttpResponse {
+    match error {
+        requests::MobileRequestError::RateLimited(retry_after_seconds) => {
+            let mut response = HttpResponse::empty(Response::TooManyRequests);
+            response.headers.push(("Retry-After", Zeroizing::new(retry_after_seconds.clamp(1, 60).to_string())));
+            response.headers.push(("X-Normandy-Rate-Limit", Zeroizing::new("mobile-message".into())));
+            response
         }
+        requests::MobileRequestError::Busy => json_response(Response::Conflict, &serde_json::json!({ "errorCode": "sessionBusy" })),
+        requests::MobileRequestError::StaleContext => json_response(Response::Conflict, &serde_json::json!({ "errorCode": "contextChanged" })),
+        requests::MobileRequestError::ContextUnavailable => json_response(Response::Conflict, &serde_json::json!({ "errorCode": "modelUnavailable" })),
+        requests::MobileRequestError::IdempotencyConflict => json_response(Response::Conflict, &serde_json::json!({ "errorCode": "idempotencyConflict" })),
+        other => HttpResponse::empty(mobile_request_error_response(other)),
     }
 }
 
@@ -1583,6 +2016,19 @@ fn pairing_error_response(error: pairing::PairingError) -> Response {
         pairing::PairingError::DeviceLimitReached => Response::Conflict,
         pairing::PairingError::StorageFailure => Response::InternalServerError,
     }
+}
+
+fn pairing_error_http_response(
+    error: pairing::PairingError,
+    retry_after_seconds: Option<u64>,
+) -> HttpResponse {
+    let mut response = HttpResponse::empty(pairing_error_response(error));
+    if error == pairing::PairingError::TooManyRequests {
+        let retry_after = retry_after_seconds.unwrap_or(60).clamp(1, 60);
+        response.headers.push(("Retry-After", Zeroizing::new(retry_after.to_string())));
+        response.headers.push(("X-Normandy-Rate-Limit", Zeroizing::new("authentication".into())));
+    }
+    response
 }
 
 fn pairing_page_response() -> Result<HttpResponse, Response> {
@@ -1678,6 +2124,10 @@ fn read_request(stream: &mut TcpStream) -> Result<Request, Response> {
     let method = request_line.next().ok_or(Response::BadRequest)?;
     let path = request_line.next().ok_or(Response::BadRequest)?;
     let version = request_line.next().ok_or(Response::BadRequest)?;
+    // Public pair routes authenticate with the one-time bootstrap/Origin, not session cookies.
+    // Browsers can retain duplicate cookies across an install/update; ignore them here only.
+    let public_pair_route = (method == "GET" && path == "/pair")
+        || (method == "POST" && path == "/v1/pair/complete");
     if request_line.next().is_some()
         || !matches!(version, "HTTP/1.0" | "HTTP/1.1")
         || !path.starts_with('/')
@@ -1690,6 +2140,8 @@ fn read_request(stream: &mut TcpStream) -> Result<Request, Response> {
     let mut authorization = None;
     let mut session_cookie = None;
     let mut cookie_header_seen = false;
+    let mut duplicate_cookie_header = false;
+    let mut duplicate_session_cookie = false;
     let mut origin = None;
     let mut content_type = None;
     let mut host_seen = false;
@@ -1726,16 +2178,24 @@ fn read_request(stream: &mut TcpStream) -> Result<Request, Response> {
             }
         } else if name.eq_ignore_ascii_case("cookie") {
             if cookie_header_seen {
-                return Err(Response::BadRequest);
+                if !public_pair_route {
+                    duplicate_cookie_header = true;
+                }
+                continue;
             }
             cookie_header_seen = true;
+            if public_pair_route {
+                continue;
+            }
             for cookie in value.split(';') {
                 let Some((cookie_name, cookie_value)) = cookie.trim().split_once('=') else {
                     continue;
                 };
                 if cookie_name.trim() == MOBILE_SESSION_COOKIE {
                     if session_cookie.is_some() {
-                        return Err(Response::BadRequest);
+                        duplicate_session_cookie = true;
+                        session_cookie = None;
+                        continue;
                     }
                     session_cookie = Some(Zeroizing::new(cookie_value.trim().to_string()));
                 }
@@ -1755,6 +2215,14 @@ fn read_request(stream: &mut TcpStream) -> Result<Request, Response> {
             content_length_seen = true;
             content_length = value.parse::<usize>().map_err(|_| Response::BadRequest)?;
         } else if name.eq_ignore_ascii_case("transfer-encoding") {
+            return Err(Response::BadRequest);
+        }
+    }
+    if !public_pair_route && (duplicate_cookie_header || duplicate_session_cookie) {
+        if authorization.is_some() {
+            // Native clients use Bearer auth; discard ambiguous browser-cookie state.
+            session_cookie = None;
+        } else {
             return Err(Response::BadRequest);
         }
     }
@@ -1837,6 +2305,18 @@ mod tests {
     use std::path::PathBuf;
     use std::time::{SystemTime, UNIX_EPOCH};
     use sha2::Digest;
+
+    #[test]
+    fn mobile_message_rate_limit_returns_retry_after_without_mislabeling_authentication() {
+        let response = mobile_request_error_http_response(requests::MobileRequestError::RateLimited(5));
+        assert_eq!(response.status, Response::TooManyRequests);
+        assert!(response.headers.iter().any(|(name, value)| *name == "Retry-After" && value.as_str() == "5"));
+        assert!(response.headers.iter().any(|(name, value)| *name == "X-Normandy-Rate-Limit" && value.as_str() == "mobile-message"));
+
+        let auth = pairing_error_http_response(pairing::PairingError::TooManyRequests, Some(5));
+        assert!(auth.headers.iter().any(|(name, value)| *name == "Retry-After" && value.as_str() == "5"));
+        assert!(auth.headers.iter().any(|(name, value)| *name == "X-Normandy-Rate-Limit" && value.as_str() == "authentication"));
+    }
 
     #[test]
     fn pairing_refresh_serializes_the_frontend_ipc_contract() {
@@ -1968,6 +2448,62 @@ mod tests {
         );
         assert!(revoked.starts_with("HTTP/1.1 401"));
         assert!(revoked.contains("Set-Cookie: normandy_mobile_session=; Max-Age=0"));
+        bridge.stop().expect("stop bridge fixture");
+    }
+
+    #[test]
+    fn public_pairing_routes_ignore_stale_duplicate_session_cookies_but_keep_authenticated_routes_strict() {
+        let bridge = test_bridge();
+        let (started, bootstrap) = bridge.start_internal(None).expect("start bridge fixture");
+        let origin = "https://leoker.tail-example.ts.net";
+        let stale_cookies = concat!(
+            "Cookie: normandy_mobile_session=stale-browser-cookie-a\r\n",
+            "Cookie: normandy_mobile_session=stale-browser-cookie-b\r\n",
+        );
+
+        let pairing_page = request(
+            &started.endpoint, "GET", "/pair", None, None, None, &[], stale_cookies,
+        );
+        assert!(pairing_page.starts_with("HTTP/1.1 200"));
+
+        let body = serde_json::to_vec(&serde_json::json!({ "bootstrap": bootstrap.as_str() }))
+            .expect("serialize fixture invitation");
+        let paired = request(
+            &started.endpoint,
+            "POST",
+            "/v1/pair/complete",
+            None,
+            Some(origin),
+            Some("application/json"),
+            &body,
+            stale_cookies,
+        );
+        assert!(paired.starts_with("HTTP/1.1 201"));
+        let (_, token) = pair_response_token(&paired);
+
+        let duplicate_cookie_still_fails_on_authenticated_routes = request(
+            &started.endpoint,
+            "GET",
+            "/v1/health",
+            None,
+            Some(origin),
+            None,
+            &[],
+            &format!("{}Cookie: {MOBILE_SESSION_COOKIE}={token}\r\n", session_cookie_header(&token)),
+        );
+        assert!(duplicate_cookie_still_fails_on_authenticated_routes.starts_with("HTTP/1.1 400"));
+        let bearer = format!("Bearer {token}");
+        let native_bearer_ignores_ambiguous_browser_cookies = request(
+            &started.endpoint,
+            "GET",
+            "/v1/health",
+            Some(&bearer),
+            Some(origin),
+            None,
+            &[],
+            stale_cookies,
+        );
+        assert!(native_bearer_ignores_ambiguous_browser_cookies.starts_with("HTTP/1.1 200"));
         bridge.stop().expect("stop bridge fixture");
     }
 
@@ -2316,14 +2852,27 @@ mod tests {
     #[derive(Default)]
     struct FakeServeController {
         active_target: Mutex<Option<String>>,
+        recovery_target: Mutex<Option<SocketAddr>>,
+        fail_stop: AtomicBool,
     }
 
     impl ServeController for FakeServeController {
+        fn recovery_target(&self) -> Result<Option<SocketAddr>, String> {
+            Ok(*self.recovery_target.lock().expect("fake recovery target lock"))
+        }
+
         fn start(&self, target: SocketAddr) -> Result<ServeRoute, String> {
             let target = format!("http://{target}");
             let mut active = self.active_target.lock().expect("fake Serve lock");
             if active.is_some() {
-                return Err("fake Serve conflict".into());
+                if active.as_deref() != Some(target.as_str()) {
+                    return Err("fake Serve conflict".into());
+                }
+                return Ok(ServeRoute {
+                    executable: PathBuf::new(),
+                    origin: "https://leoker.tail-example.ts.net".into(),
+                    target,
+                });
             }
             *active = Some(target.clone());
             Ok(ServeRoute {
@@ -2336,6 +2885,9 @@ mod tests {
         fn stop(&self, route: &ServeRoute) -> Result<(), String> {
             let mut active = self.active_target.lock().expect("fake Serve lock");
             if active.as_deref() == Some(route.target.as_str()) {
+                if self.fail_stop.load(Ordering::Acquire) {
+                    return Err("fake Serve stop failed".into());
+                }
                 *active = None;
                 Ok(())
             } else {
@@ -2346,6 +2898,163 @@ mod tests {
 
     fn test_bridge() -> MobileBridge {
         MobileBridge::with_serve_controller(Arc::new(FakeServeController::default()))
+    }
+
+    #[test]
+    fn serve_recovery_accepts_only_the_single_https_root_loopback_route() {
+        let origin = "https://qa.tail-example.ts.net";
+        let status = serde_json::json!({
+            "TCP": {"443": {"HTTPS": true}},
+            "Web": {"qa.tail-example.ts.net:443": {
+                "Handlers": {"/": {"Proxy": "http://127.0.0.1:52515"}}
+            }}
+        }).to_string();
+        assert_eq!(
+            serve_target_from_status(&status, origin).expect("recover stale Normandy route"),
+            Some(SocketAddr::V4(SocketAddrV4::new(Ipv4Addr::LOCALHOST, 52515)))
+        );
+        assert_eq!(serve_target_from_status("{}", origin).expect("empty Serve"), None);
+
+        let additional_handler = serde_json::json!({
+            "TCP": {"443": {"HTTPS": true}},
+            "Web": {"qa.tail-example.ts.net:443": {
+                "Handlers": {
+                    "/": {"Proxy": "http://127.0.0.1:52515"},
+                    "/other": {"Proxy": "http://127.0.0.1:52516"}
+                }
+            }}
+        }).to_string();
+        assert!(serve_target_from_status(&additional_handler, origin)
+            .expect_err("preserve additional routes")
+            .contains("handlers adicionais"));
+    }
+
+    #[test]
+    fn automatic_bridge_start_is_limited_to_the_normandy_qa_profile() {
+        assert!(should_auto_start_mobile_bridge(MOBILE_BRIDGE_QA_IDENTIFIER));
+        assert!(!should_auto_start_mobile_bridge("com.normandy.desktop"));
+        assert!(!should_auto_start_mobile_bridge("com.normandy.desktop.other"));
+    }
+
+    #[test]
+    fn server_start_does_not_create_a_pairing_invitation_and_reuses_the_recorded_serve_port() {
+        let reservation = TcpListener::bind("127.0.0.1:0").expect("reserve a free recovery port");
+        let recovery_target = reservation.local_addr().expect("get recovery port");
+        drop(reservation);
+        let controller = Arc::new(FakeServeController::default());
+        *controller.recovery_target.lock().expect("set recovery target") = Some(recovery_target);
+        let bridge = MobileBridge::with_serve_controller(controller.clone());
+
+        let started = bridge.start_server_with_events(None, None).expect("restore bridge listener");
+        assert!(started.endpoint.ends_with(&format!(":{}", recovery_target.port())));
+        assert!(started.pairing_qr_data_url.is_none());
+        assert!(started.pairing_expires_at_unix_ms.is_none());
+        assert_eq!(started.paired_devices.len(), 0);
+        assert!(bridge.start_server_with_events(None, None).is_err());
+        assert!(controller.active_target.lock().expect("read active fake route").is_some());
+        bridge.stop().expect("stop restored bridge");
+        assert!(controller.active_target.lock().expect("read stopped fake route").is_none());
+    }
+
+    #[test]
+    fn recovery_refuses_a_port_with_an_existing_listener_without_changing_serve() {
+        let occupied = TcpListener::bind("127.0.0.1:0").expect("bind competing listener");
+        let target = occupied.local_addr().expect("read competing listener address");
+        let controller = Arc::new(FakeServeController::default());
+        *controller.recovery_target.lock().expect("set occupied recovery target") = Some(target);
+        let bridge = MobileBridge::with_serve_controller(controller.clone());
+
+        let error = match bridge.start_server_with_events(None, None) {
+            Ok(_) => panic!("duplicate start unexpectedly succeeded"),
+            Err(error) => error,
+        };
+        assert!(error.contains("nenhum segundo listener"));
+        assert!(controller.active_target.lock().expect("read unmodified fake route").is_none());
+    }
+
+    #[test]
+    fn a_failed_serve_stop_closes_the_listener_and_the_next_start_recovers_the_same_route() {
+        let controller = Arc::new(FakeServeController::default());
+        let first = MobileBridge::with_serve_controller(controller.clone());
+        let started = first.start_server_with_events(None, None).expect("start first bridge");
+        let target = started.endpoint.strip_prefix("http://").expect("local endpoint")
+            .parse::<SocketAddr>().expect("parse local endpoint");
+        controller.fail_stop.store(true, Ordering::Release);
+        assert!(first.stop().expect_err("report Tailscale stop failure").contains("fake Serve stop failed"));
+        assert!(TcpStream::connect_timeout(&target, Duration::from_millis(100)).is_err());
+        assert!(controller.active_target.lock().expect("stale Serve target remains").is_some());
+
+        controller.fail_stop.store(false, Ordering::Release);
+        *controller.recovery_target.lock().expect("restore the old Serve port") = Some(target);
+        let restarted = MobileBridge::with_serve_controller(controller.clone());
+        let restored = restarted.start_server_with_events(None, None).expect("recover old Serve route");
+        assert_eq!(restored.endpoint, started.endpoint);
+        assert!(restored.pairing_qr_data_url.is_none());
+        restarted.stop().expect("clean restored Serve route");
+        assert!(controller.active_target.lock().expect("Serve route removed").is_none());
+    }
+
+    #[cfg(windows)]
+    #[test]
+    fn qa_server_restart_restores_paired_devices_without_generating_a_qr() {
+        let (root, store) = temporary_pairing_store();
+        let device_id = "P".repeat(22);
+        let token = "T".repeat(43);
+        let stored_device = pairing_store::StoredPairingDevice {
+            device_id: device_id.clone(),
+            token_digest: sha2::Sha256::digest(token.as_bytes()).into(),
+            expires_at_unix_ms: SystemTime::now()
+                .duration_since(UNIX_EPOCH)
+                .expect("system clock")
+                .as_millis() as u64
+                + pairing::DEVICE_TOKEN_TTL_SECONDS * 1_000,
+        };
+        store.save(std::slice::from_ref(&stored_device)).expect("persist paired QA device");
+
+        let first = MobileBridge::with_serve_controller(Arc::new(FakeServeController::default()));
+        first.configure_pairing_store(root.clone(), "com.normandy.desktop.qa")
+            .expect("configure QA pairing store");
+        let started = first.start_server_with_events(None, None).expect("start QA Bridge");
+        assert_eq!(started.paired_devices.len(), 1);
+        assert_eq!(started.paired_devices[0].device_id, device_id);
+        assert!(started.pairing_qr_data_url.is_none());
+        assert!(started.pairing_expires_at_unix_ms.is_none());
+        let authorization = format!("Bearer {token}");
+        let health = request(
+            &started.endpoint,
+            "GET",
+            "/v1/health",
+            Some(&authorization),
+            Some("https://leoker.tail-example.ts.net"),
+            None,
+            &[],
+            "",
+        );
+        assert!(health.starts_with("HTTP/1.1 200"));
+        first.stop().expect("stop first QA Bridge");
+
+        let restarted = MobileBridge::with_serve_controller(Arc::new(FakeServeController::default()));
+        restarted.configure_pairing_store(root.clone(), "com.normandy.desktop.qa")
+            .expect("reuse QA pairing store");
+        let restored = restarted.start_server_with_events(None, None).expect("restore QA Bridge");
+        assert_eq!(restored.paired_devices.len(), 1);
+        assert_eq!(restored.paired_devices[0].device_id, device_id);
+        assert!(restored.pairing_qr_data_url.is_none());
+        assert!(restored.pairing_expires_at_unix_ms.is_none());
+        let restored_health = request(
+            &restored.endpoint,
+            "GET",
+            "/v1/health",
+            Some(&authorization),
+            Some("https://leoker.tail-example.ts.net"),
+            None,
+            &[],
+            "",
+        );
+        assert!(restored_health.starts_with("HTTP/1.1 200"));
+        restarted.stop().expect("stop restarted QA Bridge");
+        assert_eq!(store.load().expect("verify preserved pairings").len(), 1);
+        fs::remove_dir_all(root).expect("remove isolated pairing store");
     }
 
     #[cfg(windows)]
@@ -2407,10 +3116,10 @@ mod tests {
             instance: "project".into(),
             project_id: Some("33333333-3333-4333-8333-333333333333".into()),
             worktree_id: Some("44444444-4444-4444-8444-444444444444".into()),
-            session_id: "ses_catalog_selected".into(),
+            session_id: Some("ses_catalog_selected".into()),
             project_label: "Catálogo QA".into(),
             worktree_label: Some("Etapa 6".into()),
-            session_title: "Sessão selecionada no catálogo".into(),
+            session_title: Some("Sessão selecionada no catálogo".into()),
             model_provider_id: Some("test-provider".into()),
             model_id: Some("test-model".into()),
             model_variant: None,
@@ -2421,7 +3130,12 @@ mod tests {
         catalog
             .lock()
             .expect("catalog lock")
-            .replace(vec![selected_target])
+            .replace(vec![selected_target], vec![requests::MobileModelOption {
+                project_id: "33333333-3333-4333-8333-333333333333".into(),
+                worktree_id: "44444444-4444-4444-8444-444444444444".into(),
+                provider_id: "test-provider".into(), provider_label: "Test Provider".into(),
+                model_id: "test-model".into(), model_label: "Test Model".into(), variants: Vec::new(),
+            }])
             .expect("publish catalog fixture");
         catalog
             .lock()
@@ -2430,7 +3144,8 @@ mod tests {
                 "DEVICE_A",
                 "33333333-3333-4333-8333-333333333333",
                 "44444444-4444-4444-8444-444444444444",
-                "ses_catalog_selected",
+                Some("ses_catalog_selected"),
+                None,
             )
             .expect("select catalog target");
 
@@ -2439,6 +3154,221 @@ mod tests {
             .expect("catalog selection exists");
         assert_eq!(selected.session_id.as_deref(), Some("ses_catalog_selected"));
         assert_eq!(selected.project_id.as_deref(), Some("33333333-3333-4333-8333-333333333333"));
+
+        let other_device = super::mobile_context_for_device("DEVICE_B", &desktop_context, &catalog)
+            .expect("read context for independent device")
+            .expect("Desktop context remains available to another device");
+        assert_eq!(other_device.session_id.as_deref(), Some("ses_mobile_active"));
+        assert_eq!(other_device.project_id.as_deref(), Some("11111111-1111-4111-8111-111111111111"));
+    }
+
+    #[test]
+    fn mobile_catalog_can_select_a_worktree_without_creating_a_session() {
+        let desktop_context = Mutex::new(requests::MobileContextStore::default());
+        let catalog = Mutex::new(requests::MobileCatalogStore::default());
+        catalog.lock().expect("catalog lock").replace(vec![requests::MobileCatalogTarget {
+            instance: "project".into(),
+            project_id: Some("11111111-1111-4111-8111-111111111111".into()),
+            worktree_id: Some("22222222-2222-4222-8222-222222222222".into()),
+            session_id: None,
+            project_label: "Projeto real".into(),
+            worktree_label: Some("main".into()),
+            session_title: None,
+            model_provider_id: None,
+            model_id: None,
+            model_variant: None,
+            model_label: None,
+            directory: r"C:\Projects\real-worktree".into(),
+            provider_ready: false,
+        }], Vec::new()).expect("publish real worktree without conversations");
+
+        let selected = catalog.lock().expect("catalog lock")
+            .select("DEVICE_A", "11111111-1111-4111-8111-111111111111", "22222222-2222-4222-8222-222222222222", None, None)
+            .expect("select project worktree without session");
+        assert_eq!(selected.project_id.as_deref(), Some("11111111-1111-4111-8111-111111111111"));
+        assert_eq!(selected.worktree_id.as_deref(), Some("22222222-2222-4222-8222-222222222222"));
+        assert_eq!(selected.session_id, None);
+        assert!(!selected.can_submit);
+
+        assert!(super::mobile_context_for_device("DEVICE_B", &desktop_context, &catalog)
+            .expect("read the independent Desktop context")
+            .is_none());
+    }
+
+    #[test]
+    fn authenticated_mobile_history_reads_only_the_selected_device_session() {
+        let bridge = test_bridge();
+        bridge.set_history_reader(Arc::new(|directory, session_id| {
+            assert_eq!(directory, r"C:\Projects\mobile-history");
+            assert_eq!(session_id, "ses_mobile_history");
+            Ok(serde_json::json!({
+                "sessionId": session_id,
+                "messages": [{
+                    "id": "msg_mobile_history",
+                    "sessionId": session_id,
+                    "role": "assistant",
+                    "text": "Resposta pública existente",
+                    "createdAt": 1_900_000_000_000_u64,
+                }],
+                "hasMore": false,
+            }))
+        })).expect("install isolated history reader");
+
+        let (started, bootstrap) = bridge.start_internal(None).expect("start bridge fixture");
+        let origin = "https://leoker.tail-example.ts.net";
+        let paired = pair_request(&started.endpoint, origin, bootstrap.as_str());
+        let (_, token) = pair_response_token(&paired);
+        let target = requests::MobileCatalogTarget {
+            instance: "project".into(),
+            project_id: Some("11111111-1111-4111-8111-111111111111".into()),
+            worktree_id: Some("22222222-2222-4222-8222-222222222222".into()),
+            session_id: Some("ses_mobile_history".into()),
+            project_label: "Projeto de teste".into(),
+            worktree_label: Some("qa".into()),
+            session_title: Some("Chat de teste".into()),
+            model_provider_id: Some("test-provider".into()),
+            model_id: Some("test-model".into()),
+            model_variant: None,
+            model_label: Some("test-provider/test-model".into()),
+            directory: r"C:\Projects\mobile-history".into(),
+            provider_ready: true,
+        };
+        bridge.set_mobile_catalog(vec![target], vec![requests::MobileModelOption {
+            project_id: "11111111-1111-4111-8111-111111111111".into(),
+            worktree_id: "22222222-2222-4222-8222-222222222222".into(),
+            provider_id: "test-provider".into(), provider_label: "Test Provider".into(),
+            model_id: "test-model".into(), model_label: "Test Model".into(), variants: Vec::new(),
+        }]).expect("publish test catalog");
+        let authorization = format!("Bearer {token}");
+        let selection = serde_json::to_vec(&serde_json::json!({
+            "projectId": "11111111-1111-4111-8111-111111111111",
+            "worktreeId": "22222222-2222-4222-8222-222222222222",
+            "sessionId": "ses_mobile_history",
+        })).expect("serialize target selection");
+        let selected = request(
+            &started.endpoint, "POST", "/v1/selection", Some(&authorization), Some(origin),
+            Some("application/json"), &selection, "",
+        );
+        assert!(selected.starts_with("HTTP/1.1 200"), "{selected}");
+
+        let history = request(
+            &started.endpoint, "GET", "/v1/history", Some(&authorization), Some(origin), None, &[], "",
+        );
+        assert!(history.starts_with("HTTP/1.1 200"), "{history}");
+        let value: serde_json::Value = serde_json::from_str(response_body(&history)).expect("parse history response");
+        assert_eq!(value["sessionId"], "ses_mobile_history");
+        assert_eq!(value["messages"][0]["text"], "Resposta pública existente");
+        assert_eq!(value["messages"].as_array().map(Vec::len), Some(1));
+        bridge.stop().expect("stop bridge fixture");
+    }
+
+    #[test]
+    fn authenticated_mobile_session_creation_and_deletion_are_worktree_and_device_bound() {
+        let bridge = test_bridge();
+        let deletion_called = Arc::new(AtomicBool::new(false));
+        let deletion_blocked_as_active = Arc::new(AtomicBool::new(true));
+        bridge.set_session_creator(Arc::new(|mut target, title, model| {
+            assert_eq!(title, "Conversa QA mobile");
+            target.session_id = Some("ses_mobile_created".into());
+            target.session_title = Some(title);
+            target.model_provider_id = Some(model.provider_id);
+            target.model_id = Some(model.model_id);
+            target.model_variant = model.variant;
+            target.model_label = Some("Test Provider/Test Model".into());
+            target.provider_ready = true;
+            Ok(target)
+        })).expect("install isolated OpenCode session creator");
+        let deletion_called_callback = Arc::clone(&deletion_called);
+        let deletion_active_callback = Arc::clone(&deletion_blocked_as_active);
+        bridge.set_session_deleter(Arc::new(move |target| {
+            assert_eq!(target.project_id.as_deref(), Some("11111111-1111-4111-8111-111111111111"));
+            assert_eq!(target.worktree_id.as_deref(), Some("22222222-2222-4222-8222-222222222222"));
+            assert_eq!(target.session_id.as_deref(), Some("ses_mobile_created"));
+            if deletion_active_callback.load(Ordering::Acquire) { return Ok(false); }
+            deletion_called_callback.store(true, Ordering::Release);
+            Ok(true)
+        })).expect("install isolated OpenCode session deleter");
+        let (started, bootstrap) = bridge.start_internal(None).expect("start bridge fixture");
+        let origin = "https://leoker.tail-example.ts.net";
+        let paired = pair_request(&started.endpoint, origin, bootstrap.as_str());
+        let (_, token) = pair_response_token(&paired);
+        let project_id = "11111111-1111-4111-8111-111111111111";
+        let worktree_id = "22222222-2222-4222-8222-222222222222";
+        let target = requests::MobileCatalogTarget {
+            instance: "project".into(), project_id: Some(project_id.into()), worktree_id: Some(worktree_id.into()),
+            session_id: None, project_label: "Projeto real".into(), worktree_label: Some("qa".into()),
+            session_title: None, model_provider_id: None, model_id: None, model_variant: None,
+            model_label: None, directory: r"C:\Projects\mobile-create".into(), provider_ready: false,
+        };
+        let model = requests::MobileModelOption {
+            project_id: project_id.into(), worktree_id: worktree_id.into(),
+            provider_id: "test-provider".into(), provider_label: "Test Provider".into(),
+            model_id: "test-model".into(), model_label: "Test Model".into(), variants: vec!["high".into()],
+        };
+        bridge.set_mobile_catalog(vec![target], vec![model]).expect("publish real worktree and connected model");
+        let authorization = format!("Bearer {token}");
+        let body = serde_json::to_vec(&serde_json::json!({
+            "projectId": project_id, "worktreeId": worktree_id, "title": "Conversa QA mobile",
+            "model": { "providerId": "test-provider", "modelId": "test-model", "variant": "high" },
+        })).expect("serialize session request");
+        let created = request(
+            &started.endpoint, "POST", "/v1/sessions", Some(&authorization), Some(origin),
+            Some("application/json"), &body, "",
+        );
+        assert!(created.starts_with("HTTP/1.1 201"), "{created}");
+        let context: serde_json::Value = serde_json::from_str(response_body(&created)).expect("parse created context");
+        assert_eq!(context["projectId"], project_id);
+        assert_eq!(context["worktreeId"], worktree_id);
+        assert_eq!(context["sessionId"], "ses_mobile_created");
+        assert_eq!(context["modelProviderId"], "test-provider");
+        assert_eq!(context["modelVariant"], "high");
+        assert_eq!(context["canSubmit"], true);
+
+        let catalog = request(
+            &started.endpoint, "GET", "/v1/catalog", Some(&authorization), Some(origin), None, &[], "",
+        );
+        assert!(catalog.starts_with("HTTP/1.1 200"), "{catalog}");
+        let catalog: serde_json::Value = serde_json::from_str(response_body(&catalog)).expect("parse updated catalog");
+        assert!(catalog["targets"].as_array().is_some_and(|targets| targets.iter().any(|target|
+            target["sessionId"] == "ses_mobile_created" && target["modelVariant"] == "high")));
+        assert_eq!(catalog["models"][0]["variants"][0], "high");
+
+        {
+            let catalog_store = bridge.mobile_catalog.lock().expect("mobile catalog lock");
+            assert!(catalog_store.target_for_deletion("DEVICE_B", project_id, worktree_id, "ses_mobile_created").is_err());
+            assert!(catalog_store.target_for_deletion("DEVICE_A", "33333333-3333-4333-8333-333333333333", worktree_id, "ses_mobile_created").is_err());
+        }
+        let deletion = serde_json::to_vec(&serde_json::json!({
+            "projectId": project_id, "worktreeId": worktree_id, "sessionId": "ses_mobile_created",
+        })).expect("serialize exact deletion identity");
+        let blocked_delete = request(
+            &started.endpoint, "POST", "/v1/sessions/delete", Some(&authorization), Some(origin),
+            Some("application/json"), &deletion, "",
+        );
+        assert!(blocked_delete.starts_with("HTTP/1.1 423"), "{blocked_delete}");
+        assert!(!deletion_called.load(Ordering::Acquire), "an active session must never be cancelled implicitly");
+        deletion_blocked_as_active.store(false, Ordering::Release);
+        let deleted = request(
+            &started.endpoint, "POST", "/v1/sessions/delete", Some(&authorization), Some(origin),
+            Some("application/json"), &deletion, "",
+        );
+        assert!(deleted.starts_with("HTTP/1.1 200"), "{deleted}");
+        assert_eq!(deletion_called.load(Ordering::Acquire), true);
+        let deletion_result: serde_json::Value = serde_json::from_str(response_body(&deleted)).expect("parse deletion response");
+        assert_eq!(deletion_result["sessionId"], "ses_mobile_created");
+        let after_delete_catalog = request(
+            &started.endpoint, "GET", "/v1/catalog", Some(&authorization), Some(origin), None, &[], "",
+        );
+        let after_delete_catalog: serde_json::Value = serde_json::from_str(response_body(&after_delete_catalog)).expect("parse post-delete catalog");
+        assert!(!after_delete_catalog["targets"].as_array().is_some_and(|targets| targets.iter().any(|target|
+            target["sessionId"] == "ses_mobile_created")));
+        let after_delete_context = request(
+            &started.endpoint, "GET", "/v1/context", Some(&authorization), Some(origin), None, &[], "",
+        );
+        let after_delete_context: serde_json::Value = serde_json::from_str(response_body(&after_delete_context)).expect("parse post-delete context");
+        assert_eq!(after_delete_context["sessionId"], serde_json::Value::Null);
+        assert_eq!(after_delete_context["canSubmit"], false);
+        bridge.stop().expect("stop bridge fixture");
     }
 
     fn request(
@@ -2514,14 +3444,89 @@ mod tests {
     }
 
     #[test]
+    fn health_auth_rate_limit_advertises_retry_after_without_blocking_a_valid_device() {
+        let bridge = test_bridge();
+        let (started, bootstrap) = bridge.start_internal(None).expect("start bridge fixture");
+        let origin = "https://leoker.tail-example.ts.net";
+        let paired = pair_request(&started.endpoint, origin, bootstrap.as_str());
+        assert!(paired.starts_with("HTTP/1.1 201"));
+        let (_, token) = pair_response_token(&paired);
+
+        for attempt in 0..5 {
+            let response = request(
+                &started.endpoint,
+                "GET",
+                "/v1/health",
+                Some("Bearer invalid-token"),
+                Some(origin),
+                None,
+                &[],
+                "",
+            );
+            if attempt < 4 {
+                assert!(response.starts_with("HTTP/1.1 401"));
+            } else {
+                assert!(response.starts_with("HTTP/1.1 429"));
+                let retry_after = response.lines()
+                    .find_map(|line| line.strip_prefix("Retry-After: "))
+                    .and_then(|value| value.parse::<u64>().ok())
+                    .expect("429 includes Retry-After seconds");
+                assert!((1..=60).contains(&retry_after));
+            }
+        }
+
+        let valid = request(
+            &started.endpoint,
+            "GET",
+            "/v1/health",
+            Some(&format!("Bearer {token}")),
+            Some(origin),
+            None,
+            &[],
+            "",
+        );
+        assert!(valid.starts_with("HTTP/1.1 200"));
+        bridge.stop().expect("stop bridge fixture");
+    }
+
+    #[test]
     fn mobile_submission_is_authenticated_context_bound_idempotent_and_dispatched_to_desktop() {
         let bridge = test_bridge();
         bridge
             .set_mobile_context(ready_mobile_context())
             .expect("register active desktop conversation");
+        bridge.set_mobile_catalog(vec![
+            requests::MobileCatalogTarget {
+                instance: "project".into(),
+                project_id: Some("11111111-1111-4111-8111-111111111111".into()),
+                worktree_id: Some("22222222-2222-4222-8222-222222222222".into()),
+                session_id: Some("ses_mobile_active".into()),
+                project_label: "Projeto ativo".into(), worktree_label: Some("main".into()),
+                session_title: Some("Conversa A".into()),
+                model_provider_id: Some("test-provider".into()), model_id: Some("test-model".into()),
+                model_variant: None, model_label: Some("test-provider/test-model".into()),
+                directory: r"C:\Project".into(), provider_ready: true,
+            },
+            requests::MobileCatalogTarget {
+                instance: "project".into(),
+                project_id: Some("11111111-1111-4111-8111-111111111111".into()),
+                worktree_id: Some("22222222-2222-4222-8222-222222222222".into()),
+                session_id: Some("ses_mobile_other".into()),
+                project_label: "Projeto ativo".into(), worktree_label: Some("main".into()),
+                session_title: Some("Conversa B".into()),
+                model_provider_id: Some("test-provider".into()), model_id: Some("test-model".into()),
+                model_variant: None, model_label: Some("test-provider/test-model".into()),
+                directory: r"C:\Project".into(), provider_ready: true,
+            },
+        ], vec![requests::MobileModelOption {
+            project_id: "11111111-1111-4111-8111-111111111111".into(),
+            worktree_id: "22222222-2222-4222-8222-222222222222".into(),
+            provider_id: "test-provider".into(), provider_label: "Test Provider".into(),
+            model_id: "test-model".into(), model_label: "Test Model".into(), variants: Vec::new(),
+        }]).expect("publish second real session target");
         let emitted = Arc::new(Mutex::new(Vec::<String>::new()));
         let emitted_event = Arc::clone(&emitted);
-        let (started, bootstrap) = bridge
+        let (started, _) = bridge
             .start_internal_with_events(
                 None,
                 Some(Arc::new(move |request_id| {
@@ -2533,6 +3538,8 @@ mod tests {
                 })),
             )
             .expect("start local gateway");
+        let (_, bootstrap) = bridge.create_pairing_invitation_with_bootstrap()
+            .expect("explicitly create pairing fixture");
         let origin = "https://leoker.tail-example.ts.net";
         let paired = pair_request(&started.endpoint, origin, bootstrap.as_str());
         assert!(paired.starts_with("HTTP/1.1 201"));
@@ -2637,7 +3644,33 @@ mod tests {
             &parallel_body,
             "",
         );
-        assert!(parallel.starts_with("HTTP/1.1 429"));
+        assert!(parallel.starts_with("HTTP/1.1 409"));
+        assert_eq!(serde_json::from_str::<serde_json::Value>(response_body(&parallel)).expect("same-session conflict")["errorCode"], "sessionBusy");
+
+        let select_b_body = serde_json::to_vec(&serde_json::json!({
+            "projectId": "11111111-1111-4111-8111-111111111111",
+            "worktreeId": "22222222-2222-4222-8222-222222222222",
+            "sessionId": "ses_mobile_other",
+            "model": null,
+        })).expect("serialize per-device session B selection");
+        let select_b = request(
+            &started.endpoint, "POST", "/v1/selection", Some(&authorization), Some(origin),
+            Some("application/json"), &select_b_body, "",
+        );
+        assert!(select_b.starts_with("HTTP/1.1 200"), "{select_b}");
+        let context_b: serde_json::Value = serde_json::from_str(response_body(&select_b)).expect("parse context B");
+        let request_b_id = "e3df25a0-fc30-4f77-a9ad-a19629f0cae5";
+        let body_b = serde_json::to_vec(&serde_json::json!({
+            "requestId": request_b_id,
+            "contextRevision": context_b["contextRevision"],
+            "text": "prompt fixture for conversation B",
+        })).expect("serialize request for conversation B");
+        let queued_b = request(
+            &started.endpoint, "POST", "/v1/messages", Some(&authorization), Some(origin),
+            Some("application/json"), &body_b, "",
+        );
+        assert!(queued_b.starts_with("HTTP/1.1 202"), "{queued_b}");
+        assert_eq!(emitted.lock().expect("event lock").len(), 2);
 
         let injected_target = serde_json::to_vec(&serde_json::json!({
             "requestId": "c3df25a0-fc30-4f77-a9ad-a19629f0cae3",
@@ -2668,10 +3701,19 @@ mod tests {
             dispatch.target.session_id.as_deref(),
             Some("ses_mobile_active")
         );
-        assert!(bridge
+        let dispatch_b = bridge
             .claim_mobile_message()
-            .expect("claim once more")
-            .is_none());
+            .expect("claim conversation B request")
+            .expect("B is independently queued");
+        assert_eq!(dispatch_b.request_id, request_b_id);
+        assert_eq!(dispatch_b.target.session_id.as_deref(), Some("ses_mobile_other"));
+        assert!(bridge.complete_mobile_message(
+            request_b_id,
+            requests::MobileRequestCompletion::Completed,
+            None,
+            Some("msg_user_mobile_b_fixture"),
+        ).expect("complete B receipt"));
+        assert!(bridge.claim_mobile_message().expect("no third request").is_none());
         assert!(bridge
             .complete_mobile_message(
                 request_id,
@@ -2728,6 +3770,19 @@ mod tests {
             .expect("query another target")
             .is_none());
 
+        let select_a = serde_json::to_vec(&serde_json::json!({
+            "projectId": "11111111-1111-4111-8111-111111111111",
+            "worktreeId": "22222222-2222-4222-8222-222222222222",
+            "sessionId": "ses_mobile_active",
+            "model": null,
+        })).expect("serialize selection A after B");
+        let selected_a = request(
+            &started.endpoint, "POST", "/v1/selection", Some(&authorization), Some(origin),
+            Some("application/json"), &select_a, "",
+        );
+        assert!(selected_a.starts_with("HTTP/1.1 200"));
+        let context_a: serde_json::Value = serde_json::from_str(response_body(&selected_a)).expect("parse reselected A context");
+
         for (request_id, completion, expected_status, expected_error) in [
             (
                 "d3df25a0-fc30-4f77-a9ad-a19629f0cae4",
@@ -2736,7 +3791,7 @@ mod tests {
                 "não retornou resposta textual",
             ),
             (
-                "e3df25a0-fc30-4f77-a9ad-a19629f0cae5",
+                "15df25a0-fc30-4f77-a9ad-a19629f0cae8",
                 requests::MobileRequestCompletion::Failed,
                 "failed",
                 "falta de créditos ou cota",
@@ -2744,7 +3799,7 @@ mod tests {
         ] {
             let body = serde_json::to_vec(&serde_json::json!({
                 "requestId": request_id,
-                "contextRevision": context["contextRevision"],
+                "contextRevision": context_a["contextRevision"],
                 "text": "fixture terminal outcome"
             }))
             .expect("serialize terminal-outcome fixture");

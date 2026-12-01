@@ -1579,13 +1579,7 @@ pub(super) async fn send(
         (agent, None)
     };
     set_session_agent(base_url, &session_id, version, &agent, credentials).await?;
-    let mut prompt_text = if forms_supported || version == "2.2.7" {
-        text.to_string()
-    } else {
-        format!(
-            "{text}\n\n[Normandy Desktop] Se precisar de esclarecimento, faça a pergunta diretamente em texto normal no chat. Não use a ferramenta `question`."
-        )
-    };
+    let mut prompt_text = text.to_string();
     let mut files = Vec::with_capacity(attachments.len());
     let mut total_bytes = 0usize;
     for attachment in attachments {
@@ -4034,7 +4028,7 @@ mod tests {
             .as_str()
             .unwrap_or_default()
             .contains("cartão azul"));
-        assert!(payload["text"]
+        assert!(!payload["text"]
             .as_str()
             .unwrap_or_default()
             .contains("pergunta diretamente em texto normal"));

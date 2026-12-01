@@ -70,6 +70,23 @@
   animation: mobile-bridge-spin 1s linear infinite;
 }
 
+.mobile-bridge-model-catalog-status {
+  position: absolute;
+  z-index: 10001;
+  top: calc(100% + 8px);
+  right: 0;
+  width: min(420px, calc(100vw - 36px));
+  margin: 0;
+  padding: 9px 11px;
+  border: 1px solid #655536;
+  border-radius: 8px;
+  color: #e4cc93;
+  background: #241f15;
+  box-shadow: 0 10px 30px #0008;
+  font-size: 10px;
+  line-height: 1.45;
+}
+
 .mobile-bridge-error-toast {
   position: fixed;
   z-index: 10001;
