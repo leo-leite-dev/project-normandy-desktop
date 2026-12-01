@@ -1,0 +1,12 @@
+{
+  "schemaVersion": 1,
+  "losses": [
+    "This is a synthetic reader-harness experiment, not a Motor Rock vehicle export.",
+    "The C++ reader reads version and leftCoordSys but does not validate or interpret either; output version=1 and leftCoordSys=false are harness choices, not proven runtime values.",
+    "GLB coordinates are emitted unchanged; target handedness, units, axis convention and texture-origin convention have not been validated by the game renderer.",
+    "Only position, normal and UV0 are serialized. PBR base color, metallic/roughness, alpha, textures, tangents and other GLB extensions are omitted.",
+    "Each output contains one contiguous face group. Fixture mathId values are explicit test mappings, not verified Motor Rock material-library entries.",
+    "Component transforms are baked for the body; wheel resources keep the wheel component origin as local pivot. The game loader transforms and mount semantics remain untested.",
+    "No R3D is installed, copied into another checkout, or used to alter physics/gameplay."
+  ]
+}

@@ -1,0 +1,128 @@
+{
+  "schemaVersion": 1,
+  "status": "reader-harness-passed; Motor Rock runtime compatibility unvalidated",
+  "readerSources": {
+    "cpp": {
+      "path": "D:\\Projetos\\Games\\Motor-Rock\\src\\Rock3dEngine\\source\\res\\R3DFile.cpp",
+      "sha256": "c14ca1e27828dbd65f8ab471cd112eaedb875d0d5b374bc3dc75c2bc7ba177f8"
+    },
+    "header": {
+      "path": "D:\\Projetos\\Games\\Motor-Rock\\src\\Rock3dEngine\\header\\res\\R3DFile.h",
+      "sha256": "665c79f2909d04c68303f517f0f30058d5ac8300d55aa45028888d9f071b6bc5"
+    }
+  },
+  "harness": {
+    "compiler": "C:\\Program Files\\Microsoft Visual Studio\\18\\Community\\VC\\Tools\\MSVC\\14.51.36231\\bin\\Hostx64\\x64\\cl.exe",
+    "method": "unmodified original R3DFile.cpp compiled into an isolated harness; engine resource storage/API is replaced by a bounds-checking memory shim under p3b-harness",
+    "fullEngineRuntimeLinked": false
+  },
+  "binaryContractTarget": {
+    "intBytes": 4,
+    "boolBytes": 1,
+    "floatBytes": 4,
+    "endianness": "little"
+  },
+  "adapterManifestSha256": "d4ba749e3b55c756c8cc8d5dca515a3f66041eb6eaf955ac566d9548ad44f48a",
+  "outputs": [
+    {
+      "file": "body.r3d",
+      "sha256": "b068eaff199a125f5e9bb4daf704581b7fe8b977958795c0f4a8d5af43ca536a",
+      "reader": "original R3DMeshFile::LoadFromStream compiled from the supplied R3DFile.cpp",
+      "vertices": 24,
+      "faces": 12,
+      "groups": [
+        [
+          1,
+          0,
+          12
+        ]
+      ],
+      "maxPositionError": 2.3162842754942403e-9,
+      "maxNormalError": 0,
+      "maxUvError": 0,
+      "indicesAndWindingExact": true,
+      "originalReaderReachedEndOfStream": true
+    },
+    {
+      "file": "wheel.front.left.r3d",
+      "sha256": "b4fca9277852425e35511b9f0fbbcb9e318efc0b7b41c69c7774d91d827d251a",
+      "reader": "original R3DMeshFile::LoadFromStream compiled from the supplied R3DFile.cpp",
+      "vertices": 100,
+      "faces": 64,
+      "groups": [
+        [
+          2,
+          0,
+          64
+        ]
+      ],
+      "maxPositionError": 4.110259910206082e-10,
+      "maxNormalError": 2.0379642418077992e-10,
+      "maxUvError": 4.575347878343905e-10,
+      "indicesAndWindingExact": true,
+      "originalReaderReachedEndOfStream": true
+    },
+    {
+      "file": "wheel.front.right.r3d",
+      "sha256": "b4fca9277852425e35511b9f0fbbcb9e318efc0b7b41c69c7774d91d827d251a",
+      "reader": "original R3DMeshFile::LoadFromStream compiled from the supplied R3DFile.cpp",
+      "vertices": 100,
+      "faces": 64,
+      "groups": [
+        [
+          2,
+          0,
+          64
+        ]
+      ],
+      "maxPositionError": 4.110259910206082e-10,
+      "maxNormalError": 2.0379642418077992e-10,
+      "maxUvError": 4.575347878343905e-10,
+      "indicesAndWindingExact": true,
+      "originalReaderReachedEndOfStream": true
+    },
+    {
+      "file": "wheel.rear.left.r3d",
+      "sha256": "b4fca9277852425e35511b9f0fbbcb9e318efc0b7b41c69c7774d91d827d251a",
+      "reader": "original R3DMeshFile::LoadFromStream compiled from the supplied R3DFile.cpp",
+      "vertices": 100,
+      "faces": 64,
+      "groups": [
+        [
+          2,
+          0,
+          64
+        ]
+      ],
+      "maxPositionError": 4.110259910206082e-10,
+      "maxNormalError": 2.0379642418077992e-10,
+      "maxUvError": 4.575347878343905e-10,
+      "indicesAndWindingExact": true,
+      "originalReaderReachedEndOfStream": true
+    },
+    {
+      "file": "wheel.rear.right.r3d",
+      "sha256": "b4fca9277852425e35511b9f0fbbcb9e318efc0b7b41c69c7774d91d827d251a",
+      "reader": "original R3DMeshFile::LoadFromStream compiled from the supplied R3DFile.cpp",
+      "vertices": 100,
+      "faces": 64,
+      "groups": [
+        [
+          2,
+          0,
+          64
+        ]
+      ],
+      "maxPositionError": 4.110259910206082e-10,
+      "maxNormalError": 2.0379642418077992e-10,
+      "maxUvError": 4.575347878343905e-10,
+      "indicesAndWindingExact": true,
+      "originalReaderReachedEndOfStream": true
+    }
+  ],
+  "limits": [
+    "The harness invokes the original parser function but does not link the full Rock3dEngine resource runtime.",
+    "The reader ignores version and leftCoordSys values; this proves parsing/stream structure, not that a game build accepts the chosen values.",
+    "No Motor Rock loader, material library, renderer, garage, physics, or gameplay was executed."
+  ]
+}
