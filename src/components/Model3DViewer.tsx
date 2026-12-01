@@ -9,6 +9,13 @@ import type { AnimationClip, Material, Object3D, SkinnedMesh } from 'three';
 import { GLTFLoader } from 'three/addons/loaders/GLTFLoader.js';
 import { OrbitControls } from 'three/addons/controls/OrbitControls.js';
 import type { Studio3DMaterial } from '../services/studio3d-materials';
+import type { Studio3DComponentDefinition, Studio3DGeometryNodeBinding } from '../types';
+import {
+  buildStudio3DComponentHierarchy, captureStudio3DGeometryNodeStates, inspectStudio3DGeometryNodes,
+  restoreStudio3DGeometryNodes, updateStudio3DComponentHierarchy,
+  type Studio3DComponentHierarchy, type Studio3DGeometryNodeInventory,
+  type Studio3DOriginalNodeState,
+} from '../services/studio3d-components';
 import { visiblePaintFaceIds, type Studio3DPaintFaceVisibility, type Studio3DPaintPlanFaceBinding } from '../services/studio3d-paint-plan-binding';
 import { proposeConnectedEngineFaces, type Studio3DTopologyFaceEvidence, type Studio3DTopologyProposal } from '../services/studio3d-face-topology';
 import {
@@ -63,6 +70,7 @@ const MAX_TOPOLOGY_TRIANGLES = 250_000;
 const MAX_FACE_SELECTION_UNDO = 40;
 const MAX_FACE_SELECTION_UNDO_FACES = 500_000;
 const DEFAULT_FACE_BRUSH_RADIUS = 0.16;
+const EMPTY_COMPONENT_DEFINITIONS: readonly Studio3DComponentDefinition[] = [];
 
 interface FaceSelectionStroke {
   changes: Map<Mesh, Studio3DFaceSelectionDelta>;
@@ -431,6 +439,9 @@ function disposeObject(root: Object3D): void {
 
 export const Model3DViewer = forwardRef<Model3DViewerHandle, {
   model: Model3DAssetInput;
+  componentDefinitions?: readonly Studio3DComponentDefinition[];
+  onSceneNodes?: (nodes: Studio3DGeometryNodeBinding[]) => void;
+  onComponentBindingError?: (message: string | null) => void;
   materialPreview?: Studio3DMaterial | null;
   faceEvidenceOverlay?: Studio3DPaintPlanFaceBinding | null;
   faceEvidenceVisibility?: Studio3DPaintFaceVisibility;
@@ -444,13 +455,28 @@ export const Model3DViewer = forwardRef<Model3DViewerHandle, {
   onFaceTopologyError?: (message: string | null) => void;
   onInspection: (inspection: Model3DInspection) => void;
   onError: (message: string | null) => void;
-}>(function Model3DViewer({ model, materialPreview = null, faceEvidenceOverlay = null, faceEvidenceVisibility, faceTopologyEvidence = null, faceTopologyProposalVisible = false, faceTopologyUncertainVisible = true, faceSelectionEnabled = false, onFaceSelectionState, onFaceEvidenceError, onFaceTopologyProposal, onFaceTopologyError, onInspection, onError }, ref) {
+}>(function Model3DViewer({ model, componentDefinitions = EMPTY_COMPONENT_DEFINITIONS, onSceneNodes, onComponentBindingError, materialPreview = null, faceEvidenceOverlay = null, faceEvidenceVisibility, faceTopologyEvidence = null, faceTopologyProposalVisible = false, faceTopologyUncertainVisible = true, faceSelectionEnabled = false, onFaceSelectionState, onFaceEvidenceError, onFaceTopologyProposal, onFaceTopologyError, onInspection, onError }, ref) {
   const canvasRef = useRef<HTMLCanvasElement>(null);
   const sceneRef = useRef<Scene | null>(null);
   const cameraRef = useRef<PerspectiveCamera | null>(null);
   const rendererRef = useRef<WebGLRenderer | null>(null);
   const controlsRef = useRef<OrbitControls | null>(null);
   const modelRootRef = useRef<Object3D | null>(null);
+  const sourceSceneRef = useRef<Object3D | null>(null);
+  const nodeInventoryRef = useRef<Studio3DGeometryNodeInventory | null>(null);
+  const originalNodeStatesRef = useRef<Map<string, Studio3DOriginalNodeState>>(new Map());
+  const componentHierarchyRef = useRef<Studio3DComponentHierarchy | null>(null);
+  const componentStructureSignatureRef = useRef<string | null>(null);
+  const onSceneNodesRef = useRef(onSceneNodes);
+  const onComponentBindingErrorRef = useRef(onComponentBindingError);
+
+  const clearComponentHierarchy = () => {
+    const inventory = nodeInventoryRef.current;
+    if (inventory) restoreStudio3DGeometryNodes(inventory, originalNodeStatesRef.current);
+    for (const root of componentHierarchyRef.current?.roots ?? []) root.removeFromParent();
+    componentHierarchyRef.current = null;
+    componentStructureSignatureRef.current = null;
+  };
   const originalMaterialsRef = useRef(new Map<Mesh, Material | Material[]>());
   const previewMaterialRef = useRef<Material | null>(null);
   const selectableMeshesRef = useRef<Mesh[]>([]);
@@ -481,6 +507,10 @@ export const Model3DViewer = forwardRef<Model3DViewerHandle, {
   const [canUndoFaceSelection, setCanUndoFaceSelection] = useState(false);
   const [canUndoRegionMaterial, setCanUndoRegionMaterial] = useState(false);
   const [faceIndexStatus, setFaceIndexStatus] = useState<'idle' | 'building' | 'ready' | 'unavailable'>('idle');
+  const [componentTransformRevision, setComponentTransformRevision] = useState(0);
+
+  onSceneNodesRef.current = onSceneNodes;
+  onComponentBindingErrorRef.current = onComponentBindingError;
 
   const fitModel = useCallback(() => {
     const root = modelRootRef.current;
@@ -852,6 +882,12 @@ export const Model3DViewer = forwardRef<Model3DViewerHandle, {
     if (!scene) return;
     let active = true;
     const previous = modelRootRef.current;
+    clearComponentHierarchy();
+    sourceSceneRef.current = null;
+    nodeInventoryRef.current = null;
+    originalNodeStatesRef.current = new Map();
+    onSceneNodesRef.current?.([]);
+    onComponentBindingErrorRef.current?.(null);
     if (previous) {
       scene.remove(previous);
       disposeFaceHighlights(faceHighlightsRef.current);
@@ -898,6 +934,24 @@ export const Model3DViewer = forwardRef<Model3DViewerHandle, {
         disposeObject(gltf.scene);
         return;
       }
+      let inventory: Studio3DGeometryNodeInventory;
+      let originalNodeStates: Map<string, Studio3DOriginalNodeState>;
+      try {
+        const inspectedNodes = inspectStudio3DGeometryNodes(gltf.scene, model.assetId ?? null);
+        inventory = gltf.animations.length === 0 ? inspectedNodes : {
+          ...inspectedNodes,
+          bindings: inspectedNodes.bindings.map((node) => node.assignable
+            ? { ...node, assignable: false, reason: 'O GLB contém animações; reparentar nós poderia quebrar os canais existentes.' }
+            : node),
+        };
+        originalNodeStates = captureStudio3DGeometryNodeStates(inventory);
+      } catch (reason) {
+        disposeObject(gltf.scene);
+        const message = reason instanceof Error ? reason.message : String(reason);
+        setViewerError(message);
+        onError(message);
+        return;
+      }
       const bounds = new Box3().setFromObject(gltf.scene);
       if (bounds.isEmpty()) {
         disposeObject(gltf.scene);
@@ -915,6 +969,9 @@ export const Model3DViewer = forwardRef<Model3DViewerHandle, {
       normalized.scale.setScalar(2 / maxDimension);
       const normalizedBounds = new Box3().setFromObject(normalized);
       normalized.position.y = -normalizedBounds.min.y;
+      sourceSceneRef.current = gltf.scene;
+      nodeInventoryRef.current = inventory;
+      originalNodeStatesRef.current = originalNodeStates;
       normalized.traverse((node) => {
         if (node instanceof Mesh) {
           originalMaterialsRef.current.set(node, node.material);
@@ -923,6 +980,7 @@ export const Model3DViewer = forwardRef<Model3DViewerHandle, {
       });
       modelRootRef.current = normalized;
       scene.add(normalized);
+      onSceneNodesRef.current?.(inventory.bindings);
       setModelLoaded(true);
       onInspection(inspectModel3DScene(gltf.scene, gltf.animations));
       requestAnimationFrame(fitModel);
@@ -934,6 +992,47 @@ export const Model3DViewer = forwardRef<Model3DViewerHandle, {
     });
     return () => { active = false; };
   }, [fitModel, model.dataUrl, model.filename, model.mime, onError, onInspection]);
+
+  useEffect(() => {
+    const scene = sourceSceneRef.current;
+    const inventory = nodeInventoryRef.current;
+    if (!scene || !inventory || !modelLoaded) return;
+    const structureSignature = JSON.stringify(componentDefinitions.map((component) => ({
+      id: component.id,
+      parentComponentId: component.parentComponentId,
+      geometryNodeIds: component.geometryNodeIds,
+    })));
+    if (componentHierarchyRef.current && componentStructureSignatureRef.current === structureSignature) {
+      try {
+        updateStudio3DComponentHierarchy(componentHierarchyRef.current, componentDefinitions);
+        spatialIndicesRef.current.clear();
+        setFaceIndexStatus('idle');
+        setComponentTransformRevision((revision) => revision + 1);
+        onComponentBindingErrorRef.current?.(null);
+      } catch (reason) {
+        clearComponentHierarchy();
+        onComponentBindingErrorRef.current?.(reason instanceof Error ? reason.message : String(reason));
+      }
+      return;
+    }
+    clearComponentHierarchy();
+    if (componentDefinitions.length === 0) {
+      setComponentTransformRevision((revision) => revision + 1);
+      onComponentBindingErrorRef.current?.(null);
+      return;
+    }
+    try {
+      componentHierarchyRef.current = buildStudio3DComponentHierarchy(scene, inventory, componentDefinitions, model.assetId);
+      componentStructureSignatureRef.current = structureSignature;
+      spatialIndicesRef.current.clear();
+      setFaceIndexStatus('idle');
+      setComponentTransformRevision((revision) => revision + 1);
+      onComponentBindingErrorRef.current?.(null);
+    } catch (reason) {
+      clearComponentHierarchy();
+      onComponentBindingErrorRef.current?.(reason instanceof Error ? reason.message : String(reason));
+    }
+  }, [componentDefinitions, model.assetId, modelLoaded]);
 
   useEffect(() => {
     disposeRegionMaterialHighlights(paintEvidenceHighlightsRef.current);
@@ -1088,7 +1187,7 @@ export const Model3DViewer = forwardRef<Model3DViewerHandle, {
       active = false;
       window.clearTimeout(timeout);
     };
-  }, [faceSelectionEnabled, faceSelectionMode, modelLoaded]);
+  }, [componentTransformRevision, faceSelectionEnabled, faceSelectionMode, modelLoaded]);
 
   useEffect(() => {
     const canvas = canvasRef.current;

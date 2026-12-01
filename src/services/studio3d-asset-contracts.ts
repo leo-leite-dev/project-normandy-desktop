@@ -1,6 +1,7 @@
 import type {
   ProjectAsset, Studio3DBackendId, Studio3DBackendMode, Studio3DComponentDefinition,
-  Studio3DComponentType, Studio3DLibraryItem, Studio3DMultiviewInputRequest,
+  Studio3DComponentType, Studio3DGeometryNodeBinding, Studio3DLibraryItem, Studio3DMechanicalPreparation,
+  Studio3DMechanicalProfile, Studio3DMultiviewInputRequest,
   Studio3DMultiviewPreflightResult, Studio3DReferenceMetadata, Studio3DReferencePurpose,
   Studio3DReferenceValidationState,
 } from '../types';
@@ -235,6 +236,89 @@ function finiteVector(value: unknown, length: 3 | 4): value is number[] {
     && Number.isFinite(coordinate) && Math.abs(coordinate) <= 1_000_000);
 }
 
+function onlyKeys(value: Record<string, unknown>, keys: readonly string[]): boolean {
+  return Object.keys(value).every((key) => keys.includes(key));
+}
+
+function unitVector(value: unknown): value is number[] {
+  return finiteVector(value, 3) && Math.abs(Math.hypot(...value) - 1) <= 0.001;
+}
+
+function validGeometryNodeBounds(value: unknown): boolean {
+  if (value === undefined || value === null) return true;
+  if (!isRecord(value) || !onlyKeys(value, ['min', 'max'])
+    || !finiteVector(value.min, 3) || !finiteVector(value.max, 3)) return false;
+  const minimum = value.min;
+  const maximum = value.max;
+  return minimum.every((coordinate, axis) => coordinate <= maximum[axis]!);
+}
+
+function validMechanicalBounds(value: unknown): boolean {
+  if (!isRecord(value) || !onlyKeys(value, ['min', 'max', 'tolerance'])
+    || !finiteVector(value.min, 3) || !finiteVector(value.max, 3) || !finiteVector(value.tolerance, 3)) return false;
+  const minimum = value.min;
+  const maximum = value.max;
+  const tolerance = value.tolerance;
+  return minimum.every((min, axis) => min < maximum[axis]!
+    && tolerance[axis]! >= 0 && tolerance[axis]! <= 2);
+}
+
+/** Strict schema for read-only, meter-based profiles expressed in the selected GLB model frame. */
+export function validateStudio3DMechanicalProfile(value: unknown): value is Studio3DMechanicalProfile {
+  if (!isRecord(value) || !onlyKeys(value, [
+    'schemaVersion', 'profileId', 'name', 'version', 'coordinateSystem', 'vehicleBounds', 'requiredClearance', 'wheelMounts',
+  ]) || value.schemaVersion !== 1
+    || typeof value.profileId !== 'string' || !/^[a-zA-Z0-9_.:-]{1,100}$/.test(value.profileId)
+    || typeof value.name !== 'string' || !value.name.trim() || value.name.length > 120
+    || typeof value.version !== 'string' || !value.version.trim() || value.version.length > 50
+    || !isRecord(value.coordinateSystem) || !onlyKeys(value.coordinateSystem, ['frame', 'units', 'upAxis', 'forwardAxis'])
+    || value.coordinateSystem.frame !== 'glb_model_local' || value.coordinateSystem.units !== 'm'
+    || value.coordinateSystem.upAxis !== 'Y'
+    || !['X', '-X', 'Z', '-Z'].includes(String(value.coordinateSystem.forwardAxis))
+    || !validMechanicalBounds(value.vehicleBounds)
+    || typeof value.requiredClearance !== 'number' || !Number.isFinite(value.requiredClearance)
+    || value.requiredClearance < 0 || value.requiredClearance > 1
+    || !Array.isArray(value.wheelMounts) || value.wheelMounts.length < 1 || value.wheelMounts.length > 32) return false;
+
+  const mountIds = new Set<string>();
+  for (const mount of value.wheelMounts) {
+    if (!isRecord(mount) || !onlyKeys(mount, [
+      'id', 'name', 'wheelCenter', 'axleAxis', 'suspensionAxis', 'compressionTravel', 'extensionTravel',
+      'centerTolerance', 'pivotTolerance', 'axisToleranceDegrees',
+    ]) || typeof mount.id !== 'string' || !/^[a-zA-Z0-9_.:-]{1,100}$/.test(mount.id)
+      || mountIds.has(mount.id) || typeof mount.name !== 'string' || !mount.name.trim() || mount.name.length > 120
+      || !finiteVector(mount.wheelCenter, 3) || !unitVector(mount.axleAxis) || !unitVector(mount.suspensionAxis)
+      || typeof mount.compressionTravel !== 'number' || !Number.isFinite(mount.compressionTravel)
+      || typeof mount.extensionTravel !== 'number' || !Number.isFinite(mount.extensionTravel)
+      || mount.compressionTravel < 0 || mount.compressionTravel > 5
+      || mount.extensionTravel < 0 || mount.extensionTravel > 5
+      || (mount.compressionTravel === 0 && mount.extensionTravel === 0)
+      || typeof mount.centerTolerance !== 'number' || !Number.isFinite(mount.centerTolerance)
+      || mount.centerTolerance < 0 || mount.centerTolerance > 1
+      || typeof mount.pivotTolerance !== 'number' || !Number.isFinite(mount.pivotTolerance)
+      || mount.pivotTolerance < 0 || mount.pivotTolerance > 1
+      || typeof mount.axisToleranceDegrees !== 'number' || !Number.isFinite(mount.axisToleranceDegrees)
+      || mount.axisToleranceDegrees < 0 || mount.axisToleranceDegrees > 45) return false;
+    mountIds.add(mount.id);
+  }
+  return true;
+}
+
+export function validateStudio3DMechanicalPreparation(value: unknown): value is Studio3DMechanicalPreparation {
+  if (!isRecord(value) || !onlyKeys(value, ['profileId', 'profileName', 'profileVersion', 'profileSha256', 'wheelMountAssignments', 'savedAt'])
+    || typeof value.profileId !== 'string' || !/^[a-zA-Z0-9_.:-]{1,100}$/.test(value.profileId)
+    || typeof value.profileName !== 'string' || !value.profileName.trim() || value.profileName.length > 120
+    || typeof value.profileVersion !== 'string' || !value.profileVersion.trim() || value.profileVersion.length > 50
+    || typeof value.profileSha256 !== 'string' || !/^[a-f0-9]{64}$/i.test(value.profileSha256)
+    || !isRecord(value.wheelMountAssignments) || Object.keys(value.wheelMountAssignments).length > 32
+    || !Number.isSafeInteger(value.savedAt)) return false;
+  const componentIds = Object.keys(value.wheelMountAssignments);
+  const mountIds = Object.values(value.wheelMountAssignments);
+  return componentIds.every((id) => /^[a-zA-Z0-9_.:-]{1,100}$/.test(id))
+    && mountIds.every((id) => typeof id === 'string' && /^[a-zA-Z0-9_.:-]{1,100}$/.test(id))
+    && new Set(mountIds).size === mountIds.length;
+}
+
 function validRiggingMetadata(value: unknown): boolean {
   if (value === undefined) return true;
   if (!value || typeof value !== 'object' || Array.isArray(value)) return false;
@@ -267,14 +351,20 @@ export function validateStudio3DComponentDefinitions(value: unknown): value is S
       || !component.geometryNodeIds.every((id) => typeof id === 'string' && id.length <= 200)
       || !Array.isArray(component.materialIds) || component.materialIds.length > 1_000
       || !component.materialIds.every((id) => typeof id === 'string' && id.length <= 200)
-      || !finiteVector(component.position, 3) || !finiteVector(component.orientationQuaternion, 4)
-      || !finiteVector(component.pivot, 3)
+      || component.coordinateSpace !== 'parent_local'
+      || component.geometryOriginSpace !== 'model_local'
+      || !finiteVector(component.geometryOrigin, 3) || !finiteVector(component.position, 3)
+      || !finiteVector(component.orientationQuaternion, 4) || !finiteVector(component.scale, 3)
+      || component.scale.some((scale) => scale < 1e-5 || scale > 1e5)
+      || component.pivotSpace !== 'component_local' || !finiteVector(component.pivot, 3)
+      || component.movementAxisSpace !== 'component_local'
       || !['fixed', 'rotation', 'translation', 'custom'].includes(component.motionType as string)
       || !(component.movementAxis === null || finiteVector(component.movementAxis, 3))
       || !validRiggingMetadata(component.rigging)) return false;
     const quaternionMagnitude = Math.hypot(...component.orientationQuaternion);
     if (quaternionMagnitude < 0.99 || quaternionMagnitude > 1.01
-      || (component.movementAxis && Math.hypot(...component.movementAxis) < 1e-8)) return false;
+      || (component.movementAxis && Math.hypot(...component.movementAxis) < 1e-8)
+      || (component.motionType !== 'fixed' && component.movementAxis === null)) return false;
     ids.add(component.id);
   }
   if (components.some((component) => component.parentComponentId && !ids.has(component.parentComponentId))) return false;
@@ -286,6 +376,57 @@ export function validateStudio3DComponentDefinitions(value: unknown): value is S
       if (visited.has(current)) return false;
       visited.add(current);
       current = parentById.get(current) ?? null;
+    }
+  }
+  return true;
+}
+
+/** Strict binding validation for editable GLB components; structural metadata alone is insufficient. */
+export function validateStudio3DComponentBindings(
+  value: unknown,
+  sceneNodes: readonly Studio3DGeometryNodeBinding[],
+  expectedAssetId?: string,
+): value is Studio3DComponentDefinition[] {
+  if (!validateStudio3DComponentDefinitions(value)) return false;
+  if (sceneNodes.length > 100_000) return false;
+  const totalGeometryBindings = value.reduce((count, component) => count + component.geometryNodeIds.length, 0);
+  if (totalGeometryBindings > 10_000) return false;
+  const nodesById = new Map(sceneNodes.map((node) => [node.id, node]));
+  if (nodesById.size !== sceneNodes.length || sceneNodes.some((node) => !(node.assetId === null || /^[a-f0-9]{64}$/i.test(node.assetId))
+    || (expectedAssetId !== undefined && node.assetId?.toLowerCase() !== expectedAssetId.toLowerCase())
+    || !/^[a-zA-Z0-9_.:/-]{1,200}$/.test(node.id)
+    || typeof node.name !== 'string' || node.name.length > 120 || typeof node.assignable !== 'boolean'
+    || !(node.parentNodeId === null || nodesById.has(node.parentNodeId))
+    || (node.reason !== undefined && (typeof node.reason !== 'string' || node.reason.length > 300))
+    || !(node.center === null || finiteVector(node.center, 3))
+    || !validGeometryNodeBounds(node.bounds)
+    || (node.assignable && (node.center === null || (node.bounds !== undefined && node.bounds === null))))) return false;
+  for (const node of sceneNodes) {
+    const visited = new Set<string>([node.id]);
+    let parentNodeId = node.parentNodeId;
+    while (parentNodeId) {
+      if (visited.has(parentNodeId)) return false;
+      visited.add(parentNodeId);
+      parentNodeId = nodesById.get(parentNodeId)?.parentNodeId ?? null;
+    }
+  }
+  const assignedTo = new Map<string, string>();
+  for (const component of value) {
+    if (component.geometryNodeIds.length === 0) return false;
+    for (const nodeId of component.geometryNodeIds) {
+      const node = nodesById.get(nodeId);
+      if (!node?.assignable || assignedTo.has(nodeId)) return false;
+      assignedTo.set(nodeId, component.id);
+    }
+  }
+  for (const nodeId of assignedTo.keys()) {
+    let parentNodeId = nodesById.get(nodeId)?.parentNodeId ?? null;
+    const visited = new Set<string>([nodeId]);
+    while (parentNodeId) {
+      if (assignedTo.has(parentNodeId)) return false;
+      if (visited.has(parentNodeId)) return false;
+      visited.add(parentNodeId);
+      parentNodeId = nodesById.get(parentNodeId)?.parentNodeId ?? null;
     }
   }
   return true;

@@ -4,6 +4,8 @@ import type {
   ConnectionState, OpenCodeSession, ProjectAsset, Studio3DItemType, Studio3DLibraryItem, Studio3DModelQualityStatus,
   Studio3DPipelineStatus, Studio3DPurpose, Studio3DReferenceConcern, Studio3DReferenceView, Studio3DCameraMetadata,
   Studio3DReferencePurpose, Studio3DReferenceMetadata, Studio3DBackendId, Studio3DBackendMode,
+  Studio3DComponentDefinition, Studio3DGeometryNodeBinding,
+  Studio3DMechanicalPreparation,
   Studio3DMultiviewTrace,
   Studio3DVisualReview,
 } from '../types';
@@ -20,6 +22,8 @@ import { studio3dTrellis, type Studio3DGenerationMode, type Studio3DTrellisProgr
 import { runStudio3DVisualHull, type Studio3DVisualHullReport, type Studio3DVisualHullSilhouetteComparison } from '../services/studio3d-visual-hull';
 import { studio3dTrellisRefinement, type Studio3DGeometryReviewDecision, type Studio3DRefinementCompleted, type Studio3DRefinementPreview, type Studio3DRefinementProgress, type Studio3DRefinementReviewSummary, type Studio3DRefinementSource, type Studio3DRefinementSourcePreview } from '../services/studio3d-trellis-refinement';
 import { Model3DViewer, type Model3DAssetInput, type Model3DInspection, type Model3DRegionSelectionState, type Model3DViewerHandle } from './Model3DViewer';
+import { Studio3DComponentEditor } from './Studio3DComponentEditor';
+import { Studio3DMechanicalPreparation as Studio3DMechanicalPreparationPanel } from './Studio3DMechanicalPreparation';
 import { Studio3DTrellisSetup } from './Studio3DTrellisSetup';
 import { Studio3DMaterialLibrary } from './Studio3DMaterialLibrary';
 import { Studio3DLibraryPanel } from './Studio3DLibraryPanel';
@@ -39,6 +43,8 @@ import {
   listStudio3DItems,
   moveStudio3DReference,
   setStudio3DModelReview,
+  setStudio3DModelComponents,
+  setStudio3DModelMechanicalPreparation,
   setStudio3DPrimaryReference,
   setStudio3DReferenceConcerns,
   saveStudio3DMultiviewTrace,
@@ -221,6 +227,12 @@ export function Model3DWorkspace({ projectDirectory, nativeAvailable, personalMo
   const [selectedModelAssetId, setSelectedModelAssetId] = useState<string | null>(null);
   const [modelPreview, setModelPreview] = useState<{ asset: ProjectAsset; dataUrl: string } | null>(null);
   const [modelInspection, setModelInspection] = useState<Model3DInspection | null>(null);
+  const [sceneGeometryNodes, setSceneGeometryNodes] = useState<Studio3DGeometryNodeBinding[]>([]);
+  const [componentDrafts, setComponentDrafts] = useState<Studio3DComponentDefinition[]>([]);
+  const [componentEditorError, setComponentEditorError] = useState<string | null>(null);
+  const [savingComponents, setSavingComponents] = useState(false);
+  const [savingMechanicalPreparation, setSavingMechanicalPreparation] = useState(false);
+  const [mechanicalPreparationError, setMechanicalPreparationError] = useState<string | null>(null);
   const [materialPreview, setMaterialPreview] = useState<Studio3DMaterial | null>(null);
   const model3DViewerRef = useRef<Model3DViewerHandle>(null);
   const [regionSelectionState, setRegionSelectionState] = useState<Model3DRegionSelectionState>({
@@ -704,8 +716,22 @@ export function Model3DWorkspace({ projectDirectory, nativeAvailable, personalMo
     setConfirmFutureRig(false);
   }, [selectedItem?.id, selectedModelFile?.modelFile.assetId, selectedModelReview?.qualityStatus, selectedModelReview?.visualReview, selectedModelReview?.observations]);
 
+  useEffect(() => {
+    setSceneGeometryNodes([]);
+    setComponentEditorError(null);
+    const assetId = selectedModelFile?.modelFile.assetId;
+    const saved = assetId ? selectedItem?.modelComponents?.[assetId] ?? [] : [];
+    setComponentDrafts(saved.map((component) => ({ ...component,
+      geometryNodeIds: [...component.geometryNodeIds], materialIds: [...component.materialIds],
+      geometryOrigin: [...component.geometryOrigin], position: [...component.position],
+      orientationQuaternion: [...component.orientationQuaternion], scale: [...component.scale], pivot: [...component.pivot],
+      movementAxis: component.movementAxis ? [...component.movementAxis] : null,
+    })));
+  }, [selectedItem?.id, selectedModelFile?.modelFile.assetId]);
+
   const receiveModelInspection = useCallback((inspection: Model3DInspection) => setModelInspection(inspection), []);
   const receiveModelViewerError = useCallback((message: string | null) => setModelLoadError(message), []);
+  const receiveComponentBindingError = useCallback((message: string | null) => setComponentEditorError(message), []);
   const receivePaintPlanPreviewError = useCallback((message: string | null) => setPaintPlanGeometryPreviewError(message), []);
   const ignorePaintPlanPreviewInspection = useCallback((_inspection: Model3DInspection) => undefined, []);
   const receivePaintTopologyProposal = useCallback((proposal: Studio3DTopologyProposal | null) => {
@@ -719,6 +745,43 @@ export function Model3DWorkspace({ projectDirectory, nativeAvailable, personalMo
   }, []);
   const trackComparisonInspection = useCallback((_inspection: Model3DInspection) => setComparisonLoadCount((count) => count + 1), []);
   const ignoreComparisonViewerError = useCallback((_message: string | null) => undefined, []);
+
+  const saveComponentDefinitions = useCallback(() => {
+    if (!selectedItem || !selectedModelFile) return;
+    setSavingComponents(true);
+    setComponentEditorError(null);
+    try {
+      const updated = setStudio3DModelComponents(
+        selectedItem.id, selectedModelFile.modelFile.assetId, componentDrafts, sceneGeometryNodes,
+      );
+      setItems((current) => current.map((item) => item.id === updated.id ? updated : item));
+      setComponentDrafts(updated.modelComponents?.[selectedModelFile.modelFile.assetId] ?? []);
+      setNotice(`Estrutura de ${componentDrafts.length} componente(s) salva para o GLB ${selectedModelFile.modelFile.assetId.slice(0, 12)}…. Os bytes originais do Asset foram preservados.`);
+    } catch (reason) {
+      setComponentEditorError(reason instanceof Error ? reason.message : String(reason));
+    } finally {
+      setSavingComponents(false);
+    }
+  }, [componentDrafts, sceneGeometryNodes, selectedItem, selectedModelFile]);
+
+  const saveMechanicalPreparation = useCallback((preparation: Studio3DMechanicalPreparation | null) => {
+    if (!selectedItem || !selectedModelFile) return;
+    setSavingMechanicalPreparation(true);
+    setMechanicalPreparationError(null);
+    try {
+      const updated = setStudio3DModelMechanicalPreparation(
+        selectedItem.id, selectedModelFile.modelFile.assetId, preparation,
+      );
+      setItems((current) => current.map((item) => item.id === updated.id ? updated : item));
+      setNotice(preparation
+        ? `Associações mecânicas salvas para ${preparation.profileName} · ${preparation.profileSha256.slice(0, 12)}…. Nenhum parâmetro físico foi alterado.`
+        : 'Associação ao perfil mecânico removida. Nenhum parâmetro físico foi alterado.');
+    } catch (reason) {
+      setMechanicalPreparationError(reason instanceof Error ? reason.message : String(reason));
+    } finally {
+      setSavingMechanicalPreparation(false);
+    }
+  }, [selectedItem, selectedModelFile]);
 
   useEffect(() => {
     setComparisonModelAssetId((current) => comparisonModels.some(({ modelFile }) => modelFile.assetId === current)
@@ -1860,6 +1923,26 @@ export function Model3DWorkspace({ projectDirectory, nativeAvailable, personalMo
           {generating ? <LoaderCircle size={13} className="spin" /> : <Sparkles size={13} />}{generating ? 'Gerando modelo 3D…' : `Gerar modelo 3D · ${engine === 'trellis' ? 'TRELLIS.2' : 'TripoSR'}`}
         </button>}
       </form>}
+      {activeModelPreview && selectedItem && selectedModelFile && activeToolsTab === 'geometry' && !paintPlanGeometryPreview && <Studio3DComponentEditor
+        assetId={selectedModelFile.modelFile.assetId}
+        nodes={sceneGeometryNodes}
+        components={componentDrafts}
+        savedComponents={selectedItem.modelComponents?.[selectedModelFile.modelFile.assetId] ?? []}
+        onChange={setComponentDrafts}
+        onSave={saveComponentDefinitions}
+        saving={savingComponents}
+        error={componentEditorError}
+      />}
+      {activeModelPreview && selectedItem?.type === 'vehicle' && selectedModelFile && activeToolsTab === 'geometry' && !paintPlanGeometryPreview && <Studio3DMechanicalPreparationPanel
+        key={selectedModelFile.modelFile.assetId}
+        assetId={selectedModelFile.modelFile.assetId}
+        components={componentDrafts}
+        nodes={sceneGeometryNodes}
+        savedPreparation={selectedItem.modelMechanicalPreparations?.[selectedModelFile.modelFile.assetId]}
+        onSave={saveMechanicalPreparation}
+        saving={savingMechanicalPreparation}
+        error={mechanicalPreparationError}
+      />}
       </section>}
       </div>
 
@@ -1870,7 +1953,7 @@ export function Model3DWorkspace({ projectDirectory, nativeAvailable, personalMo
         <div className="model3d-workspace__viewport" role="region" aria-label="Visualizador 3D do item selecionado">
           <div className="model3d-workspace__grid" />
           {displayedModel3D
-             ? <Model3DViewer ref={model3DViewerRef} key={paintPlanGeometryPreview ? `paint-plan-v3:${paintPlanGeometryPreview.targetV3Sha256}` : `${selectedItem?.id ?? 'sem-item'}:${displayedModel3D.assetId ?? displayedModel3D.filename}`} model={displayedModel3D} materialPreview={paintPlanGeometryPreview ? null : materialPreview} faceEvidenceOverlay={paintPlanGeometryPreview?.binding ?? null} faceEvidenceVisibility={paintPlanGeometryPreview ? paintPlanFaceEvidenceVisibility : undefined} faceTopologyEvidence={paintPlanGeometryPreview?.topologyEvidence ?? null} faceTopologyProposalVisible={showPaintPlanTopologyProposal} faceTopologyUncertainVisible={showPaintPlanTopologyProposal && showPaintPlanTopologyUncertain} onFaceTopologyProposal={receivePaintTopologyProposal} onFaceTopologyError={receivePaintTopologyError} faceSelectionEnabled={!paintPlanGeometryPreview && activeToolsTab === 'materials'} onFaceSelectionState={receiveRegionSelectionState} onInspection={paintPlanGeometryPreview ? ignorePaintPlanPreviewInspection : receiveModelInspection} onError={paintPlanGeometryPreview ? receivePaintPlanPreviewError : receiveModelViewerError} onFaceEvidenceError={paintPlanGeometryPreview ? receivePaintPlanPreviewError : undefined} />
+              ? <Model3DViewer ref={model3DViewerRef} key={paintPlanGeometryPreview ? `paint-plan-v3:${paintPlanGeometryPreview.targetV3Sha256}` : `${selectedItem?.id ?? 'sem-item'}:${displayedModel3D.assetId ?? displayedModel3D.filename}`} model={displayedModel3D} componentDefinitions={paintPlanGeometryPreview ? [] : componentDrafts} onSceneNodes={paintPlanGeometryPreview ? undefined : setSceneGeometryNodes} onComponentBindingError={paintPlanGeometryPreview ? undefined : receiveComponentBindingError} materialPreview={paintPlanGeometryPreview ? null : materialPreview} faceEvidenceOverlay={paintPlanGeometryPreview?.binding ?? null} faceEvidenceVisibility={paintPlanGeometryPreview ? paintPlanFaceEvidenceVisibility : undefined} faceTopologyEvidence={paintPlanGeometryPreview?.topologyEvidence ?? null} faceTopologyProposalVisible={showPaintPlanTopologyProposal} faceTopologyUncertainVisible={showPaintPlanTopologyProposal && showPaintPlanTopologyUncertain} onFaceTopologyProposal={receivePaintTopologyProposal} onFaceTopologyError={receivePaintTopologyError} faceSelectionEnabled={!paintPlanGeometryPreview && activeToolsTab === 'materials'} onFaceSelectionState={receiveRegionSelectionState} onInspection={paintPlanGeometryPreview ? ignorePaintPlanPreviewInspection : receiveModelInspection} onError={paintPlanGeometryPreview ? receivePaintPlanPreviewError : receiveModelViewerError} onFaceEvidenceError={paintPlanGeometryPreview ? receivePaintPlanPreviewError : undefined} />
              : modelLoadError
                ? <div className="model3d-workspace__placeholder"><Box size={54} strokeWidth={1.2} /><strong>GLB indisponível</strong><small>{modelLoadError}</small></div>
                : !selectedModelFile && referencePreview

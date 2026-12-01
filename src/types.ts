@@ -250,20 +250,85 @@ export interface Studio3DRiggingMetadata {
   weightGroupNames: string[];
 }
 
-/** Future animation-ready structure only. It does not imply geometry or a rig exists. */
+/** Editable component metadata bound to real GLTF nodes; it does not imply game physics or an executable rig. */
 export interface Studio3DComponentDefinition {
   id: string;
   name: string;
   componentType: Studio3DComponentType;
   parentComponentId: string | null;
+  /** Stable node-path IDs from the exact GLB asset, not Object3D UUIDs. */
   geometryNodeIds: string[];
   materialIds: string[];
+  /** Component origin/position in the parent component's local coordinate frame. */
+  coordinateSpace: 'parent_local';
+  /** Baseline geometry anchor in the source GLB scene's local frame. */
+  geometryOrigin: [number, number, number];
+  geometryOriginSpace: 'model_local';
   position: [number, number, number];
   orientationQuaternion: [number, number, number, number];
+  scale: [number, number, number];
+  /** Rotation/scale pivot relative to the component origin. */
+  pivotSpace: 'component_local';
   pivot: [number, number, number];
   motionType: 'fixed' | 'rotation' | 'translation' | 'custom';
+  movementAxisSpace: 'component_local';
   movementAxis: [number, number, number] | null;
   rigging?: Studio3DRiggingMetadata;
+}
+export interface Studio3DGeometryNodeBinding {
+  id: string;
+  /** Asset SHA-256 from which this node inventory was parsed; null means unassociated preview. */
+  assetId: string | null;
+  name: string;
+  parentNodeId: string | null;
+  assignable: boolean;
+  center: [number, number, number] | null;
+  /** Conservative node-local bounds expressed in the source GLB scene coordinate frame. */
+  bounds?: { min: [number, number, number]; max: [number, number, number] } | null;
+  reason?: string;
+}
+
+/** Read-only mechanical contract imported from an external destination profile. Coordinates are GLB-local meters. */
+export interface Studio3DMechanicalProfile {
+  schemaVersion: 1;
+  profileId: string;
+  name: string;
+  version: string;
+  coordinateSystem: {
+    frame: 'glb_model_local';
+    units: 'm';
+    upAxis: 'Y';
+    forwardAxis: 'X' | '-X' | 'Z' | '-Z';
+  };
+  vehicleBounds: {
+    min: [number, number, number];
+    max: [number, number, number];
+    tolerance: [number, number, number];
+  };
+  requiredClearance: number;
+  wheelMounts: Array<{
+    id: string;
+    name: string;
+    wheelCenter: [number, number, number];
+    axleAxis: [number, number, number];
+    /** Positive travel points toward suspension extension (droop). */
+    suspensionAxis: [number, number, number];
+    compressionTravel: number;
+    extensionTravel: number;
+    centerTolerance: number;
+    pivotTolerance: number;
+    axisToleranceDegrees: number;
+  }>;
+}
+
+/** Saved association only; the imported external profile remains read-only and is reselected to rerun checks. */
+export interface Studio3DMechanicalPreparation {
+  profileId: string;
+  profileName: string;
+  profileVersion: string;
+  profileSha256: string;
+  wheelMountAssignments: Record<string, string>;
+  savedAt: number;
 }
 export type Studio3DReferenceConcern = 'complex_background' | 'contains_text' | 'promotional_art' | 'highly_stylized' | 'partial_or_complex_object';
 export type Studio3DModelQualityStatus =
@@ -335,6 +400,10 @@ export interface Studio3DLibraryItem {
   modelFiles: Studio3DModelFileLink[];
   /** Reviews belong to the exact GLB Asset ID rather than to an item or source image. */
   modelReviews?: Record<string, Studio3DModelReview>;
+  /** Editable scene hierarchy belongs to the exact GLB Asset ID; GLB bytes remain unchanged. */
+  modelComponents?: Record<string, Studio3DComponentDefinition[]>;
+  /** External read-only mechanical profile linkage; never contains or changes physical tuning. */
+  modelMechanicalPreparations?: Record<string, Studio3DMechanicalPreparation>;
   projectAssociation: string | null;
   createdAt: number;
   updatedAt: number;
