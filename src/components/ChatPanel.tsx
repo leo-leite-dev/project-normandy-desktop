@@ -1,5 +1,5 @@
 import { ArrowDown, ArrowUp, Bot, BrainCircuit, Check, ChevronDown, ChevronLeft, ChevronRight, Clipboard, Clock3, Eye, FileText, Flag, ImagePlus, LoaderCircle, Palette, Paperclip, Plus, RotateCcw, Square, Terminal, UserRound, X, ZoomIn } from 'lucide-react';
-import { lazy, Suspense, useContext, useEffect, useLayoutEffect, useRef, useState, type ClipboardEvent, type DragEvent, type FormEvent, type ReactNode } from 'react';
+import { lazy, memo, Suspense, useContext, useEffect, useLayoutEffect, useRef, useState, type ClipboardEvent, type DragEvent, type FormEvent, type ReactNode } from 'react';
 import { createPortal } from 'react-dom';
 import ReactMarkdown from 'react-markdown';
 import remarkGfm from 'remark-gfm';
@@ -27,6 +27,11 @@ import { taskCoordinator } from '../services/task-coordinator';
 const MIN_DRAFT_HEIGHT = 52;
 const LazyModel3DWorkspace = lazy(() => import('./Model3DWorkspace').then((module) => ({ default: module.Model3DWorkspace })));
 const LazyProjectAssetsSection = lazy(() => import('./ProjectAssetsSection').then((module) => ({ default: module.ProjectAssetsSection })));
+const markdownRemarkPlugins = [remarkGfm];
+
+const MessageMarkdown = memo(function MessageMarkdown({ text }: { text: string }) {
+  return <ReactMarkdown remarkPlugins={markdownRemarkPlugins}>{text}</ReactMarkdown>;
+});
 
 function maxDraftHeight() {
   return Math.max(MIN_DRAFT_HEIGHT, Math.min(480, Math.floor(window.innerHeight * 0.45)));
@@ -464,7 +469,7 @@ function ChatPanelActive({ messages, connection, sending: appSending, canCancel:
   }, [activeSessionId, assetDirectory, freeMode]);
   useLayoutEffect(() => {
     const element = scrollRef.current;
-    if (!element) return;
+    if (!element || (messages.length === 0 && !forceScrollToBottomRef.current)) return;
     const shouldScroll = forceScrollToBottomRef.current || stickToBottomRef.current;
     if (!shouldScroll) return;
     const behavior: ScrollBehavior = forceScrollToBottomRef.current ? 'smooth' : 'auto';
@@ -1182,7 +1187,7 @@ function ChatPanelActive({ messages, connection, sending: appSending, canCancel:
           <div className="message__body">
              <div className="message__meta"><strong>{message.role === 'assistant' ? 'Normandy' : 'Você'}</strong>{message.role === 'user' && message.workMode && <small className={`message__mode message__mode--${message.workMode}`}>{message.workMode === 'visual' ? 'MUDAR VISUAL' : message.workMode === 'visual_analysis' ? 'ANALISAR VISUAL' : 'GERAL'}</small>}<time>{message.time}</time>{message.role === 'assistant' && !message.streaming && <><button type="button" className="report-message-button" onClick={() => void copyReport(message)} aria-label={copiedMessageId === message.id ? 'Relatório copiado' : 'Copiar relatório completo'} title={copiedMessageId === message.id ? 'Relatório copiado' : 'Copiar relatório completo'}>{copiedMessageId === message.id ? <Check size={13} /> : <Clipboard size={13} />}</button><button type="button" className="report-message-button" onClick={() => setReportOpen(true)} aria-label="Denunciar esta resposta da IA" title="Denunciar resposta da IA"><Flag size={13} /></button></>}</div>
              {message.role === 'user' && message.deliveryState && <p className={`message__delivery message__delivery--${message.deliveryState}`} role="status">{message.deliveryState === 'pending' ? 'Aguardando aceite do OpenCode…' : message.deliveryState === 'accepted' ? 'Aceita pelo OpenCode · execução preservada' : message.deliveryState === 'completed' ? 'Concluída' : 'Falhou após o aceite · não será reenviada automaticamente'}</p>}
-             <div className="message__markdown"><ReactMarkdown remarkPlugins={[remarkGfm]}>{message.text}</ReactMarkdown>{message.streaming && <span className="message__stream-caret" aria-label="Resposta parcial" />}</div>
+              <div className="message__markdown"><MessageMarkdown text={message.text} />{message.streaming && <span className="message__stream-caret" aria-label="Resposta parcial" />}</div>
             {message.attachments && message.attachments.length > 0 && <div className="message-attachments">{message.attachments.map((attachment) => <div className="message-attachment" key={attachment.id}>
               {attachment.dataUrl && attachment.mime.startsWith('image/') ? <button type="button" className="message-attachment__image" onClick={() => setPreviewAttachment(attachment)} aria-label={`Ampliar ${attachment.filename}`}><img src={attachment.dataUrl} alt={attachment.filename} /></button> : <FileText size={15} />}
                <span>{attachmentUsageLabel(attachment)}</span>
@@ -1354,7 +1359,7 @@ function ChatPanelActive({ messages, connection, sending: appSending, canCancel:
   );
 }
 
-export function ChatPanel(props: Props) {
+export const ChatPanel = memo(function ChatPanel(props: Props) {
   const workspaceSection = useContext(WorkspaceSectionContext);
   if (workspaceSection?.section === 'models3d') {
     const selectedProvider = props.selectedModel
@@ -1378,4 +1383,4 @@ export function ChatPanel(props: Props) {
   }
   if (workspaceSection && workspaceSection.section !== 'chat') return null;
   return <ChatPanelActive {...props} />;
-}
+});

@@ -72,3 +72,24 @@ it('shows the Mirror entry only in the personal panel and invokes its action', (
   renderPanel({ project: 'C:\\fixture\\project', personal: false, onOpenMirror });
   expect(screen.queryByRole('button', { name: /Espelho/ })).toBeNull();
 });
+
+it.each(['project', 'sessions'] as const)('não oferece inclusão/troca de projeto na aba %s', (view) => {
+  const onPick = vi.fn();
+  renderPanel({ view, onPick });
+
+  expect(screen.queryByRole('button', { name: 'Selecionar projeto' })).toBeNull();
+  expect(screen.queryByRole('button', { name: 'Abrir ou trocar projeto' })).toBeNull();
+  expect(document.querySelector('.project-select')).toBeNull();
+  expect(onPick).not.toHaveBeenCalled();
+});
+
+it('mantém a criação de sessão pessoal na aba Sessões sem abrir o seletor de projetos', () => {
+  const onNewSession = vi.fn();
+  const onPick = vi.fn();
+  renderPanel({ view: 'sessions', personal: true, project: 'Conversa livre', onNewSession, onPick });
+
+  fireEvent.click(screen.getByRole('button', { name: 'Criar nova sessão pessoal' }));
+
+  expect(onNewSession).toHaveBeenCalledOnce();
+  expect(onPick).not.toHaveBeenCalled();
+});

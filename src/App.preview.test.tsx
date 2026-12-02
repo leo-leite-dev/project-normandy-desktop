@@ -50,8 +50,9 @@ describe('preview web sem runtime Tauri', () => {
     expect(shell?.classList.contains('desktop-shell--personal')).toBe(false);
     expect(shell?.querySelector('.visual-column')).toBeTruthy();
     expect(shell?.querySelector('.context-column')).toBeTruthy();
+    expect(document.querySelector('.topbar__context')).toBeNull();
     await user.click(screen.getByRole('button', { name: 'Projeto' }));
-    expect(screen.getByRole('button', { name: 'Selecionar projeto' })).toHaveProperty('disabled', true);
+    expect(screen.queryByRole('button', { name: 'Selecionar projeto' })).toBeNull();
     expect(invokeMock).not.toHaveBeenCalled();
     expect(openMock).not.toHaveBeenCalled();
   });

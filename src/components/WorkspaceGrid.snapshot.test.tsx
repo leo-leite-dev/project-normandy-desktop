@@ -54,8 +54,9 @@ vi.mock('../services/project-environment', () => ({
   rememberProjectLocalhostSelection: vi.fn(),
 }));
 
-vi.mock('./ChatPanel', () => ({
-  ChatPanel: (props: {
+vi.mock('./ChatPanel', async () => {
+  const { memo } = await import('react');
+  return { ChatPanel: memo((props: {
     messages: Array<{ text: string }>;
     pendingQuestionForms: Array<{ id: string }>;
     executionStatus: string;
@@ -71,8 +72,8 @@ vi.mock('./ChatPanel', () => ({
       <button type="button" aria-label="Abrir Logs / Terminal" onClick={props.onOpenLogs}>Logs</button>
       <output>{props.logsRefreshedAt ?? ''}</output>
     </section>;
-  },
-}));
+  }) };
+});
 
 vi.mock('./ProjectPreviewsGallery', () => ({ ProjectPreviewsGallery: () => null }));
 vi.mock('./ProjectEnvironmentSection', () => ({ ProjectEnvironmentSection: (props: {
@@ -339,6 +340,57 @@ it('rerenders only the card whose workspace/session state changed', async () => 
     expect(mocks.workspaceRenderCounts.get(`worktree-${index + 1}`)).toBe(before.get(`worktree-${index + 1}`));
   }
   view.unmount();
+});
+
+it('does not rerender existing chat cards when assigning a new empty slot', async () => {
+  for (let index = 0; index < 6; index += 1) workspaceSlotsStore.close(index);
+  const registry = makeSnapshot();
+  for (let index = 0; index < 5; index += 1) {
+    const worktree = registry.projects[0]!.worktrees[index]!;
+    const context: WorkspaceContext = { instance: 'project', projectId: 'project-qa', worktreeId: worktree.id, directory: worktree.directory };
+    const sessionId = `session-${index + 1}`;
+    workspaceSlotsStore.assign(index, { projectId: 'project-qa', worktreeId: worktree.id, sessionId });
+    workspaceStateStore.patchWorkspace(context, { selectedSessionId: sessionId, sessions: [{ id: sessionId, title: sessionId }] });
+  }
+  const props = {
+    snapshot: registry, providers: [], connectedProviders: [], connection: 'disconnected' as const, nativeAvailable: false,
+    onSend: vi.fn(async () => true), onCancel: vi.fn(async () => undefined),
+    onAnalyzeVisual: vi.fn(async () => { throw new Error('not used'); }), onLoadVisualAnalyses: vi.fn(async () => []),
+    onFocus: vi.fn(), onAddProject: vi.fn(), onSelectModel: vi.fn(),
+  };
+  const view = render(<WorkspaceGrid {...props} />);
+  await waitFor(() => expect(mocks.workspaceRenderCounts.size).toBe(5));
+  const before = new Map(mocks.workspaceRenderCounts);
+
+  act(() => workspaceSlotsStore.assign(5, { projectId: 'project-qa', worktreeId: 'worktree-6', sessionId: 'session-6' }));
+
+  await waitFor(() => expect(mocks.workspaceRenderCounts.get('worktree-6')).toBeGreaterThan(0));
+  for (let index = 1; index <= 5; index += 1) {
+    expect(mocks.workspaceRenderCounts.get(`worktree-${index}`)).toBe(before.get(`worktree-${index}`));
+  }
+  view.unmount();
+});
+
+it('does not rerender the chat when only a card-local modal opens', async () => {
+  for (let index = 0; index < 6; index += 1) workspaceSlotsStore.close(index);
+  const registry = makeSnapshot();
+  const worktree = registry.projects[0]!.worktrees[0]!;
+  workspaceSlotsStore.assign(0, { projectId: 'project-qa', worktreeId: worktree.id, sessionId: null });
+  const props = {
+    snapshot: registry, providers: [], connectedProviders: [], connection: 'disconnected' as const, nativeAvailable: false,
+    onSend: vi.fn(async () => true), onCancel: vi.fn(async () => undefined),
+    onAnalyzeVisual: vi.fn(async () => { throw new Error('not used'); }), onLoadVisualAnalyses: vi.fn(async () => []),
+    onFocus: vi.fn(), onAddProject: vi.fn(), onSelectModel: vi.fn(),
+  };
+  render(<WorkspaceGrid {...props} />);
+  const chat = await screen.findByRole('button', { name: 'Abrir Logs / Terminal' });
+  await waitFor(() => expect(mocks.workspaceRenderCounts.get(worktree.id)).toBeGreaterThan(0));
+  const rendersBefore = mocks.workspaceRenderCounts.get(worktree.id);
+
+  fireEvent.click(chat);
+
+  expect(await screen.findByRole('dialog', { name: /Logs \/ Terminal/ })).toBeTruthy();
+  expect(mocks.workspaceRenderCounts.get(worktree.id)).toBe(rendersBefore);
 });
 
 it('keeps Web on the existing verified-localhost connection flow', async () => {

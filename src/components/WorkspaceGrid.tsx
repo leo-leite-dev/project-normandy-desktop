@@ -1,4 +1,4 @@
-import { useCallback, useEffect, useMemo, useState, useSyncExternalStore, type ReactNode } from 'react';
+import { memo, useCallback, useEffect, useMemo, useRef, useState, useSyncExternalStore, type ComponentProps, type ReactNode } from 'react';
 import { createPortal } from 'react-dom';
 import { Camera, CheckCircle2, CircleDashed, CircleX, ExternalLink, ListTodo, LoaderCircle, Plus, RefreshCw, Server, Wifi, WifiOff, X } from 'lucide-react';
 import { ChatPanel } from './ChatPanel';
@@ -23,7 +23,7 @@ import { workspaceContextKey, workspaceSessionKey, workspaceStateStore, type Ope
 import type { OpenCodeFormAnswer, OpenCodePendingForm } from '../services/opencode-forms';
 import { MAX_WORKSPACE_SLOTS, workspaceSlotsStore, type WorkspaceSlotAssignment, type WorkspaceSlotState } from '../services/workspace-slots';
 import { resolveProjectModelPreference, sameModelSelection } from '../services/model-preferences';
-import type { ChatAttachment, ChatWorkMode, ConnectionState, ProjectDevServerInfo, ProjectExecutableInfo, ProjectRuntimeMode, ProjectRuntimePreference, ProjectVisualAnalysis, SessionExecutionStatus } from '../types';
+import type { ChatAttachment, ChatMessage, ChatWorkMode, ConnectionState, ProjectDevServerInfo, ProjectExecutableInfo, ProjectRuntimeMode, ProjectRuntimePreference, ProjectVisualAnalysis, SessionExecutionStatus } from '../types';
 import {
   workspaceProjectGroups,
   workspaceWorktreeOptionValue,
@@ -36,6 +36,7 @@ const WORKSPACE_LOG_REFRESH_INTERVAL_MS = 30_000;
 const WORKSPACE_SESSION_POLL_INTERVAL_MS = 30_000;
 const WORKSPACE_SERVER_STATUS_INTERVAL_MS = 60_000;
 const NOOP_REPOSITORY_ROOT_CHANGE = (_activeDirectory: string, _repositoryRoot: string): void => undefined;
+const EMPTY_CHAT_MESSAGES: ChatMessage[] = [];
 
 interface Props {
   snapshot: ProjectRegistrySnapshot | null;
@@ -170,6 +171,48 @@ function useWorkspaceSnapshot(context: WorkspaceContext, sessionId: string | nul
   return workspace;
 }
 
+function sameWorkspaceContext(left: WorkspaceContext, right: WorkspaceContext): boolean {
+  return left.instance === right.instance
+    && left.projectId === right.projectId
+    && left.worktreeId === right.worktreeId
+    && left.directory === right.directory;
+}
+
+function sameWorkspaceGridProps(left: Props, right: Props): boolean {
+  return left.snapshot === right.snapshot
+    && left.providers === right.providers
+    && left.connectedProviders === right.connectedProviders
+    && left.connection === right.connection
+    && left.nativeAvailable === right.nativeAvailable
+    && left.onSend === right.onSend
+    && left.onCancel === right.onCancel
+    && left.onAnalyzeVisual === right.onAnalyzeVisual
+    && left.onLoadVisualAnalyses === right.onLoadVisualAnalyses
+    && left.onFocus === right.onFocus
+    && left.onAddProject === right.onAddProject
+    && left.onSelectModel === right.onSelectModel;
+}
+
+interface WorkspaceSlotCardProps {
+  index: number;
+  slot: WorkspaceSlotState;
+  project: ProjectRecord;
+  projectGroup: WorkspaceProjectGroup | null;
+  projectGroups: WorkspaceProjectGroup[];
+  context: WorkspaceContext;
+  props: Props;
+}
+
+function areWorkspaceSlotCardPropsEqual(previous: WorkspaceSlotCardProps, next: WorkspaceSlotCardProps): boolean {
+  return previous.index === next.index
+    && previous.slot === next.slot
+    && previous.project === next.project
+    && previous.projectGroup === next.projectGroup
+    && previous.projectGroups === next.projectGroups
+    && sameWorkspaceContext(previous.context, next.context)
+    && sameWorkspaceGridProps(previous.props, next.props);
+}
+
 function sendTarget(slotIndex: number, context: WorkspaceContext, sessionId: string | null, model: ModelSelection | null): SendCellTarget {
   return { slotIndex, context, sessionId, directory: context.directory, personal: false, model };
 }
@@ -189,15 +232,7 @@ function WorkspaceAuxiliaryModal({ title, onClose, children }: { title: string; 
   </div>, document.body);
 }
 
-function WorkspaceSlotCard({ index, slot, project, projectGroup, projectGroups, context: contextProp, props }: {
-  index: number;
-  slot: WorkspaceSlotState;
-  project: ProjectRecord;
-  projectGroup: WorkspaceProjectGroup | null;
-  projectGroups: WorkspaceProjectGroup[];
-  context: WorkspaceContext;
-  props: Props;
-}) {
+function WorkspaceSlotCardInner({ index, slot, project, projectGroup, projectGroups, context: contextProp, props }: WorkspaceSlotCardProps) {
   const context = useMemo(() => contextProp, [contextProp.instance, contextProp.projectId, contextProp.worktreeId, contextProp.directory]);
   const runtimeProjectId = context.projectId ?? project.id;
   const runtimeWorktreeId = context.worktreeId ?? slot.worktreeId;
@@ -620,16 +655,44 @@ function WorkspaceSlotCard({ index, slot, project, projectGroup, projectGroups, 
     return title?.slice(0, 180) || `${operation.kind === 'visual_preview' ? 'Mudar visual' : 'Solicitação OpenCode'} · ${operation.operationId.slice(0, 8)}`;
   };
 
+  const onChatSend = useCallback<NonNullable<ComponentProps<typeof ChatPanel>['onSend']>>(
+    (text, attachments, onSubmitted, workMode, analysis, route) => props.onSend(target, text, attachments, onSubmitted, workMode, analysis, route),
+    [props.onSend, target],
+  );
+  const onChatCancel = useCallback<NonNullable<ComponentProps<typeof ChatPanel>['onCancel']>>(
+    () => props.onCancel(target),
+    [props.onCancel, target],
+  );
+  const onPrepareContinuation = useCallback<NonNullable<ComponentProps<typeof ChatPanel>['onPrepareContinuation']>>(
+    () => props.onSend(target, CONTINUATION_PROMPT, [], undefined, mode),
+    [mode, props.onSend, target],
+  );
+  const onReplyToQuestionForm = useCallback(async (form: OpenCodePendingForm, answer: OpenCodeFormAnswer) => {
+    if (!sessionId) throw new Error('Selecione uma sessão antes de responder ao formulário.');
+    await openCode.replyToForm(context.directory, sessionId, form.id, answer);
+    await refreshCell();
+  }, [context.directory, refreshCell, sessionId]);
+  const onCancelQuestionForm = useCallback(async (form: OpenCodePendingForm) => {
+    if (!sessionId) throw new Error('Selecione uma sessão antes de cancelar o formulário.');
+    await openCode.cancelForm(context.directory, sessionId, form.id);
+    await refreshCell();
+  }, [context.directory, refreshCell, sessionId]);
+  const onAnalyzeVisual = useCallback((attachments: ChatAttachment[], sourceKind: 'attachments' | 'screenshot', analysisId: string, model: ModelSelection | null) => (
+    props.onAnalyzeVisual(target, attachments, sourceKind, analysisId, model)
+  ), [props.onAnalyzeVisual, target]);
+  const onLoadVisualAnalyses = useCallback(() => props.onLoadVisualAnalyses(target), [props.onLoadVisualAnalyses, target]);
+  const onOpenLogs = useCallback(() => setActiveModal('logs'), []);
+
   const chat = <ChatPanel
     compact
     workspaceContextOverride={context}
-    messages={session?.messages ?? []}
+    messages={session?.messages ?? EMPTY_CHAT_MESSAGES}
     connection={props.connection}
     sending={Boolean(session?.sending || status === 'checking_session')}
     canCancel={Boolean(session?.canCancel)}
     error={session?.error ?? session?.executionError ?? null}
-    onSend={(text, attachments, onSubmitted, workMode, analysis, route) => props.onSend(target, text, attachments, onSubmitted, workMode, analysis, route)}
-    onCancel={() => props.onCancel(target)}
+    onSend={onChatSend}
+    onCancel={onChatCancel}
     demoLabel={null}
     openReportOnMount={false}
     providers={cellProviders}
@@ -640,7 +703,7 @@ function WorkspaceSlotCard({ index, slot, project, projectGroup, projectGroups, 
     executionStatus={status}
     freeMode={false}
     canPrepareContinuation={Boolean(session?.taskProgress?.steps.length && (status === 'failed' || status === 'interrupted'))}
-    onPrepareContinuation={() => props.onSend(target, CONTINUATION_PROMPT, [], undefined, mode)}
+    onPrepareContinuation={onPrepareContinuation}
     assetDirectory={context.directory}
     draftScopeKey={workspaceSessionKey(context, sessionId ?? '__draft__')}
     draftValue={session?.draft ?? ''}
@@ -649,22 +712,14 @@ function WorkspaceSlotCard({ index, slot, project, projectGroup, projectGroups, 
     pendingQuestionForms={pendingForms}
     questionFormsEnabled
     questionFormsConnected={props.connection === 'connected'}
-    onReplyToQuestionForm={async (form, answer: OpenCodeFormAnswer) => {
-      if (!sessionId) throw new Error('Selecione uma sessão antes de responder ao formulário.');
-      await openCode.replyToForm(context.directory, sessionId, form.id, answer);
-      await refreshCell();
-    }}
-    onCancelQuestionForm={async (form) => {
-      if (!sessionId) throw new Error('Selecione uma sessão antes de cancelar o formulário.');
-      await openCode.cancelForm(context.directory, sessionId, form.id);
-      await refreshCell();
-    }}
+    onReplyToQuestionForm={onReplyToQuestionForm}
+    onCancelQuestionForm={onCancelQuestionForm}
     workMode={mode}
     onWorkModeChange={setWorkMode}
     activeSessionId={sessionId}
-    onAnalyzeVisual={(attachments, sourceKind, analysisId, model) => props.onAnalyzeVisual(target, attachments, sourceKind, analysisId, model)}
-    onLoadVisualAnalyses={() => props.onLoadVisualAnalyses(target)}
-    onOpenLogs={() => setActiveModal('logs')}
+    onAnalyzeVisual={onAnalyzeVisual}
+    onLoadVisualAnalyses={onLoadVisualAnalyses}
+    onOpenLogs={onOpenLogs}
     logsRefreshedAt={lastRefresh}
   />;
 
@@ -816,6 +871,8 @@ function WorkspaceSlotCard({ index, slot, project, projectGroup, projectGroups, 
   </>;
 }
 
+const WorkspaceSlotCard = memo(WorkspaceSlotCardInner, areWorkspaceSlotCardPropsEqual);
+
 export function WorkspaceGrid(props: Props) {
   const slots = useSlotSnapshot();
   const projectGroups = useMemo(() => workspaceProjectGroups(props.snapshot), [props.snapshot]);
@@ -823,12 +880,29 @@ export function WorkspaceGrid(props: Props) {
   const projectGroupsByProjectId = useMemo(() => new Map(
     projectGroups.flatMap((group) => group.projects.map((project) => [project.id, group] as const)),
   ), [projectGroups]);
+  const latestPropsRef = useRef(props);
+  latestPropsRef.current = props;
   const [pendingProjectId, setPendingProjectId] = useState('');
   const [emptySelections, setEmptySelections] = useState<Record<number, { projectId: string; worktreeId: string }>>({});
   const focusedProjectId = slots.focusedIndex === null ? null : slots.slots[slots.focusedIndex]?.projectId ?? null;
   const focusProject = useCallback((projectId: string, worktreeId: string) => {
-    if (props.nativeAvailable) props.onFocus(projectId, worktreeId);
-  }, [props.nativeAvailable, props.onFocus]);
+    const current = latestPropsRef.current;
+    if (current.nativeAvailable) current.onFocus(projectId, worktreeId);
+  }, []);
+  const cardProps = useMemo<Props>(() => ({
+    snapshot: props.snapshot,
+    providers: props.providers,
+    connectedProviders: props.connectedProviders,
+    connection: props.connection,
+    nativeAvailable: props.nativeAvailable,
+    onSend: (...args) => latestPropsRef.current.onSend(...args),
+    onCancel: (...args) => latestPropsRef.current.onCancel(...args),
+    onAnalyzeVisual: (...args) => latestPropsRef.current.onAnalyzeVisual(...args),
+    onLoadVisualAnalyses: (...args) => latestPropsRef.current.onLoadVisualAnalyses(...args),
+    onFocus: focusProject,
+    onAddProject: (...args) => latestPropsRef.current.onAddProject(...args),
+    onSelectModel: (...args) => latestPropsRef.current.onSelectModel(...args),
+  }), [focusProject, props.connectedProviders, props.connection, props.nativeAvailable, props.providers, props.snapshot]);
 
   useEffect(() => {
     if (!props.snapshot || slots.slots.some(Boolean)) return;
@@ -906,7 +980,7 @@ export function WorkspaceGrid(props: Props) {
         const project = props.snapshot?.projects.find((item) => item.id === slot.projectId);
         const context = props.snapshot ? contextFor(props.snapshot, slot) : null;
         if (!project || !context) return <article className="workspace-slot workspace-slot--invalid" key={`${slot.projectId}:${slot.worktreeId}`}><p>Projeto ou worktree indisponível no catálogo.</p><button type="button" onClick={() => workspaceSlotsStore.close(index)}>Fechar card</button></article>;
-        return <WorkspaceSlotCard key={`${slot.projectId}:${slot.worktreeId}`} index={index} slot={slot} project={project} projectGroup={projectGroupsByProjectId.get(project.id) ?? null} projectGroups={projectGroups} context={context} props={{ ...props, onFocus: focusProject }} />;
+        return <WorkspaceSlotCard key={`${slot.projectId}:${slot.worktreeId}`} index={index} slot={slot} project={project} projectGroup={projectGroupsByProjectId.get(project.id) ?? null} projectGroups={projectGroups} context={context} props={cardProps} />;
       })}
     </div>
     {focusedProjectId && <span className="workspace-grid__focus-note" role="status">Execuções e histórico permanecem independentes por conversa.</span>}

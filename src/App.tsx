@@ -2,7 +2,7 @@ import { lazy, Suspense, useCallback, useEffect, useLayoutEffect, useMemo, useRe
 import { isTauri } from '@tauri-apps/api/core';
 import { listen } from '@tauri-apps/api/event';
 import { open } from '@tauri-apps/plugin-dialog';
-import { FolderKanban, Settings2, ShieldCheck, Sparkles } from 'lucide-react';
+import { Settings2, ShieldCheck, Sparkles } from 'lucide-react';
 import { AssistantPanel } from './components/AssistantPanel';
 import { ActivityPanel, ActivityTaskLabelContext } from './components/ActivityPanel';
 import { ChatPanel } from './components/ChatPanel';
@@ -41,7 +41,7 @@ import type { VisualPreviewAnalysisRequest } from './services/project-visual-ana
 import { sessionActivityKey } from './services/activity-session';
 import type { OpenCodeFormAnswer, OpenCodePendingForm } from './services/opencode-forms';
 import { visualPreviewMessagesFromHistory } from './services/visual-preview-conversation';
-import { projectRegistry, projectWorkspaceContextForDirectory, type ProjectExecutionContext, type ProjectRecord, type ProjectRegistrySnapshot, type ProjectWindowContext } from './services/project-registry';
+import { projectRegistry, projectWorkspaceContextForDirectory, workspaceWorktreeDisplayName, type ProjectExecutionContext, type ProjectRecord, type ProjectRegistrySnapshot, type ProjectWindowContext } from './services/project-registry';
 import { emptyWorkspaceSessionState, workspaceContextKey, workspaceSessionKey, workspaceStateStore, type OperationReference, type SendCellTarget, type WorkspaceContext } from './services/workspace-state';
 import { createSingleFlightRequest, startHealthPolling } from './services/connection-health';
 import { taskCoordinator } from './services/task-coordinator';
@@ -5467,7 +5467,12 @@ function App() {
     providerName: generator.providerName,
     modelName: generator.modelName,
   })), [personalImageGenerators]);
-  const activeWorktreeLabel = (selectedWorktreeDirectory ?? project).split(/[\\/]/).filter(Boolean).at(-1) ?? '';
+  const activeWorktreeLabel = useMemo(() => workspaceWorktreeDisplayName(
+    projectRegistrySnapshot,
+    workspaceContext.projectId,
+    workspaceContext.worktreeId,
+    selectedWorktreeDirectory ?? project,
+  ), [projectRegistrySnapshot, project, selectedWorktreeDirectory, workspaceContext.projectId, workspaceContext.worktreeId]);
   const activeMobileProject = workspaceContext.projectId
     ? projectRegistrySnapshot?.projects.find((item) => item.id === workspaceContext.projectId)
     : undefined;
@@ -5644,7 +5649,6 @@ function App() {
     <main className={`desktop-shell desktop-shell--${activeSection}${personalMode ? ' desktop-shell--personal' : ' desktop-shell--project-mode'}`}>
       <header className="topbar">
         <div className="brand"><span className="brand__emblem"><Sparkles size={19} /></span><span className="brand__name">NORMANDY</span><span className="brand__edition">DESKTOP</span></div>
-          {!(activeSection === 'chat' && !personalMode) && <div className="topbar__context"><button type="button" className="topbar__project" onClick={() => navigateWorkspace('project')} title={personalMode ? 'Abrir workspace Projeto' : project || 'Nenhum projeto selecionado'}><FolderKanban size={15} /><span className="topbar__project-label">{personalMode ? 'PERFIL' : 'PROJETO'}</span><strong>{personalMode ? 'Conversa livre' : projectLabel}</strong><span className="topbar__project-action">{personalMode ? 'Abrir projeto' : 'Selecionar'}</span></button>{!personalMode && project && <span className="topbar__worktree" title={selectedWorktreeDirectory ?? project}><small>Worktree</small><strong>{activeWorktreeLabel || 'principal'}</strong></span>}</div>}
           <ConnectionBadge state={activeConnection} version={activeVersion} endpoint={activeEndpoint} otherInstanceDetected={personalMode ? false : otherOpenCodeInstance} onRetry={() => void (personalMode ? checkPersonalConnection() : checkConnection())} />
           <AIOrchestratorControl
             context={workspaceContext}

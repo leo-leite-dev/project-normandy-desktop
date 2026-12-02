@@ -256,6 +256,20 @@ export function workspaceProjectGroups(snapshot: ProjectRegistrySnapshot | null)
   });
 }
 
+export function workspaceWorktreeDisplayName(
+  snapshot: ProjectRegistrySnapshot | null,
+  projectId: string | null,
+  worktreeId: string | null,
+  directory: string,
+): string {
+  const group = workspaceProjectGroups(snapshot).find(({ worktrees }) =>
+    worktrees.some(({ project, worktree }) => project.id === projectId && worktree.id === worktreeId));
+  if (group?.isGitRepository
+    && group.principalWorktree.project.id === projectId
+    && group.principalWorktree.worktree.id === worktreeId) return 'main';
+  return directory.split(/[\\/]/).filter(Boolean).at(-1) ?? '';
+}
+
 export function workspaceWorktreeOptionValue(projectId: string, worktreeId: string): string {
   return JSON.stringify([projectId, worktreeId]);
 }

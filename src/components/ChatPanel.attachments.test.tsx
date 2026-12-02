@@ -211,6 +211,15 @@ describe('anexos e comparação visual', () => {
     await waitFor(() => expect(scrollTo).toHaveBeenCalled());
   });
 
+  it('does not scroll a newly opened chat that has no messages', () => {
+    const scrollTo = vi.fn();
+    Object.defineProperty(HTMLElement.prototype, 'scrollTo', { configurable: true, value: scrollTo });
+
+    render(<ChatPanel {...baseProps} messages={[]} />);
+
+    expect(scrollTo).not.toHaveBeenCalled();
+  });
+
   it('usa clipe dentro do campo para adicionar anexos e mantém Comparar visual no modo próprio', async () => {
     const view = render(<ChatPanel {...baseProps} />);
     const fileInput = screen.getByLabelText('Selecionar anexos') as HTMLInputElement;

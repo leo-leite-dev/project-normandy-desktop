@@ -3,6 +3,7 @@ import {
   legacyProjectDirectoryCandidates,
   projectWorkspaceContextForDirectory,
   workspaceProjectGroups,
+  workspaceWorktreeDisplayName,
   type ProjectRegistrySnapshot,
 } from './project-registry';
 
@@ -122,5 +123,40 @@ describe('compatibilidade dos caminhos legados de projeto', () => {
     expect(groups[0]?.secondaryWorktrees.map(({ worktree }) => worktree.id)).toEqual(['tree-mobile-bridge', 'tree-visual-qa']);
     expect(groups[0]?.secondaryWorktrees.find(({ worktree }) => worktree.id === 'tree-mobile-bridge')?.status).toBe('historical');
     expect(groups[0]?.worktrees.find(({ worktree }) => worktree.id === 'tree-visual-qa')?.worktree.selectedSessionId).toBe('ses_qa');
+  });
+
+  it('exibe main na worktree principal Git e conserva o nome da pasta nas secundárias', () => {
+    const snapshot: ProjectRegistrySnapshot = {
+      schemaVersion: 1,
+      projects: [
+        {
+          id: 'repo-main', name: 'Normandy', directory: 'D:\\repos\\normandy', alternateDirectories: [],
+          worktrees: [{ id: 'tree-main', directory: 'D:\\repos\\normandy', gitCommonDirectory: 'D:\\repos\\normandy\\.git', selectedSessionId: null }],
+          selectedWorktreeId: 'tree-main', metadata: {}, createdAt: 1, updatedAt: 1,
+        },
+        {
+          id: 'repo-feature', name: 'Normandy QA', directory: 'D:\\worktrees\\normandy-qa', alternateDirectories: [],
+          worktrees: [{ id: 'tree-feature', directory: 'D:\\worktrees\\normandy-qa', gitCommonDirectory: 'D:\\repos\\normandy\\.git', selectedSessionId: null }],
+          selectedWorktreeId: 'tree-feature', metadata: {}, createdAt: 2, updatedAt: 2,
+        },
+      ],
+      repositoryGroups: [{
+        principalProjectId: 'repo-main', principalWorktreeId: 'tree-main',
+        principalDirectory: 'D:\\repos\\normandy', principalName: 'Normandy', isGitRepository: true,
+        selectable: true, projectIds: ['repo-main', 'repo-feature'],
+        worktrees: [
+          { projectId: 'repo-main', worktreeId: 'tree-main', status: 'active' },
+          { projectId: 'repo-feature', worktreeId: 'tree-feature', status: 'active' },
+        ],
+      }],
+      openProjectIds: [], openProjectTabs: [], selectedProjectId: 'repo-main', selectedWorktreeId: 'tree-main',
+      availability: [
+        { projectId: 'repo-main', available: true, moved: false, directory: 'D:\\repos\\normandy' },
+        { projectId: 'repo-feature', available: true, moved: false, directory: 'D:\\worktrees\\normandy-qa' },
+      ],
+    };
+
+    expect(workspaceWorktreeDisplayName(snapshot, 'repo-main', 'tree-main', 'D:\\repos\\normandy')).toBe('main');
+    expect(workspaceWorktreeDisplayName(snapshot, 'repo-feature', 'tree-feature', 'D:\\worktrees\\normandy-qa')).toBe('normandy-qa');
   });
 });
