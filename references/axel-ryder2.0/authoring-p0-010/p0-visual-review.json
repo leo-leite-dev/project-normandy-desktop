@@ -1,0 +1,82 @@
+{
+  "stage": "P0 visual approval only",
+  "model": "Axel Ryder 2.0",
+  "visualAuthority": "references/axel-ryder2.0/axel-ryder-concept.png",
+  "supportingReferences": "references/axel-ryder/multiview/",
+  "sourceGeometry": "references\\normandy-4e4k2-visual-hull-poc\\cycle-3-isolated\\b-cycle3-copyonly-vs\\axel-mv8-preflight-20261120\\run-v7-controlled-20261120-01\\seven-view-geometry.glb",
+  "sourceMeshTopology": "Existing seven-view GLB assessed: one primitive, 1,289,616 vertices, 56 connected components, 115,895 boundary edges, 124,529 non-manifold edges; not suitable as a renderable production body.",
+  "sourcePreservedReadOnly": true,
+  "authorialBodyVertexCount": 110,
+  "wheelComponents": [
+    {
+      "id": "wheel.front.left",
+      "pivot": [
+        0.305,
+        0.285,
+        -0.135
+      ],
+      "axis": [
+        0,
+        1,
+        0
+      ],
+      "motionType": "rotation"
+    },
+    {
+      "id": "wheel.front.right",
+      "pivot": [
+        0.305,
+        -0.285,
+        -0.135
+      ],
+      "axis": [
+        0,
+        1,
+        0
+      ],
+      "motionType": "rotation"
+    },
+    {
+      "id": "wheel.rear.left",
+      "pivot": [
+        -0.305,
+        0.285,
+        -0.135
+      ],
+      "axis": [
+        0,
+        1,
+        0
+      ],
+      "motionType": "rotation"
+    },
+    {
+      "id": "wheel.rear.right",
+      "pivot": [
+        -0.305,
+        -0.285,
+        -0.135
+      ],
+      "axis": [
+        0,
+        1,
+        0
+      ],
+      "motionType": "rotation"
+    }
+  ],
+  "componentHierarchy": "P0 Blender object/collection organization with independent wheel spin pivots; no P1/P2/P3 data authored",
+  "glbPreview": "axel-ryder-2.0-p0.glb",
+  "renders": [
+    "axel-ryder-front.png",
+    "axel-ryder-lateral.png",
+    "axel-ryder-rear.png",
+    "axel-ryder-top.png",
+    "axel-ryder-three-quarter.png"
+  ],
+  "limitations": [
+    "The source visual-hull GLB was unsuitable as a body foundation; this P0 rebuild uses a smooth station-loft shell guided by the approved concept and approximate source proportions, not hand-sculpted production surfacing.",
+    "Flame and skull identity marks are authored curves and simple sculpted geometry rather than high-resolution painted texture maps.",
+    "Wheel pivots and added detailing are visual P0 placement only; no calibrated mechanical or game coordinate profile is claimed."
+  ]
+}
