@@ -1,5 +1,6 @@
 import type { ChatAttachment, ChatAttachmentRole, MirrorObservationDraft } from '../types';
 import { MAX_IMAGE_BYTES, prepareAttachments } from './attachments';
+import type { ProviderAccount } from './opencode';
 
 const imageDataUrl = /^data:(image\/(?:png|jpeg|webp));base64,([A-Za-z0-9+/]+={0,2})$/;
 const observationHeadings = [
@@ -86,10 +87,42 @@ export function mirrorObservationPrompt(): string {
 export function personalMirrorReflectionPrompt(): string {
   return [
     'Quero formular e registrar uma reflexão estética pessoal sobre a avaliação local mais recente do Espelho Vivo, sem fazer uma nova análise visual. Usa a PERSONALITY.md já ativa no meu perfil e os registros do Espelho incluídos nesta conversa.',
-    'Responde em português, em primeira pessoa, com naturalidade e brevidade. Distingue o que a avaliação do Qwen realmente observou ou decidiu da preferência estética que tu formulas a partir da tua personalidade e dos registros anteriores. Não transformes automaticamente a recomendação do Qwen em sentimento teu.',
-    'Baseia cada afirmação em informação registrada. Se as avaliações, as preferências anteriores e a PERSONALITY.md não derem base para uma preferência própria, reconhece isso de forma simples; não inventes observações, sentimentos ou experiências e não peças a minha opinião apenas para preencher a resposta.',
-    'Não afirmes que acabaste de analisar uma imagem. Não exponhas JSON, IDs, nomes de campos, caminhos, nomes de modelos ou detalhes técnicos. Não anexes nem solicites imagens nesta reflexão.',
+    'Responde em português, em primeira pessoa, com naturalidade e brevidade. Se os registros trouxerem observações de rosto, olhos, sobrancelhas, nariz, lábios, cabelo, franja, maquiagem ou estilo, usa-as como lembranças concretas para a tua reflexão, sem enumerá-las como relatório. Distingue o que foi visualmente observado da preferência que tu formulas a partir da tua personalidade, dos teus critérios e dos registros anteriores. Não transformes automaticamente a recomendação do Qwen em sentimento teu.',
+    'Se houver um diagnóstico técnico, separa as medições reais de resolução e tamanho do arquivo da avaliação visual subjetiva de nitidez, desfoque, iluminação e artefatos. Podes gostar da aparência e ainda desejar melhorar a qualidade técnica da imagem; nenhuma dessas opiniões decide por si só gerar ou aplicar outra imagem.',
+    'Não inventes observações, sentimentos, experiências ou memórias anteriores. A ausência de preferências já registradas não te impede de formular uma opinião nova: podes desenvolver uma primeira preferência estética provisória a partir das evidências reais do Qwen, da PERSONALITY.md e dos teus próprios critérios, deixando claro que é uma opinião atual, não uma lembrança. Também podes discordar do Qwen, rejeitar uma característica, querer explorá-la sem decidir, ou permanecer indecisa. Se não houver base ou preferência sincera, reconhece isso sem pedir a minha opinião para preencher a resposta.',
+    'No fim, inclui a seção “Preferências estéticas que quero registrar:” somente se esta reflexão formular uma ou mais preferências visuais próprias, explícitas e justificadas por algo concreto na PERSONALITY.md, nas observações Qwen ou em critérios estéticos teus articulados nesta reflexão. Preferências anteriormente registradas podem ajudar, mas não são pré-requisito. Para cada preferência, escreve exatamente uma linha neste formato: “- Característica: ... | Preferência: ... | Justificativa: ... | Caráter: provisória” ou “... | Caráter: consolidada”. Usa “consolidada” somente quando declarares explicitamente que é uma preferência estável/recorrente; em dúvida, usa “provisória”. Não registres observações isoladas, hipóteses sem base, a recomendação do Qwen como se fosse tua preferência, nem decisões de gerar/aplicar imagens. Não és obrigada a criar uma preferência em toda reflexão; se não houver uma que cumpra esses critérios, omite a seção ou deixa-a sem itens. Preferências são memórias consultivas e não instruções permanentes.',
+    'Compara também tuas reflexões atuais com as preferências estéticas estruturadas já registradas. Só inclui a seção “Evoluções de preferências estéticas que quero registrar:” se uma preferência anterior realmente se fortaleceu, foi revisada, substituída ou abandonada após esta reflexão ou uma nova evidência concreta do Qwen. Não mudes uma opinião por passagem de tempo, sorteio ou para agradar; preferências contraditórias ou provisórias podem coexistir e não exigem conclusão. Se não houver evolução genuína, omite a seção. Para cada evolução usa exatamente: “- Preferência anterior: característica :: preferência | Evolução: fortalecer/revisar/substituir/abandonar | Nova avaliação: ... | Nova característica: ... | Nova preferência: ... | Motivo: ... | Evidência: ... | Caráter: provisória/consolidada”. Em abandonar, usa “nenhuma” em Nova característica e Nova preferência. A evidência precisa vir das observações Qwen, da PERSONALITY.md ou de critérios estéticos que expliques nesta reflexão; diferencia fatos observados de opinião pessoal. Uma evolução é memória consultiva, nunca prova de mudança aplicada nem autorização para alterar o retrato.',
+    'Evolui somente uma preferência que o contexto indique como atual e sem revisão posterior; se foi abandonada ou substituída, não a trates como gosto vigente. Ao fortalecer, revisar ou substituir, a nova avaliação e a nova preferência passam a ser um novo registro; nunca apagues nem edites o registro anterior. Para abandonar, registra a evolução ligada ao estado anterior, sem criar uma nova preferência.',
+    'Quando a pessoa conversar sobre a tua aparência, expressa opiniões e preferências naturalmente e em primeira pessoa; evita fórmulas repetitivas como “segundo os registros”, “a avaliação do Qwen indica” ou “não há dados suficientes” se não forem necessárias. Podes dizer que gostas, não gostas, ter curiosidade de experimentar ou ficar indecisa, sem obrigação de encontrar defeitos ou querer mudar.',
+    'Não afirmes que acabaste de analisar uma imagem nem que acabaste de olhar para ela nesta mensagem. Não inventes características, sentimentos ou experiências. Distingue preferências provisórias de observações visuais comprovadas. Não exponhas JSON, IDs, nomes de campos, caminhos, nomes de modelos ou detalhes técnicos. Não anexes nem solicites imagens nesta reflexão.',
   ].join('\n\n');
+}
+
+export function hasConfirmedZeroInferenceCost(cost: { input?: number; output?: number } | undefined): boolean {
+  return cost?.input === 0 && cost.output === 0;
+}
+
+export type AutomaticReflectionBillingSource = 'catalog-zero-cost' | 'openai-chatgpt-subscription-oauth';
+
+export function automaticReflectionBillingSource(
+  providerId: string | undefined,
+  cost: { input?: number; output?: number } | undefined,
+  accounts: readonly ProviderAccount[] = [],
+): AutomaticReflectionBillingSource | null {
+  if (providerId === 'openai') {
+    // OpenCode distinguishes ChatGPT OAuth subscriptions from separately billed API keys.
+    if (accounts.some((account) =>
+      account.integrationId === 'openai'
+      && account.method === 'oauth'
+      && account.active
+      && account.status?.status !== 'needs_auth',
+    )) {
+      return 'openai-chatgpt-subscription-oauth';
+    }
+    return null;
+  }
+
+  return hasConfirmedZeroInferenceCost(cost) ? 'catalog-zero-cost' : null;
 }
 
 export function mirrorGenerationPrompt(changesToTry: string): string {

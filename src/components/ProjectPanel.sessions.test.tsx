@@ -93,3 +93,33 @@ it('mantém a criação de sessão pessoal na aba Sessões sem abrir o seletor d
   expect(onNewSession).toHaveBeenCalledOnce();
   expect(onPick).not.toHaveBeenCalled();
 });
+
+it('offers a visible new personal conversation action without replacing prior sessions locally', async () => {
+  const onNewSession = vi.fn();
+  const existingPersonalSessions = [{ id: 'ses_personal_old', title: 'Conversa pessoal anterior' }];
+  renderPanel({
+    project: 'Conversa livre',
+    personal: true,
+    sessions: existingPersonalSessions,
+    onNewSession,
+  });
+
+  fireEvent.click(screen.getByRole('button', { name: 'Iniciar nova conversa pessoal' }));
+
+  expect(onNewSession).toHaveBeenCalledOnce();
+  expect(screen.getByText('Conversa pessoal anterior')).toBeTruthy();
+});
+
+it('shows the new conversation action in the chat context panel', () => {
+  const onNewSession = vi.fn();
+  renderPanel({
+    view: 'context',
+    project: 'Conversa livre',
+    personal: true,
+    onNewSession,
+  });
+
+  expect(screen.getByRole('button', { name: 'Iniciar nova conversa pessoal' })).toBeTruthy();
+  fireEvent.click(screen.getByRole('button', { name: 'Iniciar nova conversa pessoal' }));
+  expect(onNewSession).toHaveBeenCalledOnce();
+});

@@ -1,0 +1,8 @@
+{
+  "$schema": "https://schema.tauri.app/config/2",
+  "identifier": "com.normandy.desktop.espelho",
+  "build": {
+    "beforeDevCommand": "npm run provision:opencode-v2 && npm run dev -- --port 1422",
+    "devUrl": "http://127.0.0.1:1422"
+  }
+}

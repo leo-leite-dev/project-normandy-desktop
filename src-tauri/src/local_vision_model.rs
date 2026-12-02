@@ -61,7 +61,108 @@ pub(super) struct StructuredDecision {
     pub identity_preservation: String,
     pub photorealistic_style: String,
     pub visual_evidence: String,
+    pub visual_quality: Option<String>,
     pub changes_to_try: String,
+    pub technical_quality: Option<VisualQualityAssessment>,
+    pub physical_appearance: Option<PhysicalAppearanceAssessment>,
+}
+
+#[derive(Debug, Clone, Serialize, Deserialize)]
+#[serde(rename_all = "camelCase", deny_unknown_fields)]
+pub(super) struct PhysicalAppearanceAssessment {
+    pub features: Vec<PhysicalFeatureObservation>,
+    pub style_evidence: String,
+}
+
+#[derive(Debug, Clone, Copy, PartialEq, Eq, Hash, Serialize, Deserialize)]
+#[serde(rename_all = "snake_case")]
+pub(super) enum PhysicalFeature {
+    Face,
+    Eyes,
+    Eyebrows,
+    Nose,
+    Lips,
+    Hair,
+    Bangs,
+    Makeup,
+}
+
+impl PhysicalFeature {
+    fn label(self) -> &'static str {
+        match self {
+            Self::Face => "rosto",
+            Self::Eyes => "olhos",
+            Self::Eyebrows => "sobrancelhas",
+            Self::Nose => "nariz",
+            Self::Lips => "lábios",
+            Self::Hair => "cabelo",
+            Self::Bangs => "franja",
+            Self::Makeup => "maquiagem",
+        }
+    }
+}
+
+#[derive(Debug, Clone, Copy, Serialize, Deserialize)]
+#[serde(rename_all = "snake_case")]
+pub(super) enum PhysicalFeatureCertainty {
+    Visible,
+    Uncertain,
+    Inconclusive,
+    NotVisible,
+}
+
+#[derive(Debug, Clone, Serialize, Deserialize)]
+#[serde(rename_all = "camelCase", deny_unknown_fields)]
+pub(super) struct PhysicalFeatureObservation {
+    pub feature: PhysicalFeature,
+    pub certainty: PhysicalFeatureCertainty,
+    pub observation: String,
+}
+
+#[derive(Debug, Clone, Serialize, Deserialize)]
+#[serde(rename_all = "camelCase", deny_unknown_fields)]
+pub(super) struct VisualQualityAssessment {
+    pub sharpness: ApparentSharpness,
+    pub blur: BlurAssessment,
+    pub lighting: LightingAssessment,
+    pub artifacts: ArtifactAssessment,
+    pub visual_note: String,
+}
+
+#[derive(Debug, Clone, Copy, Serialize, Deserialize)]
+#[serde(rename_all = "snake_case")]
+pub(super) enum ApparentSharpness {
+    Clear,
+    Soft,
+    Inconclusive,
+}
+
+#[derive(Debug, Clone, Copy, Serialize, Deserialize)]
+#[serde(rename_all = "snake_case")]
+pub(super) enum BlurAssessment {
+    NotObserved,
+    Possible,
+    Pronounced,
+    Inconclusive,
+}
+
+#[derive(Debug, Clone, Copy, Serialize, Deserialize)]
+#[serde(rename_all = "snake_case")]
+pub(super) enum LightingAssessment {
+    Balanced,
+    Underexposed,
+    Overexposed,
+    Uneven,
+    Inconclusive,
+}
+
+#[derive(Debug, Clone, Copy, Serialize, Deserialize)]
+#[serde(rename_all = "snake_case")]
+pub(super) enum ArtifactAssessment {
+    NotObserved,
+    Possible,
+    Visible,
+    Inconclusive,
 }
 
 #[derive(Debug, Deserialize)]
@@ -72,16 +173,22 @@ struct StructuredModelResponse {
     photorealistic_style: String,
     #[serde(default)]
     visual_evidence: Option<String>,
+    #[serde(default)]
+    visual_quality: Option<String>,
     changes_to_try: Option<String>,
+    #[serde(default)]
+    technical_quality: Option<VisualQualityAssessment>,
+    #[serde(default)]
+    physical_appearance: Option<PhysicalAppearanceAssessment>,
 }
 
 pub(super) fn decision_schema(kind: &str) -> Result<&'static str, String> {
     match kind {
         "analysis" => Ok(
-            r#"{"type":"object","additionalProperties":false,"properties":{"recommendation":{"type":"string","enum":["maintain_current","experiment","inconclusive"]},"identityPreservation":{"type":"string","enum":["not_applicable"]},"photorealisticStyle":{"type":"string","enum":["not_applicable"]},"visualEvidence":{"type":"string","maxLength":600},"changesToTry":{"type":"string","maxLength":600}},"required":["recommendation","identityPreservation","photorealisticStyle","changesToTry"]}"#,
+            r#"{"type":"object","additionalProperties":false,"properties":{"recommendation":{"type":"string","enum":["maintain_current","experiment","inconclusive"]},"identityPreservation":{"type":"string","enum":["not_applicable"]},"photorealisticStyle":{"type":"string","enum":["not_applicable"]},"visualEvidence":{"type":"string","maxLength":600},"changesToTry":{"type":"string","maxLength":600},"technicalQuality":{"type":"object","additionalProperties":false,"properties":{"sharpness":{"type":"string","enum":["clear","soft","inconclusive"]},"blur":{"type":"string","enum":["not_observed","possible","pronounced","inconclusive"]},"lighting":{"type":"string","enum":["balanced","underexposed","overexposed","uneven","inconclusive"]},"artifacts":{"type":"string","enum":["not_observed","possible","visible","inconclusive"]},"visualNote":{"type":"string","maxLength":400}},"required":["sharpness","blur","lighting","artifacts","visualNote"]},"physicalAppearance":{"type":"object","additionalProperties":false,"properties":{"features":{"type":"array","maxItems":8,"items":{"type":"object","additionalProperties":false,"properties":{"feature":{"type":"string","enum":["face","eyes","eyebrows","nose","lips","hair","bangs","makeup"]},"certainty":{"type":"string","enum":["visible","uncertain","inconclusive","not_visible"]},"observation":{"type":"string","maxLength":120}},"required":["feature","certainty","observation"]}},"styleEvidence":{"type":"string","maxLength":240}},"required":["features","styleEvidence"]}},"required":["recommendation","identityPreservation","photorealisticStyle","changesToTry","technicalQuality"]}"#,
         ),
         "comparison" => Ok(
-            r#"{"type":"object","additionalProperties":false,"properties":{"recommendation":{"type":"string","enum":["maintain_current","prefer_candidate","inconclusive"]},"identityPreservation":{"type":"string","enum":["confirmed","not_confirmed"]},"photorealisticStyle":{"type":"string","enum":["confirmed","not_confirmed"]},"visualEvidence":{"type":"string","maxLength":600}},"required":["recommendation","identityPreservation","photorealisticStyle"]}"#,
+            r#"{"type":"object","additionalProperties":false,"properties":{"recommendation":{"type":"string","enum":["maintain_current","prefer_candidate","inconclusive"]},"identityPreservation":{"type":"string","enum":["confirmed","not_confirmed"]},"photorealisticStyle":{"type":"string","enum":["confirmed","not_confirmed"]},"visualQuality":{"type":"string","enum":["candidate_better","current_better","similar","inconclusive"]},"visualEvidence":{"type":"string","maxLength":600}},"required":["recommendation","identityPreservation","photorealisticStyle","visualQuality"]}"#,
         ),
         _ => Err("Tipo de avaliação visual local inválido.".into()),
     }
@@ -89,11 +196,26 @@ pub(super) fn decision_schema(kind: &str) -> Result<&'static str, String> {
 
 pub(super) fn parse_decision(response: &str, kind: &str) -> Result<StructuredDecision, String> {
     let _: &'static str = decision_schema(kind)?;
-    let parsed: StructuredModelResponse = serde_json::from_str(response).map_err(|_| {
-        "O Qwen não retornou o objeto JSON estruturado esperado; a avaliação foi bloqueada."
-            .to_string()
+    let json = extract_json_object(response).ok_or_else(|| {
+        "A saída do Qwen não contém um objeto JSON completo; a avaliação foi bloqueada.".to_string()
     })?;
+    let parsed: StructuredModelResponse =
+        serde_json::from_str(json).map_err(|error| match error.classify() {
+            serde_json::error::Category::Syntax | serde_json::error::Category::Eof => {
+                "O objeto JSON do Qwen está malformado ou incompleto; a avaliação foi bloqueada."
+                    .to_string()
+            }
+            serde_json::error::Category::Data => {
+                format!("O objeto JSON do Qwen não corresponde ao schema esperado: {error}")
+            }
+            serde_json::error::Category::Io => {
+                "Não foi possível ler o objeto JSON do Qwen.".to_string()
+            }
+        })?;
     let has_changes_field = parsed.changes_to_try.is_some();
+    let has_technical_quality = parsed.technical_quality.is_some();
+    let has_physical_appearance = parsed.physical_appearance.is_some();
+    let has_visual_quality = parsed.visual_quality.is_some();
     let changes_to_try = parsed.changes_to_try.unwrap_or_default();
     let visual_evidence = parsed
         .visual_evidence
@@ -108,6 +230,8 @@ pub(super) fn parse_decision(response: &str, kind: &str) -> Result<StructuredDec
             ) && parsed.identity_preservation == "not_applicable"
                 && parsed.photorealistic_style == "not_applicable"
                 && has_changes_field
+                && has_technical_quality
+                && !has_visual_quality
                 && (parsed.recommendation != "experiment" || !changes_to_try.trim().is_empty())
         }
         "comparison" => {
@@ -121,6 +245,9 @@ pub(super) fn parse_decision(response: &str, kind: &str) -> Result<StructuredDec
                 parsed.photorealistic_style.as_str(),
                 "confirmed" | "not_confirmed"
             ) && !has_changes_field
+                && !has_technical_quality
+                && !has_physical_appearance
+                && has_visual_quality
         }
         _ => false,
     };
@@ -129,6 +256,20 @@ pub(super) fn parse_decision(response: &str, kind: &str) -> Result<StructuredDec
         || changes_to_try.chars().count() > 600
         || visual_evidence.chars().any(char::is_control)
         || visual_evidence.chars().count() > 600
+        || parsed.visual_quality.as_deref().is_some_and(|quality| {
+            !matches!(
+                quality,
+                "candidate_better" | "current_better" | "similar" | "inconclusive"
+            )
+        })
+        || parsed.technical_quality.as_ref().is_some_and(|quality| {
+            quality.visual_note.chars().any(char::is_control)
+                || quality.visual_note.chars().count() > 400
+        })
+        || parsed
+            .physical_appearance
+            .as_ref()
+            .is_some_and(|appearance| !valid_physical_appearance(appearance))
     {
         return Err("O resultado estruturado do Qwen é inválido ou contraditório; a avaliação foi bloqueada.".into());
     }
@@ -137,8 +278,70 @@ pub(super) fn parse_decision(response: &str, kind: &str) -> Result<StructuredDec
         identity_preservation: parsed.identity_preservation,
         photorealistic_style: parsed.photorealistic_style,
         visual_evidence,
+        visual_quality: parsed.visual_quality,
         changes_to_try: changes_to_try.trim().to_string(),
+        technical_quality: parsed.technical_quality,
+        physical_appearance: parsed.physical_appearance,
     })
+}
+
+pub(super) fn valid_physical_appearance(appearance: &PhysicalAppearanceAssessment) -> bool {
+    use std::collections::HashSet;
+    if appearance.features.len() > 8
+        || appearance.style_evidence.chars().count() > 400
+        || appearance.style_evidence.chars().any(char::is_control)
+    {
+        return false;
+    }
+    let mut features = HashSet::new();
+    appearance.features.iter().all(|item| {
+        let valid_observation = item.observation.chars().count() <= 180
+            && !item.observation.chars().any(char::is_control)
+            && match item.certainty {
+                PhysicalFeatureCertainty::Visible | PhysicalFeatureCertainty::Uncertain => {
+                    !item.observation.trim().is_empty()
+                }
+                PhysicalFeatureCertainty::Inconclusive | PhysicalFeatureCertainty::NotVisible => {
+                    item.observation.trim().is_empty()
+                }
+            };
+        features.insert(item.feature) && valid_observation
+    }) && features.len() == appearance.features.len()
+}
+
+fn extract_json_object(response: &str) -> Option<&str> {
+    let trimmed = response.trim();
+    if serde_json::from_str::<serde_json::Value>(trimmed).is_ok() {
+        return Some(trimmed);
+    }
+    let start = response.find('{')?;
+    let mut depth = 0usize;
+    let mut in_string = false;
+    let mut escaped = false;
+    for (offset, character) in response[start..].char_indices() {
+        if in_string {
+            if escaped {
+                escaped = false;
+            } else if character == '\\' {
+                escaped = true;
+            } else if character == '"' {
+                in_string = false;
+            }
+            continue;
+        }
+        match character {
+            '"' => in_string = true,
+            '{' => depth += 1,
+            '}' => {
+                depth = depth.checked_sub(1)?;
+                if depth == 0 {
+                    return Some(&response[start..start + offset + character.len_utf8()]);
+                }
+            }
+            _ => {}
+        }
+    }
+    None
 }
 
 pub(super) fn decision_report(decision: &StructuredDecision, kind: &str) -> String {
@@ -159,17 +362,107 @@ pub(super) fn decision_report(decision: &StructuredDecision, kind: &str) -> Stri
         _ => "NÃO APLICÁVEL",
     };
     if kind == "comparison" {
-        format!("Preferência: {recommendation}\nPreservação da identidade visual: {identity}\nEstilo fotorrealista: {photorealism}")
-    } else {
-        if decision.changes_to_try.is_empty() {
-            format!("Recomendação: {recommendation}")
+        let visual_quality = match decision.visual_quality.as_deref() {
+            Some("candidate_better") => "proposta visualmente melhor",
+            Some("current_better") => "retrato atual visualmente melhor",
+            Some("similar") => "qualidade visual semelhante",
+            _ => "qualidade visual inconclusiva",
+        };
+        let evidence = if decision.visual_evidence.is_empty() {
+            "Evidência visual: não registrada.".into()
         } else {
-            format!(
-                "Recomendação: {recommendation}\nMudança a experimentar: {}",
-                decision.changes_to_try
-            )
+            format!("Evidência visual: {}", decision.visual_evidence)
+        };
+        format!("Preferência: {recommendation}\nPreservação da identidade visual: {identity}\nEstilo fotorrealista: {photorealism}\nQualidade visual comparativa: {visual_quality}\n{evidence}")
+    } else {
+        let quality = decision
+            .technical_quality
+            .as_ref()
+            .map(quality_report)
+            .unwrap_or_else(|| "Qualidade técnica visual: inconclusiva.".into());
+        let mut sections = vec![format!("Recomendação estética: {recommendation}"), quality];
+        if let Some(appearance) = decision.physical_appearance.as_ref() {
+            let features = appearance
+                .features
+                .iter()
+                .filter(|item| {
+                    !matches!(
+                        item.certainty,
+                        PhysicalFeatureCertainty::NotVisible
+                            | PhysicalFeatureCertainty::Inconclusive
+                    )
+                })
+                .map(|item| {
+                    let uncertainty =
+                        if matches!(item.certainty, PhysicalFeatureCertainty::Uncertain) {
+                            " (incerto)"
+                        } else {
+                            ""
+                        };
+                    format!(
+                        "{}: {}{}",
+                        item.feature.label(),
+                        item.observation,
+                        uncertainty
+                    )
+                })
+                .collect::<Vec<_>>();
+            if !features.is_empty() {
+                sections.push(format!(
+                    "Traços físicos observados: {}",
+                    features.join("; ")
+                ));
+            }
+            if !appearance.style_evidence.trim().is_empty() {
+                sections.push(format!(
+                    "Estilo visual observado: {}",
+                    appearance.style_evidence.trim()
+                ));
+            }
         }
+        if !decision.changes_to_try.is_empty() {
+            sections.push(format!(
+                "Mudança estética a experimentar: {}",
+                decision.changes_to_try
+            ));
+        }
+        sections.join("\n")
     }
+}
+
+fn quality_report(quality: &VisualQualityAssessment) -> String {
+    let sharpness = match quality.sharpness {
+        ApparentSharpness::Clear => "nítida",
+        ApparentSharpness::Soft => "suave ou pouco nítida",
+        ApparentSharpness::Inconclusive => "inconclusiva",
+    };
+    let blur = match quality.blur {
+        BlurAssessment::NotObserved => "não observado",
+        BlurAssessment::Possible => "possível",
+        BlurAssessment::Pronounced => "aparente",
+        BlurAssessment::Inconclusive => "inconclusivo",
+    };
+    let lighting = match quality.lighting {
+        LightingAssessment::Balanced => "equilibrada",
+        LightingAssessment::Underexposed => "possivelmente subexposta",
+        LightingAssessment::Overexposed => "possivelmente superexposta",
+        LightingAssessment::Uneven => "irregular",
+        LightingAssessment::Inconclusive => "inconclusiva",
+    };
+    let artifacts = match quality.artifacts {
+        ArtifactAssessment::NotObserved => "não observados",
+        ArtifactAssessment::Possible => "possíveis",
+        ArtifactAssessment::Visible => "visíveis",
+        ArtifactAssessment::Inconclusive => "inconclusivos",
+    };
+    let note = if quality.visual_note.trim().is_empty() {
+        String::new()
+    } else {
+        format!(" Evidência visual: {}", quality.visual_note.trim())
+    };
+    format!(
+        "Qualidade visual subjetiva do Qwen: nitidez {sharpness}; desfoque {blur}; iluminação {lighting}; artefatos {artifacts}.{note}"
+    )
 }
 
 /// Exige confirmação observável de que o runtime multimodal codificou as imagens
@@ -542,7 +835,7 @@ where
             "--image-min-tokens",
             "1024",
             "-n",
-            "512",
+            "768",
             "--temp",
             temperature,
             "--top-k",
@@ -696,11 +989,14 @@ where
 #[cfg(test)]
 mod tests {
     use super::{
-        add_image_argument, confirm_vision_evidence, decision_schema, parse_decision,
-        progress_line, reports_repeated_image_argument, sanitize_response,
+        add_image_argument, confirm_vision_evidence, decision_report, decision_schema,
+        parse_decision, progress_line, reports_repeated_image_argument, sanitize_response,
     };
     use std::path::PathBuf;
     use std::process::Command;
+
+    const TECHNICAL_QUALITY: &str = r#"{"sharpness":"soft","blur":"possible","lighting":"uneven","artifacts":"inconclusive","visualNote":"Nitidez suavizada e luz irregular aparentes; não há base para afirmar artefatos."}"#;
+    const PHYSICAL_APPEARANCE: &str = r#"{"features":[{"feature":"face","certainty":"visible","observation":"formato ovalado"},{"feature":"eyes","certainty":"visible","observation":"olhos azuis"},{"feature":"eyebrows","certainty":"visible","observation":"sobrancelhas arqueadas"},{"feature":"nose","certainty":"visible","observation":"contorno do nariz visível"},{"feature":"lips","certainty":"uncertain","observation":"contorno dos lábios pouco nítido"},{"feature":"hair","certainty":"visible","observation":"cabelo castanho"},{"feature":"bangs","certainty":"not_visible","observation":""},{"feature":"makeup","certainty":"visible","observation":"sombra azul aparente"}],"styleEvidence":"Roupa escura e detalhes digitais azuis no cenário."}"#;
 
     #[test]
     fn serializes_all_image_paths_in_order_for_llama_cpp() {
@@ -770,7 +1066,7 @@ mod tests {
     #[test]
     fn structured_comparison_requires_one_explicit_consistent_decision() {
         let positive = parse_decision(
-            r#"{"recommendation":"prefer_candidate","identityPreservation":"confirmed","photorealisticStyle":"confirmed","visualEvidence":"Traços do rosto semelhantes; cenário mais iluminado."}"#,
+            r#"{"recommendation":"prefer_candidate","identityPreservation":"confirmed","photorealisticStyle":"confirmed","visualQuality":"similar","visualEvidence":"Traços do rosto semelhantes; cenário mais iluminado."}"#,
             "comparison",
         ).expect("valid positive decision");
         assert_eq!(positive.recommendation, "prefer_candidate");
@@ -779,38 +1075,50 @@ mod tests {
             positive.visual_evidence,
             "Traços do rosto semelhantes; cenário mais iluminado."
         );
+        assert_eq!(positive.visual_quality.as_deref(), Some("similar"));
+        let report = decision_report(&positive, "comparison");
+        assert!(report.contains("Qualidade visual comparativa: qualidade visual semelhante"));
+        assert!(report.contains("Evidência visual: Traços do rosto semelhantes"));
         assert!(parse_decision(
-            r#"{"recommendation":"prefer_candidate","identityPreservation":"maybe","photorealisticStyle":"confirmed","visualEvidence":"Evidência"}"#,
+            r#"{"recommendation":"prefer_candidate","identityPreservation":"maybe","photorealisticStyle":"confirmed","visualQuality":"similar","visualEvidence":"Evidência"}"#,
             "comparison",
         ).is_err());
         assert!(parse_decision(
-            r#"{"recommendation":"prefer_candidate","identityPreservation":"confirmed","photorealisticStyle":"confirmed","visualEvidence":"Evidência","extra":"conflicting"}"#,
+            r#"{"recommendation":"prefer_candidate","identityPreservation":"confirmed","photorealisticStyle":"confirmed","visualQuality":"similar","visualEvidence":"Evidência","extra":"conflicting"}"#,
             "comparison",
         ).is_err());
         assert!(parse_decision("Resposta livre: talvez a proposta.", "comparison").is_err());
         assert!(parse_decision(
-            r#"{"recommendation":"maintain_current","recommendation":"prefer_candidate","identityPreservation":"confirmed","photorealisticStyle":"confirmed","visualEvidence":"Evidência"}"#,
+            r#"{"recommendation":"maintain_current","recommendation":"prefer_candidate","identityPreservation":"confirmed","photorealisticStyle":"confirmed","visualQuality":"similar","visualEvidence":"Evidência"}"#,
             "comparison",
         ).is_err());
         assert!(parse_decision(
-            r#"{"recommendation":"prefer_candidate","identityPreservation":"confirmed","photorealisticStyle":"confirmed","visualEvidence":"Evidência","changesToTry":"extra"}"#,
+            r#"{"recommendation":"prefer_candidate","identityPreservation":"confirmed","photorealisticStyle":"confirmed","visualQuality":"similar","visualEvidence":"Evidência","changesToTry":"extra"}"#,
             "comparison",
         ).is_err());
         assert!(parse_decision(
-            r#"{"recommendation":"experiment","identityPreservation":"not_applicable","photorealisticStyle":"not_applicable","visualEvidence":"Evidência"}"#,
+            r#"{"recommendation":"experiment","identityPreservation":"not_applicable","photorealisticStyle":"not_applicable","visualQuality":"similar","visualEvidence":"Evidência"}"#,
             "comparison",
         ).is_err());
         assert!(parse_decision(
-            r#"{"recommendation":"maintain_current","identityPreservation":"confirmed","photorealisticStyle":"confirmed","visualEvidence":"uma observação"}"#,
+            r#"{"recommendation":"maintain_current","identityPreservation":"confirmed","photorealisticStyle":"confirmed","visualQuality":"current_better","visualEvidence":"uma observação"}"#,
             "comparison",
         ).is_ok());
-        assert!(parse_decision(
-            r#"{"recommendation":"prefer_candidate","identityPreservation":"confirmed","photorealisticStyle":"confirmed"}"#,
+        let missing_visual_evidence = parse_decision(
+            r#"{"recommendation":"prefer_candidate","identityPreservation":"confirmed","photorealisticStyle":"confirmed","visualQuality":"similar"}"#,
             "comparison",
         )
-        .expect("legacy comparison output remains compatible when no evidence is returned")
-        .visual_evidence
-        .is_empty());
+        .expect("missing evidence remains an inconclusive comparison input");
+        assert!(missing_visual_evidence.visual_evidence.is_empty());
+        assert!(parse_decision(
+            r#"{"recommendation":"prefer_candidate","identityPreservation":"confirmed","photorealisticStyle":"confirmed","visualEvidence":"Evidência sem classificação comparativa de qualidade."}"#,
+            "comparison",
+        )
+        .is_err());
+        assert!(parse_decision(
+            r#"{"recommendation":"prefer_candidate","identityPreservation":"confirmed","photorealisticStyle":"confirmed","visualQuality":"poor","visualEvidence":"Evidência"}"#,
+            "comparison",
+        ).is_err());
     }
 
     #[test]
@@ -821,27 +1129,145 @@ mod tests {
         assert!(analysis.contains("\"not_applicable\""));
         assert!(analysis.contains("\"changesToTry\""));
         assert!(analysis.contains("\"visualEvidence\""));
+        assert!(analysis.contains("\"technicalQuality\""));
+        assert!(analysis.contains("\"sharpness\""));
+        assert!(analysis.contains("\"physicalAppearance\""));
+        assert!(analysis.contains("\"eyebrows\""));
+        assert!(analysis.contains("\"not_visible\""));
+        assert!(analysis.contains("\"inconclusive\""));
+        assert!(!analysis.contains("\"minItems\""));
+        let analysis_schema: serde_json::Value =
+            serde_json::from_str(analysis).expect("valid analysis schema");
+        assert!(!analysis_schema["required"]
+            .as_array()
+            .expect("top-level required fields")
+            .iter()
+            .any(|field| field == "physicalAppearance"));
         assert!(comparison.contains("\"prefer_candidate\""));
         assert!(comparison.contains("\"confirmed\""));
         assert!(comparison.contains("\"visualEvidence\""));
+        assert!(comparison.contains("\"visualQuality\""));
+        assert!(comparison.contains("\"candidate_better\""));
+        assert!(comparison.contains("\"current_better\""));
+        assert!(!comparison.contains("\"technicalQuality\""));
+        assert!(!comparison.contains("\"physicalAppearance\""));
         assert!(decision_schema("unknown").is_err());
-        assert!(parse_decision(
-            r#"{"recommendation":"experiment","identityPreservation":"not_applicable","photorealisticStyle":"not_applicable","visualEvidence":"Cabelo azul e fundo ciano.","changesToTry":"Mudar iluminação e cenário."}"#,
-            "analysis",
-        ).is_ok());
-        assert!(parse_decision(
-            r#"{"recommendation":"experiment","identityPreservation":"not_applicable","photorealisticStyle":"not_applicable","visualEvidence":"Cabelo azul.","changesToTry":""}"#,
-            "analysis",
-        ).is_err());
-        assert!(parse_decision(
-            &format!(r#"{{"recommendation":"maintain_current","identityPreservation":"not_applicable","photorealisticStyle":"not_applicable","visualEvidence":"{}","changesToTry":""}}"#, "x".repeat(601)),
-            "analysis",
-        ).is_err());
-        let uncertain = parse_decision(
-            r#"{"recommendation":"inconclusive","identityPreservation":"not_applicable","photorealisticStyle":"not_applicable","visualEvidence":"","changesToTry":""}"#,
-            "analysis",
-        ).expect("uncertain analysis may record no visual evidence");
+        let valid_experiment = format!(
+            r#"{{"recommendation":"experiment","identityPreservation":"not_applicable","photorealisticStyle":"not_applicable","visualEvidence":"Cabelo azul e fundo ciano.","changesToTry":"Mudar iluminação e cenário.","technicalQuality":{TECHNICAL_QUALITY},"physicalAppearance":{PHYSICAL_APPEARANCE}}}"#
+        );
+        assert!(parse_decision(&valid_experiment, "analysis").is_ok());
+        let no_quality = r#"{"recommendation":"experiment","identityPreservation":"not_applicable","photorealisticStyle":"not_applicable","visualEvidence":"Cabelo azul.","changesToTry":"Mudar iluminação."}"#;
+        assert!(parse_decision(no_quality, "analysis").is_err());
+        let invalid_quality = serde_json::json!({
+            "recommendation": "maintain_current",
+            "identityPreservation": "not_applicable",
+            "photorealisticStyle": "not_applicable",
+            "visualEvidence": "",
+            "changesToTry": "",
+            "technicalQuality": {
+                "sharpness": "excellent",
+                "blur": "not_observed",
+                "lighting": "balanced",
+                "artifacts": "not_observed",
+                "visualNote": "Nota"
+            },
+            "physicalAppearance": serde_json::from_str::<serde_json::Value>(PHYSICAL_APPEARANCE).unwrap()
+        });
+        assert!(parse_decision(&invalid_quality.to_string(), "analysis").is_err());
+        let duplicate_feature =
+            PHYSICAL_APPEARANCE.replace("\"feature\":\"makeup\"", "\"feature\":\"eyes\"");
+        let duplicate_feature_response = format!(
+            r#"{{"recommendation":"maintain_current","identityPreservation":"not_applicable","photorealisticStyle":"not_applicable","visualEvidence":"","changesToTry":"","technicalQuality":{TECHNICAL_QUALITY},"physicalAppearance":{duplicate_feature}}}"#
+        );
+        assert!(parse_decision(&duplicate_feature_response, "analysis").is_err());
+        let contradictory_visibility = PHYSICAL_APPEARANCE.replace(
+            "\"feature\":\"bangs\",\"certainty\":\"not_visible\",\"observation\":\"\"",
+            "\"feature\":\"bangs\",\"certainty\":\"not_visible\",\"observation\":\"franja preta\"",
+        );
+        let contradictory_visibility_response = format!(
+            r#"{{"recommendation":"maintain_current","identityPreservation":"not_applicable","photorealisticStyle":"not_applicable","visualEvidence":"","changesToTry":"","technicalQuality":{TECHNICAL_QUALITY},"physicalAppearance":{contradictory_visibility}}}"#
+        );
+        assert!(parse_decision(&contradictory_visibility_response, "analysis").is_err());
+        let overlong_evidence = format!(
+            r#"{{"recommendation":"maintain_current","identityPreservation":"not_applicable","photorealisticStyle":"not_applicable","visualEvidence":"{}","changesToTry":"","technicalQuality":{TECHNICAL_QUALITY},"physicalAppearance":{PHYSICAL_APPEARANCE}}}"#,
+            "x".repeat(601)
+        );
+        assert!(parse_decision(&overlong_evidence, "analysis").is_err());
+        let uncertain = format!(
+            r#"{{"recommendation":"inconclusive","identityPreservation":"not_applicable","photorealisticStyle":"not_applicable","visualEvidence":"","changesToTry":"","technicalQuality":{TECHNICAL_QUALITY},"physicalAppearance":{PHYSICAL_APPEARANCE}}}"#
+        );
+        let uncertain = parse_decision(&uncertain, "analysis")
+            .expect("uncertain analysis may record subjective quality separately");
         assert!(uncertain.visual_evidence.is_empty());
+        assert_eq!(uncertain.recommendation, "inconclusive");
+        assert!(uncertain.technical_quality.is_some());
+        let appearance = uncertain
+            .physical_appearance
+            .as_ref()
+            .expect("physical observations");
+        assert_eq!(appearance.features.len(), 8);
+        assert!(appearance.features.iter().any(|feature| {
+            matches!(feature.feature, super::PhysicalFeature::Bangs)
+                && matches!(
+                    feature.certainty,
+                    super::PhysicalFeatureCertainty::NotVisible
+                )
+                && feature.observation.is_empty()
+        }));
+
+        let partial_physical_observations = format!(
+            r#"{{"recommendation":"maintain_current","identityPreservation":"not_applicable","photorealisticStyle":"not_applicable","changesToTry":"","technicalQuality":{TECHNICAL_QUALITY},"physicalAppearance":{{"features":[{{"feature":"face","certainty":"inconclusive","observation":""}}],"styleEvidence":""}}}}"#
+        );
+        let partial = parse_decision(
+            &format!("```json\n{partial_physical_observations}\n```"),
+            "analysis",
+        )
+        .expect("inconclusive facial fields do not invalidate a valid evaluation");
+        assert_eq!(
+            partial.physical_appearance.as_ref().unwrap().features.len(),
+            1
+        );
+        assert!(parse_decision(
+            &format!(
+                r#"{{"recommendation":"maintain_current","identityPreservation":"not_applicable","photorealisticStyle":"not_applicable","changesToTry":"","technicalQuality":{TECHNICAL_QUALITY}}}"#
+            ),
+            "analysis",
+        )
+        .is_ok());
+
+        let incomplete_json = format!(
+            r#"{{"recommendation":"maintain_current","identityPreservation":"not_applicable","photorealisticStyle":"not_applicable","changesToTry":"","technicalQuality":{TECHNICAL_QUALITY}"#
+        );
+        assert!(parse_decision(&incomplete_json, "analysis")
+            .err()
+            .expect("incomplete JSON should be rejected")
+            .contains("completo"));
+        assert!(appearance.features.iter().any(|feature| {
+            matches!(feature.feature, super::PhysicalFeature::Lips)
+                && matches!(
+                    feature.certainty,
+                    super::PhysicalFeatureCertainty::Uncertain
+                )
+        }));
+
+        let keep_current_with_soft_quality = format!(
+            r#"{{"recommendation":"maintain_current","identityPreservation":"not_applicable","photorealisticStyle":"not_applicable","visualEvidence":"","changesToTry":"","technicalQuality":{TECHNICAL_QUALITY},"physicalAppearance":{PHYSICAL_APPEARANCE}}}"#
+        );
+        let keep_current_with_soft_quality =
+            parse_decision(&keep_current_with_soft_quality, "analysis")
+                .expect("technical quality does not force an aesthetic experiment");
+        assert_eq!(
+            keep_current_with_soft_quality.recommendation,
+            "maintain_current"
+        );
+        let report = decision_report(&keep_current_with_soft_quality, "analysis");
+        assert!(report.contains("Recomendação estética: MANTER ATUAL"));
+        assert!(report.contains("Qualidade visual subjetiva do Qwen"));
+        assert!(report.contains("nitidez suave ou pouco nítida"));
+        assert!(report.contains("Traços físicos observados"));
+        assert!(report.contains("sobrancelhas: sobrancelhas arqueadas"));
+        assert!(report.contains("lábios: contorno dos lábios pouco nítido (incerto)"));
+        assert!(report.contains("Estilo visual observado"));
     }
 
     #[test]

@@ -1,6 +1,6 @@
 // @vitest-environment jsdom
 import { afterEach, describe, expect, it, vi } from 'vitest';
-import { extractMirrorAutonomyDecision, extractMirrorObservation, mirrorComparisonPrompt, mirrorDecisionReason, mirrorGenerationPrompt, mirrorImageAttachment, mirrorImageDataUrl, mirrorObservationPrompt, personalMirrorReflectionPrompt } from './personal-mirror';
+import { automaticReflectionBillingSource, extractMirrorAutonomyDecision, extractMirrorObservation, hasConfirmedZeroInferenceCost, mirrorComparisonPrompt, mirrorDecisionReason, mirrorGenerationPrompt, mirrorImageAttachment, mirrorImageDataUrl, mirrorObservationPrompt, personalMirrorReflectionPrompt } from './personal-mirror';
 
 afterEach(() => vi.unstubAllGlobals());
 
@@ -16,12 +16,53 @@ describe('Espelho da Normandy', () => {
   it('solicita preferência pessoal natural, separada da observação Qwen e sem nova análise de imagem', () => {
     const prompt = personalMirrorReflectionPrompt();
     expect(prompt).toContain('PERSONALITY.md já ativa');
-    expect(prompt).toContain('Distingue o que a avaliação do Qwen realmente observou');
-    expect(prompt).toContain('preferência estética que tu formulas');
-    expect(prompt).toContain('não peças a minha opinião');
+    expect(prompt).toContain('Distingue o que foi visualmente observado da preferência');
+    expect(prompt).toContain('rosto, olhos, sobrancelhas, nariz, lábios, cabelo, franja, maquiagem ou estilo');
+    expect(prompt).toContain('sem enumerá-las como relatório');
+    expect(prompt).toContain('da preferência que tu formulas');
+    expect(prompt).toContain('A ausência de preferências já registradas não te impede de formular uma opinião nova');
+    expect(prompt).toContain('primeira preferência estética provisória');
+    expect(prompt).toContain('Também podes discordar do Qwen');
+    expect(prompt).toContain('Não és obrigada a criar uma preferência em toda reflexão');
+    expect(prompt).toContain('Evoluções de preferências estéticas que quero registrar:');
+    expect(prompt).toContain('passagem de tempo, sorteio ou para agradar');
+    expect(prompt).toContain('preferências contraditórias ou provisórias podem coexistir');
+    expect(prompt).toContain('medições reais de resolução');
+    expect(prompt).toContain('Podes gostar da aparência e ainda desejar melhorar a qualidade técnica');
+    expect(prompt).toContain('Preferências estéticas que quero registrar:');
+    expect(prompt).toContain('fortalecer/revisar/substituir/abandonar');
+    expect(prompt).toContain('Evolui somente uma preferência que o contexto indique como atual e sem revisão posterior');
+    expect(prompt).toContain('Uma evolução é memória consultiva, nunca prova de mudança aplicada');
+    expect(prompt).toContain('Caráter: provisória');
+    expect(prompt).toContain('memórias consultivas e não instruções permanentes');
+    expect(prompt).toContain('sem pedir a minha opinião');
     expect(prompt).toContain('Não afirmes que acabaste de analisar uma imagem');
+    expect(prompt).toContain('expressa opiniões e preferências naturalmente e em primeira pessoa');
+    expect(prompt).toContain('Distingue preferências provisórias de observações visuais comprovadas');
+    expect(prompt).toContain('evita fórmulas repetitivas como “segundo os registros”');
+    expect(prompt).toContain('sem obrigação de encontrar defeitos ou querer mudar');
     expect(prompt).toContain('Não anexes nem solicites imagens');
     expect(prompt).toContain('Não exponhas JSON, IDs');
+  });
+
+  it('só libera reflexão automática quando o catálogo confirma custo zero de entrada e saída', () => {
+    expect(hasConfirmedZeroInferenceCost({ input: 0, output: 0 })).toBe(true);
+    expect(hasConfirmedZeroInferenceCost({ input: 0, output: 1 })).toBe(false);
+    expect(hasConfirmedZeroInferenceCost({ input: 0 })).toBe(false);
+    expect(hasConfirmedZeroInferenceCost(undefined)).toBe(false);
+  });
+
+  it('permite assinatura somente para conta OpenAI OAuth ativa; sempre bloqueia chave API OpenAI', () => {
+    const subscriptionAccount = { id: 'oauth-account', integrationId: 'openai', label: 'ChatGPT', method: 'oauth' as const, active: true };
+    const apiAccount = { id: 'api-account', integrationId: 'openai', label: 'OpenAI API', method: 'key' as const, active: true };
+    const expiredSubscription = { ...subscriptionAccount, status: { status: 'needs_auth' as const, message: 'Renovação necessária' } };
+
+    expect(automaticReflectionBillingSource('openai', { input: 1, output: 1 }, [subscriptionAccount])).toBe('openai-chatgpt-subscription-oauth');
+    expect(automaticReflectionBillingSource('openai', undefined, [apiAccount])).toBeNull();
+    expect(automaticReflectionBillingSource('openai', undefined, [expiredSubscription])).toBeNull();
+    expect(automaticReflectionBillingSource('opencode', undefined, [subscriptionAccount])).toBeNull();
+    expect(automaticReflectionBillingSource('openai', { input: 0, output: 0 }, [apiAccount])).toBeNull();
+    expect(automaticReflectionBillingSource('nvidia', { input: 0, output: 0 }, [])).toBe('catalog-zero-cost');
   });
 
   it('fornece prompts separados para geração e comparação e não presume adoção do novo retrato', () => {

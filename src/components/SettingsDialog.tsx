@@ -51,7 +51,8 @@ function accountOptionLabel(account: ProviderAccount): string {
     && rawStatus !== null
     && 'status' in rawStatus
     && rawStatus.status === 'needs_auth';
-  return `${label}${needsAuthentication ? ' · Requer autenticação' : ''}`;
+  const method = account.method === 'oauth' ? 'OAuth' : account.method === 'key' ? 'API key' : 'externa';
+  return `${label} · ${method}${needsAuthentication ? ' · Requer autenticação' : ''}`;
 }
 
 export function SettingsDialog({
@@ -521,8 +522,9 @@ export function SettingsDialog({
                <p>A chave é enviada pelo fluxo oficial de conexão do OpenCode v2.2.5 e permanece restrita a este perfil; ela não é copiada ao perfil dos projetos e o campo é limpo após a tentativa.</p>
             </form>}
           </section>}
-          {selectedProvider === 'openai' && <section className="openai-account" aria-label="Conta OpenAI">
-             <div className="openai-account__header"><div><span className="eyebrow">OPENAI / CHATGPT</span><strong className={`provider-state${openaiConnected ? ' provider-state--connected' : ''}`}>{oauthState === 'waiting' || oauthState === 'completing' || oauthState === 'starting' || oauthState === 'cancelling' ? 'Autenticação em andamento' : oauthState === 'failed' ? 'Falha na autenticação' : openaiConnected ? personalProfile ? 'Autenticação configurada · inferência não validada' : 'Conectada' : 'Desconectada'}</strong>{openaiConnected && <small className="openai-account__active-label">Conta ativa: {activeAccount ? accountOptionLabel(activeAccount) : 'identidade não informada pelo OpenCode'}</small>}</div><span className="openai-account__mark">AI</span></div>
+           {selectedProvider === 'openai' && <section className="openai-account" aria-label="Conta OpenAI">
+              <div className="openai-account__header"><div><span className="eyebrow">OPENAI / CHATGPT</span><strong className={`provider-state${openaiConnected ? ' provider-state--connected' : ''}`}>{oauthState === 'waiting' || oauthState === 'completing' || oauthState === 'starting' || oauthState === 'cancelling' ? 'Autenticação em andamento' : oauthState === 'failed' ? 'Falha na autenticação' : openaiConnected ? personalProfile ? 'Autenticação configurada · inferência não validada' : 'Conectada' : 'Desconectada'}</strong>{openaiConnected && <small className="openai-account__active-label">Conta ativa: {activeAccount ? accountOptionLabel(activeAccount) : 'identidade não informada pelo OpenCode'}</small>}</div><span className="openai-account__mark">AI</span></div>
+              {personalProfile && <p className="provider-settings__notice" role="note">Reflexões espontâneas podem usar OpenAI somente com uma conta OAuth ativa do ChatGPT. Chaves OpenAI API têm cobrança separada e nunca são usadas para reflexões automáticas; limites da assinatura continuam aplicáveis.</p>}
              {oauthMethods.length > 1 && <label className="openai-account__method-label" htmlFor="chatgpt-oauth-method">Método de autorização</label>}
              {oauthMethods.length > 1 && <select id="chatgpt-oauth-method" aria-label="Método de autorização ChatGPT" value={selectedOAuthMethod?.methodId ?? ''} disabled={Boolean(oauthFlow) || oauthState === 'starting' || visualPreview} onChange={(event) => setOauthMethodOverride(event.target.value)}>{oauthMethods.map((method) => <option key={method.methodId} value={method.methodId}>{method.label}</option>)}</select>}
              {openaiConnected && fallbackOAuthMethod && <p className="provider-settings__notice" role="note">O método “Sign in with ChatGPT” do OpenCode v2.2.5 pode reutilizar o registro OAuth da conta ativa ao adicionar outra conta. Para evitar a colisão de client_id, prefira “{fallbackOAuthMethod.label}”, alternativa oficial suportada pelo OpenCode.</p>}

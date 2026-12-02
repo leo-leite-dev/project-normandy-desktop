@@ -730,6 +730,8 @@ export interface MirrorMemory {
   lastObservation: MirrorObservation | null;
   history: MirrorObservation[];
   localEvaluations?: LocalMirrorEvaluation[];
+  aestheticPreferences?: MirrorAestheticPreference[];
+  aestheticPreferenceEvolutions?: MirrorAestheticPreferenceEvolution[];
 }
 
 export interface MirrorPersonalReflection {
@@ -740,16 +742,110 @@ export interface MirrorPersonalReflection {
   assistantMessageId: string;
 }
 
+export interface MirrorAestheticPreference {
+  id: string;
+  characteristic: string;
+  preference: string;
+  justification: string;
+  origin: 'personal_reflection';
+  maturity: 'provisional' | 'consolidated';
+  recordedAt: number;
+  sourceEvaluationId: string;
+  sourceSessionId: string;
+  sourceUserMessageId: string;
+  sourceAssistantMessageId: string;
+}
+
+export type MirrorAestheticPreferenceEvolutionAction = 'strengthen' | 'revise' | 'replace' | 'abandon';
+
+export interface MirrorAestheticPreferenceEvolution {
+  id: string;
+  previousPreferenceId: string;
+  previousCharacteristic: string;
+  previousPreference: string;
+  action: MirrorAestheticPreferenceEvolutionAction;
+  newEvaluation: string;
+  newCharacteristic: string | null;
+  newPreference: string | null;
+  newPreferenceId: string | null;
+  reason: string;
+  evidence: string;
+  maturity: 'provisional' | 'consolidated';
+  origin: 'personal_reflection';
+  recordedAt: number;
+  sourceEvaluationId: string;
+  sourceSessionId: string;
+  sourceUserMessageId: string;
+  sourceAssistantMessageId: string;
+}
+
+export interface LocalMirrorImageMeasurements {
+  widthPixels: number;
+  heightPixels: number;
+  pixelCount: number;
+  fileSizeBytes: number;
+}
+
+export interface LocalMirrorVisualQualityAssessment {
+  sharpness: 'clear' | 'soft' | 'inconclusive';
+  blur: 'not_observed' | 'possible' | 'pronounced' | 'inconclusive';
+  lighting: 'balanced' | 'underexposed' | 'overexposed' | 'uneven' | 'inconclusive';
+  artifacts: 'not_observed' | 'possible' | 'visible' | 'inconclusive';
+  visualNote: string;
+}
+
+export type LocalMirrorPhysicalFeature = 'face' | 'eyes' | 'eyebrows' | 'nose' | 'lips' | 'hair' | 'bangs' | 'makeup';
+export type LocalMirrorPhysicalFeatureCertainty = 'visible' | 'uncertain' | 'inconclusive' | 'not_visible';
+
+export interface LocalMirrorPhysicalFeatureObservation {
+  feature: LocalMirrorPhysicalFeature;
+  certainty: LocalMirrorPhysicalFeatureCertainty;
+  observation: string;
+}
+
+export interface LocalMirrorPhysicalAppearanceAssessment {
+  features: LocalMirrorPhysicalFeatureObservation[];
+  styleEvidence: string;
+}
+
+export interface LocalMirrorTechnicalQuality {
+  imageMeasurements: LocalMirrorImageMeasurements;
+  qwenAssessment: LocalMirrorVisualQualityAssessment;
+}
+
+export interface LocalMirrorAestheticExperiment {
+  status: 'generated' | 'failed' | 'compared' | 'applied' | 'reverted';
+  aestheticIntent: string;
+  candidateVersionId: string | null;
+  failureReason: string | null;
+  recordedAt: number;
+  comparisonEvaluationId?: string | null;
+  decision?: 'prefer_candidate' | 'maintain_current' | null;
+  justification?: string | null;
+  appliedVersionId?: string | null;
+  previousPortraitVersionId?: string | null;
+  appliedAt?: number | null;
+  revertedAt?: number | null;
+  restoredPortraitVersionId?: string | null;
+}
+
+export type LocalMirrorComparisonQuality = 'candidate_better' | 'current_better' | 'similar' | 'inconclusive';
+
 export interface LocalMirrorEvaluation {
   id: string;
   kind: 'analysis' | 'comparison';
   portraitVersionId: string;
   comparedPortraitVersionId: string | null;
   response: string;
+  aestheticIntent?: string | null;
+  syntheticValidationIntent?: string | null;
   visualEvidence?: string | null;
+  technicalQuality?: LocalMirrorTechnicalQuality | null;
+  physicalAppearance?: LocalMirrorPhysicalAppearanceAssessment | null;
   recommendation: 'maintain_current' | 'prefer_candidate' | 'experiment' | 'inconclusive' | 'undetermined';
   identityPreservation?: 'confirmed' | 'not_confirmed' | 'undetermined' | null;
   photorealisticStyle?: 'confirmed' | 'not_confirmed' | 'undetermined' | null;
+  visualQuality?: LocalMirrorComparisonQuality | null;
   evaluatedAt: number;
   modelId: string;
   elapsedMs: number;
@@ -760,6 +856,7 @@ export interface LocalMirrorEvaluation {
   aestheticPreferencesUsed: boolean;
   warnings: string[];
   personalReflection?: MirrorPersonalReflection | null;
+  aestheticExperiment?: LocalMirrorAestheticExperiment | null;
 }
 
 export interface MirrorReadResult {
