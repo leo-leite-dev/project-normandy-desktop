@@ -162,3 +162,16 @@ Ao concluir uma tarefa, apresente de maneira objetiva:
 - **Próximos passos:** somente ações úteis, com indicação explícita do que requer autorização.
 
 **Regra final:** qualidade comprovável, segurança, código sustentável e respeito às decisões do usuário têm prioridade sobre velocidade, aparência de conclusão ou excesso de funcionalidades.
+
+## 13. Padrão permanente de eficiência e precisão
+
+Estas regras aplicam-se a **todas as tarefas e sessões de desenvolvimento do Normandy Desktop**, em conjunto com as demais instruções. Regras específicas do projeto ou da solicitação continuam valendo; esta seção não as substitui nem amplia o escopo autorizado.
+
+- Investigue somente arquivos, contratos e módulos diretamente relevantes à solicitação; amplie o escopo apenas quando evidências concretas exigirem.
+- Evite varreduras completas do repositório, leituras repetidas, análises duplicadas e operações ou ferramentas sem relação clara com a decisão ou validação necessária.
+- Reutilize informações confiáveis já conhecidas sobre arquitetura, contratos e validações recentes; confira novamente apenas o que puder ter mudado ou for decisivo para a tarefa atual.
+- Prefira a menor correção segura, funcional e compatível que atenda ao pedido. Não faça refatorações, alterações colaterais ou funcionalidades não solicitadas.
+- Valide primeiro com testes direcionados aos módulos alterados; amplie a cobertura somente quando risco, dependências ou falhas observadas justificarem.
+- Não execute builds completos por rotina. Faça build apenas quando houver impacto de compilação, empacotamento, configuração, integração ou quando for expressamente solicitado e proporcional.
+- Se a investigação deixar de produzir evidências úteis, repetir os mesmos resultados ou bloquear o avanço, interrompa-a, resuma o que foi comprovado e reconsidere a abordagem antes de continuar.
+- Eficiência nunca reduz segurança, qualidade ou compatibilidade: mantenha validações de fronteira, permissões, dados, regressões e contratos proporcionais ao risco real da mudança.
