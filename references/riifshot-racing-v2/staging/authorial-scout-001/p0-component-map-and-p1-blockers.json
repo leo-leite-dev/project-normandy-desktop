@@ -1,0 +1,482 @@
+{
+  "schemaVersion": 1,
+  "status": "authoring-glb-created; P0-component-map-draft; P1-unit-calibration-blocked; no-P2-roundtrip",
+  "blenderVersion": "5.3.0",
+  "modelName": "RIFFSHOT Scout 01",
+  "sourceFrame": "R3D numeric frame: X longitudinal, Y lateral, Z vertical",
+  "glbCoordinateMapping": "GLB Y-up: (x_glb, y_glb, z_glb) = (x_r3d, z_r3d, -y_r3d); numeric scale 1; meters uncalibrated",
+  "sourceUnits": "un-calibrated game numeric units; GLB meters not asserted",
+  "reference": {
+    "bodyAabbR3dNumeric": {
+      "min": [
+        -1.55339,
+        -0.793131,
+        -0.438524
+      ],
+      "max": [
+        1.79646,
+        0.768305,
+        0.847951
+      ]
+    },
+    "bodyVisualBoundsR3dNumeric": {
+      "min": [
+        -1.558813,
+        -0.781969,
+        -0.599422
+      ],
+      "max": [
+        2.063797,
+        0.836399,
+        0.912136
+      ]
+    },
+    "wheelVisualHalfExtentsR3dNumeric": [
+      0.450065,
+      0.275597,
+      0.449649
+    ],
+    "wheelMountsR3dNumericAndOrder": [
+      {
+        "id": "mount.front.positive-y",
+        "componentId": "wheel.front.positive-y",
+        "position": [
+          0.919,
+          0.754,
+          -0.25
+        ],
+        "visualOffset": [
+          0.05,
+          0.0,
+          0.0
+        ]
+      },
+      {
+        "id": "mount.front.negative-y",
+        "componentId": "wheel.front.negative-y",
+        "position": [
+          0.919,
+          -0.754,
+          -0.25
+        ],
+        "visualOffset": [
+          0.05,
+          0.0,
+          0.0
+        ]
+      },
+      {
+        "id": "mount.rear.positive-y",
+        "componentId": "wheel.rear.positive-y",
+        "position": [
+          -0.8,
+          0.754,
+          -0.25
+        ],
+        "visualOffset": [
+          0.0,
+          0.0,
+          0.0
+        ]
+      },
+      {
+        "id": "mount.rear.negative-y",
+        "componentId": "wheel.rear.negative-y",
+        "position": [
+          -0.8,
+          -0.754,
+          -0.25
+        ],
+        "visualOffset": [
+          0.0,
+          0.0,
+          0.0
+        ]
+      }
+    ],
+    "unchangedGamePhysics": true
+  },
+  "p0ComponentMapDraft": [
+    {
+      "id": "body.main",
+      "name": "Carroceria Scout 01",
+      "componentType": "body",
+      "parentComponentId": null,
+      "geometryNodeNames": [
+        "body.cabin.frame",
+        "body.fender.front.+1",
+        "body.fender.front.-1",
+        "body.fender.rear.+1",
+        "body.fender.rear.-1",
+        "body.front.bumper",
+        "body.front.grille",
+        "body.glass.rear",
+        "body.glass.side.+1",
+        "body.glass.side.-1",
+        "body.glass.windshield",
+        "body.hood.vent.left",
+        "body.hood.vent.right",
+        "body.light.front.+1",
+        "body.light.front.-1",
+        "body.light.rear.+1",
+        "body.light.rear.-1",
+        "body.rear.bumper",
+        "body.roof.rack.left",
+        "body.roof.rack.right",
+        "body.shell"
+      ],
+      "motionType": "fixed",
+      "movementAxisGlbCandidate": null
+    },
+    {
+      "id": "wheel.front.positive-y",
+      "name": "Wheel Front Positive-Y",
+      "componentType": "wheel",
+      "parentComponentId": "body.main",
+      "geometryNodeNames": [
+        "wheel.front.positive-y.tire",
+        "wheel.front.positive-y.rim.core",
+        "wheel.front.positive-y.rim.outer-ring",
+        "wheel.front.positive-y.hub",
+        "wheel.front.positive-y.spoke.01",
+        "wheel.front.positive-y.spoke.02",
+        "wheel.front.positive-y.spoke.03",
+        "wheel.front.positive-y.spoke.04",
+        "wheel.front.positive-y.spoke.05",
+        "wheel.front.positive-y.spoke.06",
+        "wheel.front.positive-y.tread.01",
+        "wheel.front.positive-y.tread.02",
+        "wheel.front.positive-y.tread.03",
+        "wheel.front.positive-y.tread.04",
+        "wheel.front.positive-y.tread.05",
+        "wheel.front.positive-y.tread.06",
+        "wheel.front.positive-y.tread.07",
+        "wheel.front.positive-y.tread.08",
+        "wheel.front.positive-y.tread.09",
+        "wheel.front.positive-y.tread.10",
+        "wheel.front.positive-y.tread.11",
+        "wheel.front.positive-y.tread.12",
+        "wheel.front.positive-y.tread.13",
+        "wheel.front.positive-y.tread.14",
+        "wheel.front.positive-y.tread.15",
+        "wheel.front.positive-y.tread.16",
+        "wheel.front.positive-y.tread.17",
+        "wheel.front.positive-y.tread.18",
+        "wheel.front.positive-y.tread.19",
+        "wheel.front.positive-y.tread.20",
+        "wheel.front.positive-y.tread.21",
+        "wheel.front.positive-y.tread.22",
+        "wheel.front.positive-y.tread.23",
+        "wheel.front.positive-y.tread.24"
+      ],
+      "sourceMountId": "mount.front.positive-y",
+      "mountR3dNumeric": [
+        0.919,
+        0.754,
+        -0.25
+      ],
+      "visualOffsetR3dNumeric": [
+        0.05,
+        0.0,
+        0.0
+      ],
+      "movementAxisGlbCandidate": [
+        0.0,
+        0.0,
+        -1.0
+      ],
+      "motionType": "rotation"
+    },
+    {
+      "id": "wheel.front.negative-y",
+      "name": "Wheel Front Negative-Y",
+      "componentType": "wheel",
+      "parentComponentId": "body.main",
+      "geometryNodeNames": [
+        "wheel.front.negative-y.tire",
+        "wheel.front.negative-y.rim.core",
+        "wheel.front.negative-y.rim.outer-ring",
+        "wheel.front.negative-y.hub",
+        "wheel.front.negative-y.spoke.01",
+        "wheel.front.negative-y.spoke.02",
+        "wheel.front.negative-y.spoke.03",
+        "wheel.front.negative-y.spoke.04",
+        "wheel.front.negative-y.spoke.05",
+        "wheel.front.negative-y.spoke.06",
+        "wheel.front.negative-y.tread.01",
+        "wheel.front.negative-y.tread.02",
+        "wheel.front.negative-y.tread.03",
+        "wheel.front.negative-y.tread.04",
+        "wheel.front.negative-y.tread.05",
+        "wheel.front.negative-y.tread.06",
+        "wheel.front.negative-y.tread.07",
+        "wheel.front.negative-y.tread.08",
+        "wheel.front.negative-y.tread.09",
+        "wheel.front.negative-y.tread.10",
+        "wheel.front.negative-y.tread.11",
+        "wheel.front.negative-y.tread.12",
+        "wheel.front.negative-y.tread.13",
+        "wheel.front.negative-y.tread.14",
+        "wheel.front.negative-y.tread.15",
+        "wheel.front.negative-y.tread.16",
+        "wheel.front.negative-y.tread.17",
+        "wheel.front.negative-y.tread.18",
+        "wheel.front.negative-y.tread.19",
+        "wheel.front.negative-y.tread.20",
+        "wheel.front.negative-y.tread.21",
+        "wheel.front.negative-y.tread.22",
+        "wheel.front.negative-y.tread.23",
+        "wheel.front.negative-y.tread.24"
+      ],
+      "sourceMountId": "mount.front.negative-y",
+      "mountR3dNumeric": [
+        0.919,
+        -0.754,
+        -0.25
+      ],
+      "visualOffsetR3dNumeric": [
+        0.05,
+        0.0,
+        0.0
+      ],
+      "movementAxisGlbCandidate": [
+        0.0,
+        0.0,
+        -1.0
+      ],
+      "motionType": "rotation"
+    },
+    {
+      "id": "wheel.rear.positive-y",
+      "name": "Wheel Rear Positive-Y",
+      "componentType": "wheel",
+      "parentComponentId": "body.main",
+      "geometryNodeNames": [
+        "wheel.rear.positive-y.tire",
+        "wheel.rear.positive-y.rim.core",
+        "wheel.rear.positive-y.rim.outer-ring",
+        "wheel.rear.positive-y.hub",
+        "wheel.rear.positive-y.spoke.01",
+        "wheel.rear.positive-y.spoke.02",
+        "wheel.rear.positive-y.spoke.03",
+        "wheel.rear.positive-y.spoke.04",
+        "wheel.rear.positive-y.spoke.05",
+        "wheel.rear.positive-y.spoke.06",
+        "wheel.rear.positive-y.tread.01",
+        "wheel.rear.positive-y.tread.02",
+        "wheel.rear.positive-y.tread.03",
+        "wheel.rear.positive-y.tread.04",
+        "wheel.rear.positive-y.tread.05",
+        "wheel.rear.positive-y.tread.06",
+        "wheel.rear.positive-y.tread.07",
+        "wheel.rear.positive-y.tread.08",
+        "wheel.rear.positive-y.tread.09",
+        "wheel.rear.positive-y.tread.10",
+        "wheel.rear.positive-y.tread.11",
+        "wheel.rear.positive-y.tread.12",
+        "wheel.rear.positive-y.tread.13",
+        "wheel.rear.positive-y.tread.14",
+        "wheel.rear.positive-y.tread.15",
+        "wheel.rear.positive-y.tread.16",
+        "wheel.rear.positive-y.tread.17",
+        "wheel.rear.positive-y.tread.18",
+        "wheel.rear.positive-y.tread.19",
+        "wheel.rear.positive-y.tread.20",
+        "wheel.rear.positive-y.tread.21",
+        "wheel.rear.positive-y.tread.22",
+        "wheel.rear.positive-y.tread.23",
+        "wheel.rear.positive-y.tread.24"
+      ],
+      "sourceMountId": "mount.rear.positive-y",
+      "mountR3dNumeric": [
+        -0.8,
+        0.754,
+        -0.25
+      ],
+      "visualOffsetR3dNumeric": [
+        0.0,
+        0.0,
+        0.0
+      ],
+      "movementAxisGlbCandidate": [
+        0.0,
+        0.0,
+        -1.0
+      ],
+      "motionType": "rotation"
+    },
+    {
+      "id": "wheel.rear.negative-y",
+      "name": "Wheel Rear Negative-Y",
+      "componentType": "wheel",
+      "parentComponentId": "body.main",
+      "geometryNodeNames": [
+        "wheel.rear.negative-y.tire",
+        "wheel.rear.negative-y.rim.core",
+        "wheel.rear.negative-y.rim.outer-ring",
+        "wheel.rear.negative-y.hub",
+        "wheel.rear.negative-y.spoke.01",
+        "wheel.rear.negative-y.spoke.02",
+        "wheel.rear.negative-y.spoke.03",
+        "wheel.rear.negative-y.spoke.04",
+        "wheel.rear.negative-y.spoke.05",
+        "wheel.rear.negative-y.spoke.06",
+        "wheel.rear.negative-y.tread.01",
+        "wheel.rear.negative-y.tread.02",
+        "wheel.rear.negative-y.tread.03",
+        "wheel.rear.negative-y.tread.04",
+        "wheel.rear.negative-y.tread.05",
+        "wheel.rear.negative-y.tread.06",
+        "wheel.rear.negative-y.tread.07",
+        "wheel.rear.negative-y.tread.08",
+        "wheel.rear.negative-y.tread.09",
+        "wheel.rear.negative-y.tread.10",
+        "wheel.rear.negative-y.tread.11",
+        "wheel.rear.negative-y.tread.12",
+        "wheel.rear.negative-y.tread.13",
+        "wheel.rear.negative-y.tread.14",
+        "wheel.rear.negative-y.tread.15",
+        "wheel.rear.negative-y.tread.16",
+        "wheel.rear.negative-y.tread.17",
+        "wheel.rear.negative-y.tread.18",
+        "wheel.rear.negative-y.tread.19",
+        "wheel.rear.negative-y.tread.20",
+        "wheel.rear.negative-y.tread.21",
+        "wheel.rear.negative-y.tread.22",
+        "wheel.rear.negative-y.tread.23",
+        "wheel.rear.negative-y.tread.24"
+      ],
+      "sourceMountId": "mount.rear.negative-y",
+      "mountR3dNumeric": [
+        -0.8,
+        -0.754,
+        -0.25
+      ],
+      "visualOffsetR3dNumeric": [
+        0.0,
+        0.0,
+        0.0
+      ],
+      "movementAxisGlbCandidate": [
+        0.0,
+        0.0,
+        -1.0
+      ],
+      "motionType": "rotation"
+    }
+  ],
+  "materials": [
+    {
+      "id": "paint",
+      "pbr": {
+        "baseColor": [
+          0.02500000037252903,
+          0.36000001430511475,
+          0.4300000071525574,
+          1.0
+        ],
+        "metallic": 0.6200000047683716,
+        "roughness": 0.2800000011920929
+      }
+    },
+    {
+      "id": "trim",
+      "pbr": {
+        "baseColor": [
+          0.03500000014901161,
+          0.054999999701976776,
+          0.07000000029802322,
+          1.0
+        ],
+        "metallic": 0.25,
+        "roughness": 0.47999998927116394
+      }
+    },
+    {
+      "id": "glass",
+      "pbr": {
+        "baseColor": [
+          0.02500000037252903,
+          0.10999999940395355,
+          0.15000000596046448,
+          0.7200000286102295
+        ],
+        "metallic": 0.18000000715255737,
+        "roughness": 0.1599999964237213
+      }
+    },
+    {
+      "id": "rubber",
+      "pbr": {
+        "baseColor": [
+          0.03500000014901161,
+          0.041999999433755875,
+          0.04800000041723251,
+          1.0
+        ],
+        "metallic": 0.019999999552965164,
+        "roughness": 0.8600000143051147
+      }
+    },
+    {
+      "id": "alloy",
+      "pbr": {
+        "baseColor": [
+          0.5400000214576721,
+          0.6200000047683716,
+          0.6800000071525574,
+          1.0
+        ],
+        "metallic": 0.8799999952316284,
+        "roughness": 0.3100000023841858
+      }
+    },
+    {
+      "id": "hub",
+      "pbr": {
+        "baseColor": [
+          0.11999999731779099,
+          0.2199999988079071,
+          0.2800000011920929,
+          1.0
+        ],
+        "metallic": 0.7200000286102295,
+        "roughness": 0.3400000035762787
+      }
+    },
+    {
+      "id": "light",
+      "pbr": {
+        "baseColor": [
+          0.949999988079071,
+          0.38999998569488525,
+          0.07000000029802322,
+          1.0
+        ],
+        "metallic": 0.11999999731779099,
+        "roughness": 0.25
+      }
+    }
+  ],
+  "r3dAdapterStatus": {
+    "p1ProfileValidated": false,
+    "blockers": [
+      "R3D numeric units have not been calibrated to meters; do not write a meter-based P1 profile by assumption.",
+      "Source Marauder suspensionTravel is total travel; P1 compression/extension split and clearance/tolerance policy are not in the verified source profile.",
+      "GLB PBR materials have no explicit mapping to the external R3D material library/DDS atlas."
+    ],
+    "noR3dProduced": true
+  },
+  "files": {
+    "blend": {
+      "name": "rrr2-scout-01.blend",
+      "bytes": 200006,
+      "sha256": "82663954ed64b42e3a86e1d1a00d685b1192a487bb2d2ee017d0f2ac24d83ea4"
+    },
+    "glb": {
+      "name": "rrr2-scout-01.glb",
+      "bytes": 438520,
+      "sha256": "d3c312f1ef19e4f7bf9b83ca93aa5c5044d08b32ccfa7047a6100071e831818f"
+    }
+  }
+}

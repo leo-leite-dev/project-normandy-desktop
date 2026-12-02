@@ -538,6 +538,40 @@ describe('fluxo base do Estúdio 3D', () => {
     expect(screen.getAllByText(/Cadeira gerada/).length).toBeGreaterThan(0);
   });
 
+  it('mantém o editor de componentes fora do grid do visualizador', async () => {
+    const item = createStudio3DItem({ name: 'Veículo com peças independentes', type: 'vehicle', purpose: 'static' });
+    linkStudio3DModelFile(item.id, modelAssetId, 'imported');
+    storedAssets.push({
+      assetId: modelAssetId, profileId: 'personal', projectId, filename: 'five-part-car.glb', mime: 'model/gltf-binary',
+      size: 64, sha256: modelAssetId, addedAt: 1, available: true, fileAvailable: true, referenceCount: 0, exports: [],
+    });
+    invokeMock.mockImplementation(async (command: string, args?: { assetId?: string }) => {
+      if (command === 'studio3d_trellis_refinement_sources' || command === 'studio3d_trellis_refinement_reviews') return [];
+      if (command === 'studio3d_trellis_status') return { status: 'absent', message: 'não configurado', installationDirectory: '', modelsDirectory: '', version: null, backend: null, gpuTarget: null, weightsRevision: null, quantization: null, verifiedFiles: 0, totalFiles: 0, configuration: null };
+      if (command === 'personal_assets_list') return storedAssets;
+      if (command === 'personal_asset_read') {
+        const asset = storedAssets.find((candidate) => candidate.assetId === args?.assetId);
+        return { asset, dataUrl: `data:${asset?.mime};base64,AAAA` };
+      }
+      throw new Error(`unexpected command ${command}`);
+    });
+
+    const { container } = render(<Model3DWorkspace projectDirectory="" nativeAvailable />);
+    const viewport = await screen.findByRole('region', { name: 'Visualizador 3D do item selecionado' });
+    const editor = await screen.findByRole('region', { name: 'Estrutura editável de componentes GLB' });
+    const mechanicalPreparation = await screen.findByRole('region', { name: 'Preparação mecânica do veículo' });
+    const preview = viewport.closest('.model3d-workspace__preview');
+    const geometryPanel = editor.closest('.model3d-workspace__tools-panel--geometry');
+
+    expect(preview).not.toBeNull();
+    expect(geometryPanel).not.toBeNull();
+    expect(preview?.contains(editor)).toBe(false);
+    expect(preview?.contains(mechanicalPreparation)).toBe(false);
+    expect(container.querySelector('.model3d-workspace__body')?.contains(preview)).toBe(true);
+    expect(container.querySelector('.model3d-workspace__body')?.contains(geometryPanel)).toBe(true);
+    expect(geometryPanel?.contains(mechanicalPreparation)).toBe(true);
+  });
+
   it('filtra Meus modelos e sincroniza a versão escolhida com visualizador e seleção ativa', async () => {
     const item = createStudio3DItem({ name: 'Busca cadeira', type: 'object', purpose: 'static' });
     const firstId = 'b'.repeat(64);

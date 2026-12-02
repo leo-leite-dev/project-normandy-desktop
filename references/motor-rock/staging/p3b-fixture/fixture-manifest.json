@@ -1,0 +1,75 @@
+{
+  "schemaVersion": 1,
+  "purpose": "controlled P3B adapter fixture; not a Motor Rock vehicle asset",
+  "glb": {
+    "path": "vehicle-fixture.glb",
+    "bytes": 22744,
+    "sha256": "83afbd8e1c802b2556e658f0fe2ae8f79b2561c9d1b291d29741513a24d9e747"
+  },
+  "source": {
+    "generator": "Three.js GLTFExporter",
+    "threeVersion": "0.180.0",
+    "sourceAssetId": null
+  },
+  "coordinateFrame": {
+    "fixture": "glTF right-handed, Y-up; synthetic dimensions only",
+    "destinationR3d": "unknown; no conversion applied or inferred"
+  },
+  "components": [
+    {
+      "componentId": "body.main",
+      "componentType": "body",
+      "node": "component.body.main",
+      "materialId": "fixture.body.paint",
+      "proposedMathId": 1,
+      "visualResource": "body.r3d",
+      "transformPolicy": "bake this component node transform into body.r3d vertices"
+    },
+    {
+      "componentId": "wheel.front.left",
+      "componentType": "wheel",
+      "node": "component.wheel.front.left",
+      "mountId": "fixture.front.left",
+      "materialId": "fixture.wheel.rubber",
+      "proposedMathId": 2,
+      "visualResource": "wheel.front.left.r3d",
+      "transformPolicy": "emit local wheel mesh; preserve component origin as the visual pivot; no physical mount semantics"
+    },
+    {
+      "componentId": "wheel.front.right",
+      "componentType": "wheel",
+      "node": "component.wheel.front.right",
+      "mountId": "fixture.front.right",
+      "materialId": "fixture.wheel.rubber",
+      "proposedMathId": 2,
+      "visualResource": "wheel.front.right.r3d",
+      "transformPolicy": "emit local wheel mesh; preserve component origin as the visual pivot; no physical mount semantics"
+    },
+    {
+      "componentId": "wheel.rear.left",
+      "componentType": "wheel",
+      "node": "component.wheel.rear.left",
+      "mountId": "fixture.rear.left",
+      "materialId": "fixture.wheel.rubber",
+      "proposedMathId": 2,
+      "visualResource": "wheel.rear.left.r3d",
+      "transformPolicy": "emit local wheel mesh; preserve component origin as the visual pivot; no physical mount semantics"
+    },
+    {
+      "componentId": "wheel.rear.right",
+      "componentType": "wheel",
+      "node": "component.wheel.rear.right",
+      "mountId": "fixture.rear.right",
+      "materialId": "fixture.wheel.rubber",
+      "proposedMathId": 2,
+      "visualResource": "wheel.rear.right.r3d",
+      "transformPolicy": "emit local wheel mesh; preserve component origin as the visual pivot; no physical mount semantics"
+    }
+  ],
+  "lossesExpected": [
+    "GLB PBR materials are not converted to Motor Rock material-library or texture resources.",
+    "Component hierarchy, mount labels, and animation semantics are not represented by R3D.",
+    "Math IDs are fixture mapping proposals only and have not been checked against a vehicle loader."
+  ],
+  "compatibility": "unvalidated; no R3D output has been generated"
+}

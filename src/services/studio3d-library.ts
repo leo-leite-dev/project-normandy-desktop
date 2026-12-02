@@ -1,11 +1,15 @@
 import type {
-  Studio3DItemType, Studio3DLibraryItem, Studio3DModelFileLink, Studio3DModelQualityStatus,
+  Studio3DComponentDefinition, Studio3DGeometryNodeBinding, Studio3DItemType, Studio3DLibraryItem, Studio3DModelFileLink, Studio3DModelQualityStatus,
   Studio3DModelReview, Studio3DPipelineStatus, Studio3DPurpose, Studio3DPreparedReferenceLink,
   Studio3DGeometryRefinementLink,
   Studio3DReferenceConcern, Studio3DReferenceMetadata, Studio3DReferencePurpose,
-  Studio3DReferenceValidationState, Studio3DReferenceView, Studio3DVisualReview,
+  Studio3DReferenceValidationState, Studio3DReferenceView, Studio3DVisualReview, Studio3DMechanicalPreparation,
   Studio3DMultiviewTrace, Studio3DMultiviewOperationState, Studio3DVisualHullSettings,
 } from '../types';
+import {
+  validateStudio3DComponentBindings, validateStudio3DComponentDefinitions,
+  validateStudio3DMechanicalPreparation,
+} from './studio3d-asset-contracts';
 
 export const STUDIO_3D_LIBRARY_CHANGED_EVENT = 'normandy:studio-3d-library-changed';
 export const STUDIO_3D_ITEM_SELECT_EVENT = 'normandy:studio-3d-item-select';
@@ -186,6 +190,22 @@ function validReviewMap(value: unknown, allowedAssets: readonly string[]): value
       && (review.observations === undefined || (typeof review.observations === 'string' && review.observations.length <= 500)));
 }
 
+function validModelComponentsMap(value: unknown, allowedAssets: readonly string[]): value is Record<string, Studio3DComponentDefinition[]> {
+  return isRecord(value) && Object.keys(value).length <= MAX_ASSETS_PER_ITEM
+    && Object.entries(value).every(([assetId, components]) => allowedAssets.includes(assetId)
+      && validateStudio3DComponentDefinitions(components)
+      && components.every((component) => component.geometryNodeIds.length > 0)
+      && components.reduce((count, component) => count + component.geometryNodeIds.length, 0) <= 10_000
+      && new Set(components.flatMap((component) => component.geometryNodeIds)).size
+        === components.reduce((count, component) => count + component.geometryNodeIds.length, 0));
+}
+
+function validModelMechanicalPreparationsMap(value: unknown, allowedAssets: readonly string[]): value is Record<string, Studio3DMechanicalPreparation> {
+  return isRecord(value) && Object.keys(value).length <= MAX_ASSETS_PER_ITEM
+    && Object.entries(value).every(([assetId, preparation]) => allowedAssets.includes(assetId)
+      && validateStudio3DMechanicalPreparation(preparation));
+}
+
 function validVisualHullSettings(value: unknown, referenceAssetIds: readonly string[]): value is Studio3DVisualHullSettings {
   return isRecord(value) && visualHullResolutions.includes(value.resolution as (typeof visualHullResolutions)[number])
     && (value.holdoutAssetId === null || (validAssetId(value.holdoutAssetId) && referenceAssetIds.includes(value.holdoutAssetId)));
@@ -217,8 +237,10 @@ function parseItem(value: unknown): Studio3DLibraryItem | null {
        || value.preparedReferences.length > MAX_ASSETS_PER_ITEM
        || !value.preparedReferences.every((prepared) => validPreparedReference(prepared, value.referenceAssetIds as string[]))
        || new Set((value.preparedReferences as Studio3DPreparedReferenceLink[]).map((prepared) => prepared.assetId)).size !== value.preparedReferences.length))
-     || (value.visualHullSettings !== undefined && !validVisualHullSettings(value.visualHullSettings, value.referenceAssetIds as string[]))
-     || (value.modelReviews !== undefined && !validReviewMap(value.modelReviews, modelAssetIds))) return null;
+      || (value.visualHullSettings !== undefined && !validVisualHullSettings(value.visualHullSettings, value.referenceAssetIds as string[]))
+       || (value.modelReviews !== undefined && !validReviewMap(value.modelReviews, modelAssetIds))
+       || (value.modelComponents !== undefined && !validModelComponentsMap(value.modelComponents, modelAssetIds))
+       || (value.modelMechanicalPreparations !== undefined && !validModelMechanicalPreparationsMap(value.modelMechanicalPreparations, modelAssetIds))) return null;
   const preparedReferences = (value.preparedReferences ?? []) as Studio3DPreparedReferenceLink[];
   if (!(value.modelFiles as unknown[]).every((file) => validModelFileLink(file, value.referenceAssetIds as string[], preparedReferences))) return null;
   return value as unknown as Studio3DLibraryItem;
@@ -616,6 +638,120 @@ export function setStudio3DModelReview(
         ...item.modelReviews,
         [assetId]: { qualityStatus, visualReview, reviewedAt: Date.now(), ...(observations.trim() ? { observations: observations.trim() } : {}) },
       },
+    };
+  });
+}
+
+/** Saves an editable hierarchy for the exact GLB Asset ID without changing the GLB bytes. */
+export function setStudio3DModelComponents(
+  itemId: string,
+  assetId: string,
+  components: readonly Studio3DComponentDefinition[],
+  sceneNodes: readonly Studio3DGeometryNodeBinding[],
+): Studio3DLibraryItem {
+  if (!validAssetId(assetId) || !validateStudio3DComponentBindings(components, sceneNodes, assetId)) {
+    throw new Error('A estrutura não corresponde aos nós de geometria reais deste GLB. Verifique vínculos, hierarquia e componentes duplicados.');
+  }
+  return updateItem(itemId, (item) => {
+    if (!item.modelFiles.some((modelFile) => modelFile.assetId === assetId)) {
+      throw new Error('O GLB selecionado não está vinculado a este item.');
+    }
+    const modelComponents = { ...item.modelComponents };
+    if (components.length === 0) delete modelComponents[assetId];
+    else modelComponents[assetId] = components.map((component) => ({
+      ...component,
+      geometryNodeIds: [...component.geometryNodeIds],
+      materialIds: [...component.materialIds],
+      position: [...component.position] as [number, number, number],
+      geometryOrigin: [...component.geometryOrigin] as [number, number, number],
+      orientationQuaternion: [...component.orientationQuaternion] as [number, number, number, number],
+      scale: [...component.scale] as [number, number, number],
+      pivot: [...component.pivot] as [number, number, number],
+      movementAxis: component.movementAxis ? [...component.movementAxis] as [number, number, number] : null,
+      ...(component.rigging ? { rigging: { ...component.rigging, weightGroupNames: [...component.rigging.weightGroupNames] } } : {}),
+    }));
+    return { ...item, modelComponents };
+  });
+}
+
+/** Persists only profile identity and wheel-to-mount associations; the external profile bytes/values stay read-only. */
+export function setStudio3DModelMechanicalPreparation(
+  itemId: string,
+  assetId: string,
+  preparation: Studio3DMechanicalPreparation | null,
+): Studio3DLibraryItem {
+  if (!validAssetId(assetId) || (preparation !== null && !validateStudio3DMechanicalPreparation(preparation))) {
+    throw new Error('A associação ao perfil mecânico não passou na validação.');
+  }
+  return updateItem(itemId, (item) => {
+    if (!item.modelFiles.some((modelFile) => modelFile.assetId === assetId)) {
+      throw new Error('O GLB selecionado não está vinculado a este item.');
+    }
+    const wheelComponentIds = (item.modelComponents?.[assetId] ?? [])
+      .filter((component) => component.componentType === 'wheel')
+      .map((component) => component.id);
+    if (preparation && (wheelComponentIds.length !== Object.keys(preparation.wheelMountAssignments).length
+      || wheelComponentIds.some((componentId) => !Object.hasOwn(preparation.wheelMountAssignments, componentId)))) {
+      throw new Error('A associação deve conter exatamente todas as rodas do GLB selecionado.');
+    }
+    const modelMechanicalPreparations = { ...item.modelMechanicalPreparations };
+    if (preparation === null) delete modelMechanicalPreparations[assetId];
+    else modelMechanicalPreparations[assetId] = {
+      ...preparation,
+      wheelMountAssignments: { ...preparation.wheelMountAssignments },
+    };
+    return { ...item, modelMechanicalPreparations };
+  });
+}
+
+/** Adds a verified GLB round-trip as a new linked version; the source Asset remains untouched. */
+export function linkStudio3DRoundTripModelVersion(
+  itemId: string,
+  sourceAssetId: string,
+  outputAssetId: string,
+  components: readonly Studio3DComponentDefinition[],
+  sceneNodes: readonly Studio3DGeometryNodeBinding[],
+  mechanicalPreparation: Studio3DMechanicalPreparation | null,
+): Studio3DLibraryItem {
+  if (!validAssetId(sourceAssetId) || !validAssetId(outputAssetId)
+    || !validateStudio3DComponentBindings(components, sceneNodes, outputAssetId)
+    || (mechanicalPreparation !== null && !validateStudio3DMechanicalPreparation(mechanicalPreparation))) {
+    throw new Error('O round-trip GLB, seus nós ou metadados não passaram na validação antes da persistência.');
+  }
+  return updateItem(itemId, (item) => {
+    if (!item.modelFiles.some((modelFile) => modelFile.assetId === sourceAssetId)) {
+      throw new Error('A versão GLB original não está vinculada ao item selecionado.');
+    }
+    const wheelComponentIds = components.filter((component) => component.componentType === 'wheel').map((component) => component.id);
+    if (mechanicalPreparation && (wheelComponentIds.length !== Object.keys(mechanicalPreparation.wheelMountAssignments).length
+      || wheelComponentIds.some((componentId) => !Object.hasOwn(mechanicalPreparation.wheelMountAssignments, componentId)))) {
+      throw new Error('A associação de perfil P1 do round-trip não corresponde a todas as rodas exportadas.');
+    }
+    const existingVersion = item.modelFiles.some((modelFile) => modelFile.assetId === outputAssetId);
+    const modelFiles = existingVersion ? item.modelFiles : [...item.modelFiles, { assetId: outputAssetId, source: 'imported' as const }];
+    if (modelFiles.length > MAX_ASSETS_PER_ITEM) throw new Error('O round-trip excederia o limite de versões GLB do item.');
+    const modelComponents = { ...item.modelComponents, [outputAssetId]: components.map((component) => ({
+      ...component,
+      geometryNodeIds: [...component.geometryNodeIds], materialIds: [...component.materialIds],
+      geometryOrigin: [...component.geometryOrigin] as [number, number, number],
+      position: [...component.position] as [number, number, number],
+      orientationQuaternion: [...component.orientationQuaternion] as [number, number, number, number],
+      scale: [...component.scale] as [number, number, number],
+      pivot: [...component.pivot] as [number, number, number],
+      movementAxis: component.movementAxis ? [...component.movementAxis] as [number, number, number] : null,
+      ...(component.rigging ? { rigging: { ...component.rigging, weightGroupNames: [...component.rigging.weightGroupNames] } } : {}),
+    })) };
+    const modelReviews = { ...item.modelReviews };
+    if (!modelReviews[outputAssetId]) modelReviews[outputAssetId] = { qualityStatus: 'draft', visualReview: 'not_reviewed', reviewedAt: Date.now() };
+    const modelMechanicalPreparations = { ...item.modelMechanicalPreparations };
+    if (mechanicalPreparation) modelMechanicalPreparations[outputAssetId] = {
+      ...mechanicalPreparation,
+      wheelMountAssignments: { ...mechanicalPreparation.wheelMountAssignments },
+    };
+    else delete modelMechanicalPreparations[outputAssetId];
+    return {
+      ...item, modelFiles, modelComponents, modelReviews, modelMechanicalPreparations,
+      status: 'needs_review', lastError: undefined,
     };
   });
 }

@@ -54,8 +54,8 @@ describe('Studio 3D reference and animation contracts', () => {
 
   it('validates future independent components, pivots, axes and acyclic hierarchy without creating model data', () => {
     const definitions = [
-      { id: 'body', name: 'Carroceria', componentType: 'body', parentComponentId: null, geometryNodeIds: [], materialIds: [], position: [0, 0, 0], orientationQuaternion: [0, 0, 0, 1], pivot: [0, 0, 0], motionType: 'fixed', movementAxis: null },
-      { id: 'wheel-fl', name: 'Roda dianteira esquerda', componentType: 'wheel', parentComponentId: 'body', geometryNodeIds: ['wheel-fl-node'], materialIds: ['tire', 'rim'], position: [1, 0, 0], orientationQuaternion: [0, 0, 0, 1], pivot: [1, 0, 0], motionType: 'rotation', movementAxis: [0, 1, 0] },
+      { id: 'body', name: 'Carroceria', componentType: 'body', parentComponentId: null, geometryNodeIds: [], materialIds: [], coordinateSpace: 'parent_local', geometryOrigin: [0, 0, 0], geometryOriginSpace: 'model_local', position: [0, 0, 0], orientationQuaternion: [0, 0, 0, 1], scale: [1, 1, 1], pivotSpace: 'component_local', pivot: [0, 0, 0], motionType: 'fixed', movementAxisSpace: 'component_local', movementAxis: null },
+      { id: 'wheel-fl', name: 'Roda dianteira esquerda', componentType: 'wheel', parentComponentId: 'body', geometryNodeIds: ['wheel-fl-node'], materialIds: ['tire', 'rim'], coordinateSpace: 'parent_local', geometryOrigin: [1, 0, 0], geometryOriginSpace: 'model_local', position: [1, 0, 0], orientationQuaternion: [0, 0, 0, 1], scale: [1, 1, 1], pivotSpace: 'component_local', pivot: [0, 0, 0], motionType: 'rotation', movementAxisSpace: 'component_local', movementAxis: [0, 1, 0] },
     ];
     expect(validateStudio3DComponentDefinitions(definitions)).toBe(true);
     expect(validateStudio3DComponentDefinitions([
@@ -67,12 +67,12 @@ describe('Studio 3D reference and animation contracts', () => {
 
   it('supports universal creature/robot/object components and optional future skeletal joint metadata', () => {
     const definitions = [
-      { id: 'creature.torso', name: 'Torso', componentType: 'anatomical', parentComponentId: null, geometryNodeIds: [], materialIds: [], position: [0, 0, 0], orientationQuaternion: [0, 0, 0, 1], pivot: [0, 0, 0], motionType: 'fixed', movementAxis: null },
-      { id: 'robot.arm.left', name: 'Left arm', componentType: 'robotic', parentComponentId: 'creature.torso', geometryNodeIds: ['arm-left-mesh'], materialIds: [], position: [0.2, 0.4, 0], orientationQuaternion: [0, 0, 0, 1], pivot: [0.2, 0.4, 0], motionType: 'rotation', movementAxis: [1, 0, 0], rigging: {
+      { id: 'creature.torso', name: 'Torso', componentType: 'anatomical', parentComponentId: null, geometryNodeIds: [], materialIds: [], coordinateSpace: 'parent_local', geometryOrigin: [0, 0, 0], geometryOriginSpace: 'model_local', position: [0, 0, 0], orientationQuaternion: [0, 0, 0, 1], scale: [1, 1, 1], pivotSpace: 'component_local', pivot: [0, 0, 0], motionType: 'fixed', movementAxisSpace: 'component_local', movementAxis: null },
+      { id: 'robot.arm.left', name: 'Left arm', componentType: 'robotic', parentComponentId: 'creature.torso', geometryNodeIds: ['arm-left-mesh'], materialIds: [], coordinateSpace: 'parent_local', geometryOrigin: [0.2, 0.4, 0], geometryOriginSpace: 'model_local', position: [0.2, 0.4, 0], orientationQuaternion: [0, 0, 0, 1], scale: [1, 1, 1], pivotSpace: 'component_local', pivot: [0, 0, 0], motionType: 'rotation', movementAxisSpace: 'component_local', movementAxis: [1, 0, 0], rigging: {
         skeletonId: 'skeleton.alpha', boneName: 'arm_left', parentBoneId: 'spine_upper', jointType: 'hinge',
         degreesOfFreedom: 1, motionLimits: { minimum: -1.2, maximum: 1.2, unit: 'radians' }, weightGroupNames: ['arm_left_upper'],
       } },
-      { id: 'structure.static', name: 'Static structure', componentType: 'structural', parentComponentId: null, geometryNodeIds: ['mesh-structure'], materialIds: ['mat-stone'], position: [0, 0, 0], orientationQuaternion: [0, 0, 0, 1], pivot: [0, 0, 0], motionType: 'fixed', movementAxis: null },
+      { id: 'structure.static', name: 'Static structure', componentType: 'structural', parentComponentId: null, geometryNodeIds: ['mesh-structure'], materialIds: ['mat-stone'], coordinateSpace: 'parent_local', geometryOrigin: [0, 0, 0], geometryOriginSpace: 'model_local', position: [0, 0, 0], orientationQuaternion: [0, 0, 0, 1], scale: [1, 1, 1], pivotSpace: 'component_local', pivot: [0, 0, 0], motionType: 'fixed', movementAxisSpace: 'component_local', movementAxis: null },
     ];
     expect(validateStudio3DComponentDefinitions(definitions)).toBe(true);
     expect(validateStudio3DComponentDefinitions([

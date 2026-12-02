@@ -1,0 +1,313 @@
+{
+  "schemaVersion": 1,
+  "adapter": "normandy.motor-rock-r3d-experimental",
+  "adapterVersion": "0.1.0-fixture",
+  "source": {
+    "path": "references/motor-rock/staging/p3b-fixture/vehicle-fixture.glb",
+    "sha256": "83afbd8e1c802b2556e658f0fe2ae8f79b2561c9d1b291d29741513a24d9e747",
+    "bytes": 22744,
+    "fixtureManifest": "references/motor-rock/staging/p3b-fixture/fixture-manifest.json"
+  },
+  "binaryContract": {
+    "sourceReader": "Rock3dEngine::R3DMeshFile::LoadFromStream (original R3DFile.cpp, invoked by isolated harness)",
+    "windowsAbi": {
+      "intBytes": 4,
+      "boolBytes": 1,
+      "floatBytes": 4,
+      "endianness": "little"
+    },
+    "layout": [
+      "int32 version",
+      "bool leftCoordSys",
+      "bool storedTexCoord",
+      "int32 vertexCount",
+      "vertex records: float32 position[3], normal[3], uv0[2]",
+      "int32 faceCount",
+      "face index records: uint32[3]",
+      "int32 faceGroupCount",
+      "face groups: int32 mathId, startFace, faceCount"
+    ],
+    "version": 1,
+    "leftCoordSys": false,
+    "storedTexCoord": true,
+    "versionAndCoordinateSemanticsValidatedByRuntime": false
+  },
+  "coordinateTransform": "identity for GLB Y-up fixture; no target conversion inferred",
+  "outputs": [
+    {
+      "componentId": "body.main",
+      "componentType": "body",
+      "sourceNode": "component.body.main",
+      "visualResource": "body.r3d",
+      "materialId": "fixture.body.paint",
+      "mathId": 1,
+      "transformPolicy": "bake this component node transform into body.r3d vertices",
+      "transformMatrixColumnMajor": [
+        1,
+        0,
+        0,
+        0,
+        0,
+        1,
+        0,
+        0,
+        0,
+        0,
+        1,
+        0,
+        0,
+        0.8199999928474426,
+        0,
+        1
+      ],
+      "flipsWinding": false,
+      "sha256": "b068eaff199a125f5e9bb4daf704581b7fe8b977958795c0f4a8d5af43ca536a",
+      "bytes": 942,
+      "vertices": 24,
+      "faces": 12,
+      "groups": [
+        {
+          "mathId": 1,
+          "startFace": 0,
+          "faceCount": 12
+        }
+      ],
+      "bounds": [
+        [
+          -0.7749999761581421,
+          0.7749999761581421
+        ],
+        [
+          0.4300000071525574,
+          1.2100000381469727
+        ],
+        [
+          -1.5499999523162842,
+          1.5499999523162842
+        ]
+      ]
+    },
+    {
+      "componentId": "wheel.front.left",
+      "componentType": "wheel",
+      "sourceNode": "component.wheel.front.left",
+      "visualResource": "wheel.front.left.r3d",
+      "materialId": "fixture.wheel.rubber",
+      "mathId": 2,
+      "transformPolicy": "emit local wheel mesh; preserve component origin as the visual pivot; no physical mount semantics",
+      "transformMatrixColumnMajor": [
+        2.220446049250313e-16,
+        1,
+        0,
+        0,
+        -1,
+        2.220446049250313e-16,
+        0,
+        0,
+        0,
+        0,
+        1,
+        0,
+        0,
+        0,
+        0,
+        1
+      ],
+      "flipsWinding": false,
+      "sha256": "b4fca9277852425e35511b9f0fbbcb9e318efc0b7b41c69c7774d91d827d251a",
+      "bytes": 3998,
+      "vertices": 100,
+      "faces": 64,
+      "groups": [
+        {
+          "mathId": 2,
+          "startFace": 0,
+          "faceCount": 64
+        }
+      ],
+      "bounds": [
+        [
+          -0.12999999523162842,
+          0.12999999523162842
+        ],
+        [
+          -0.36000001430511475,
+          0.36000001430511475
+        ],
+        [
+          -0.36000001430511475,
+          0.36000001430511475
+        ]
+      ]
+    },
+    {
+      "componentId": "wheel.front.right",
+      "componentType": "wheel",
+      "sourceNode": "component.wheel.front.right",
+      "visualResource": "wheel.front.right.r3d",
+      "materialId": "fixture.wheel.rubber",
+      "mathId": 2,
+      "transformPolicy": "emit local wheel mesh; preserve component origin as the visual pivot; no physical mount semantics",
+      "transformMatrixColumnMajor": [
+        2.220446049250313e-16,
+        1,
+        0,
+        0,
+        -1,
+        2.220446049250313e-16,
+        0,
+        0,
+        0,
+        0,
+        1,
+        0,
+        0,
+        0,
+        0,
+        1
+      ],
+      "flipsWinding": false,
+      "sha256": "b4fca9277852425e35511b9f0fbbcb9e318efc0b7b41c69c7774d91d827d251a",
+      "bytes": 3998,
+      "vertices": 100,
+      "faces": 64,
+      "groups": [
+        {
+          "mathId": 2,
+          "startFace": 0,
+          "faceCount": 64
+        }
+      ],
+      "bounds": [
+        [
+          -0.12999999523162842,
+          0.12999999523162842
+        ],
+        [
+          -0.36000001430511475,
+          0.36000001430511475
+        ],
+        [
+          -0.36000001430511475,
+          0.36000001430511475
+        ]
+      ]
+    },
+    {
+      "componentId": "wheel.rear.left",
+      "componentType": "wheel",
+      "sourceNode": "component.wheel.rear.left",
+      "visualResource": "wheel.rear.left.r3d",
+      "materialId": "fixture.wheel.rubber",
+      "mathId": 2,
+      "transformPolicy": "emit local wheel mesh; preserve component origin as the visual pivot; no physical mount semantics",
+      "transformMatrixColumnMajor": [
+        2.220446049250313e-16,
+        1,
+        0,
+        0,
+        -1,
+        2.220446049250313e-16,
+        0,
+        0,
+        0,
+        0,
+        1,
+        0,
+        0,
+        0,
+        0,
+        1
+      ],
+      "flipsWinding": false,
+      "sha256": "b4fca9277852425e35511b9f0fbbcb9e318efc0b7b41c69c7774d91d827d251a",
+      "bytes": 3998,
+      "vertices": 100,
+      "faces": 64,
+      "groups": [
+        {
+          "mathId": 2,
+          "startFace": 0,
+          "faceCount": 64
+        }
+      ],
+      "bounds": [
+        [
+          -0.12999999523162842,
+          0.12999999523162842
+        ],
+        [
+          -0.36000001430511475,
+          0.36000001430511475
+        ],
+        [
+          -0.36000001430511475,
+          0.36000001430511475
+        ]
+      ]
+    },
+    {
+      "componentId": "wheel.rear.right",
+      "componentType": "wheel",
+      "sourceNode": "component.wheel.rear.right",
+      "visualResource": "wheel.rear.right.r3d",
+      "materialId": "fixture.wheel.rubber",
+      "mathId": 2,
+      "transformPolicy": "emit local wheel mesh; preserve component origin as the visual pivot; no physical mount semantics",
+      "transformMatrixColumnMajor": [
+        2.220446049250313e-16,
+        1,
+        0,
+        0,
+        -1,
+        2.220446049250313e-16,
+        0,
+        0,
+        0,
+        0,
+        1,
+        0,
+        0,
+        0,
+        0,
+        1
+      ],
+      "flipsWinding": false,
+      "sha256": "b4fca9277852425e35511b9f0fbbcb9e318efc0b7b41c69c7774d91d827d251a",
+      "bytes": 3998,
+      "vertices": 100,
+      "faces": 64,
+      "groups": [
+        {
+          "mathId": 2,
+          "startFace": 0,
+          "faceCount": 64
+        }
+      ],
+      "bounds": [
+        [
+          -0.12999999523162842,
+          0.12999999523162842
+        ],
+        [
+          -0.36000001430511475,
+          0.36000001430511475
+        ],
+        [
+          -0.36000001430511475,
+          0.36000001430511475
+        ]
+      ]
+    }
+  ],
+  "lossReport": [
+    "This is a synthetic reader-harness experiment, not a Motor Rock vehicle export.",
+    "The C++ reader reads version and leftCoordSys but does not validate or interpret either; output version=1 and leftCoordSys=false are harness choices, not proven runtime values.",
+    "GLB coordinates are emitted unchanged; target handedness, units, axis convention and texture-origin convention have not been validated by the game renderer.",
+    "Only position, normal and UV0 are serialized. PBR base color, metallic/roughness, alpha, textures, tangents and other GLB extensions are omitted.",
+    "Each output contains one contiguous face group. Fixture mathId values are explicit test mappings, not verified Motor Rock material-library entries.",
+    "Component transforms are baked for the body; wheel resources keep the wheel component origin as local pivot. The game loader transforms and mount semantics remain untested.",
+    "No R3D is installed, copied into another checkout, or used to alter physics/gameplay."
+  ],
+  "compatibility": "reader-harness validation pending; Motor Rock runtime compatibility not established"
+}

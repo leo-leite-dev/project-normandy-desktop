@@ -1,0 +1,102 @@
+<!doctype html>
+<html lang="pt-BR">
+<head>
+  <meta charset="utf-8">
+  <meta name="viewport" content="width=device-width, initial-scale=1">
+  <title>Axel Ryder 2.0 — revisão visual do GLB seven-view</title>
+  <style>
+    :root { color-scheme: dark; font: 15px/1.5 "Segoe UI", sans-serif; background: #101820; color: #e6edf3; }
+    body { max-width: 1500px; margin: 0 auto; padding: 24px; }
+    h1, h2 { color: #79d9f2; }
+    .notice { border-left: 4px solid #e0a52b; padding: 10px 14px; background: #202b35; }
+    figure { margin: 18px 0 28px; }
+    .model-frame { position: relative; width: 100%; aspect-ratio: 1280 / 900; background: #1d2934; }
+    .model-frame img, .model-frame svg { position: absolute; inset: 0; width: 100%; height: 100%; }
+    .model-frame img { object-fit: contain; }
+    .model-frame svg { pointer-events: none; }
+    .callout-line { fill: none; stroke: #ffbf3c; stroke-width: 3; vector-effect: non-scaling-stroke; }
+    .callout-ring { fill: #e33b35; fill-opacity: .2; stroke: #ffbf3c; stroke-width: 3; vector-effect: non-scaling-stroke; }
+    .callout-dot { fill: #ffbf3c; stroke: #101820; stroke-width: 2; vector-effect: non-scaling-stroke; }
+    .callout-box { fill: #101820; fill-opacity: .92; stroke: #ffbf3c; stroke-width: 2; vector-effect: non-scaling-stroke; }
+    .callout-text { fill: #fff; font: 700 17px "Segoe UI", sans-serif; }
+    .callout-number { fill: #101820; font: 800 15px "Segoe UI", sans-serif; text-anchor: middle; dominant-baseline: central; }
+    .grid { display: grid; grid-template-columns: repeat(auto-fit, minmax(270px, 1fr)); gap: 12px; }
+    .item { padding: 12px; background: #202b35; border-top: 2px solid #ffbf3c; }
+    .item strong { color: #ffd274; }
+    .board { display: block; width: min(100%, 1100px); height: auto; }
+    small { color: #aec0ce; }
+  </style>
+</head>
+<body>
+  <h1>Axel Ryder 2.0 — revisão visual do GLB de sete vistas</h1>
+  <p class="notice"><strong>Marcação para aprovação, não instrução de reconstrução.</strong> Os círculos indicam regiões candidatas observadas no render isométrico do GLB. Os pontos de junção são aproximados nessa projeção; confirmar em vistas ortogonais/detalhes antes de qualquer alteração. O GLB e as imagens-fonte permanecem somente leitura.</p>
+
+  <h2>GLB atual — regiões a revisar</h2>
+  <figure>
+    <div class="model-frame">
+      <img src="../normandy-4e4k2-visual-hull-poc/cycle-3-isolated/b-cycle3-copyonly-vs/axel-mv8-preflight-20261120/run-v7-controlled-20261120-01/renders-comparison-lit/multiview-iso.png" alt="Render isométrico somente leitura do GLB de sete vistas">
+      <svg viewBox="0 0 1280 900" role="img" aria-label="Marcações de regiões candidatas: aerofólio, suportes, supercharger, escapamentos e encaixes">
+        <g>
+          <path class="callout-line" d="M 280 203 L 350 300 L 365 390" />
+          <circle class="callout-ring" cx="365" cy="390" r="37" />
+          <circle class="callout-dot" cx="365" cy="390" r="13" />
+          <rect class="callout-box" x="28" y="172" width="255" height="48" rx="8" />
+          <circle cx="52" cy="196" r="15" fill="#ffbf3c" />
+          <text class="callout-number" x="52" y="196">1</text>
+          <text class="callout-text" x="75" y="202">AEROFÓLIO / ENDPLATES</text>
+        </g>
+        <g>
+          <path class="callout-line" d="M 285 274 L 345 382 L 413 464" />
+          <circle class="callout-ring" cx="413" cy="464" r="39" />
+          <circle class="callout-dot" cx="413" cy="464" r="13" />
+          <rect class="callout-box" x="28" y="246" width="255" height="48" rx="8" />
+          <circle cx="52" cy="270" r="15" fill="#ffbf3c" />
+          <text class="callout-number" x="52" y="270">2</text>
+          <text class="callout-text" x="75" y="276">MONTANTES / PÉS</text>
+        </g>
+        <g>
+          <path class="callout-line" d="M 1000 228 L 875 300 L 726 378" />
+          <circle class="callout-ring" cx="726" cy="378" r="43" />
+          <circle class="callout-dot" cx="726" cy="378" r="13" />
+          <rect class="callout-box" x="996" y="197" width="255" height="52" rx="8" />
+          <circle cx="1021" cy="223" r="15" fill="#ffbf3c" />
+          <text class="callout-number" x="1021" y="223">3</text>
+          <text class="callout-text" x="1045" y="229">SUPERCHARGER / BASE</text>
+        </g>
+        <g>
+          <path class="callout-line" d="M 1000 718 L 830 690 L 610 657" />
+          <circle class="callout-ring" cx="610" cy="657" r="43" />
+          <circle class="callout-dot" cx="610" cy="657" r="13" />
+          <rect class="callout-box" x="995" y="690" width="256" height="52" rx="8" />
+          <circle cx="1020" cy="716" r="15" fill="#ffbf3c" />
+          <text class="callout-number" x="1020" y="716">4</text>
+          <text class="callout-text" x="1044" y="722">ESCAPES / SOLEIRA</text>
+        </g>
+        <g>
+          <path class="callout-line" d="M 1002 493 L 850 500 L 526 514" />
+          <circle class="callout-ring" cx="526" cy="514" r="34" />
+          <circle class="callout-dot" cx="526" cy="514" r="12" />
+          <rect class="callout-box" x="1000" y="465" width="252" height="52" rx="8" />
+          <circle cx="1025" cy="491" r="15" fill="#ffbf3c" />
+          <text class="callout-number" x="1025" y="491">5</text>
+          <text class="callout-text" x="1049" y="497">JUNÇÕES NA CARROCERIA</text>
+        </g>
+      </svg>
+    </div>
+    <figcaption><small>Render previamente existente: <code>renders-comparison-lit/multiview-iso.png</code>. Marcas são uma triagem visual aproximada, não uma segmentação de malha.</small></figcaption>
+  </figure>
+
+  <div class="grid">
+    <div class="item"><strong>1 — Aerofólio/endplates:</strong> comparar largura, espessura da asa e formato das placas com as vistas traseira e lateral da prancha 2.0.</div>
+    <div class="item"><strong>2 — Montantes e pés:</strong> revisar quantidade, inclinação e terminações; pedir vistas próximas dos pés sobre tampa traseira/teto para distinguir suportes que se cruzam na perspectiva.</div>
+    <div class="item"><strong>3 — Supercharger/base:</strong> conferir as três entradas, altura e posição longitudinal; falta detalhe ortogonal da base e do recorte do capô.</div>
+    <div class="item"><strong>4 — Escapes/soleira:</strong> a reconstrução mostra tubos laterais, mas a prancha conceitual não define com precisão sua contagem, entrada e pontos de saída. Pedir detalhe lateral inferior.</div>
+    <div class="item"><strong>5 — Encaixes:</strong> não inferir junção estrutural apenas por contato visual. Validar em vistas de topo/lateral e com detalhe isolado de cada ancoragem.</div>
+  </div>
+
+  <h2>Autoridade visual aprovada — prancha 2.0</h2>
+  <img class="board" src="axel-ryder-concept.png" alt="Prancha conceitual Axel Ryder 2.0">
+
+  <p><small>Identificação do GLB: 46.718.632 bytes; SHA-256 <code>60FABFEED034950BD6E62CCE93B5F8992523371346932482D436363E115E419D</code>. Inspeção estrutural de leitura: 1 malha/primitiva, 1.289.616 vértices, 2.603.534 triângulos, 56 componentes conectados por índices, 115.895 arestas de borda, 124.529 não-manifold, sem normais e sem UV. Essas métricas descrevem a malha reconstruída, não isolam por si só cada peça visual.</small></p>
+</body>
+</html>

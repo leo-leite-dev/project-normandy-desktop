@@ -1,0 +1,236 @@
+{
+  "schemaVersion": 1,
+  "readOnlyInspection": true,
+  "gameExecuted": false,
+  "checkoutRoot": "D:\\Projetos\\Games\\Motor-Rock",
+  "assetSource": "D:\\Projetos\\Games\\Motor-Rock\\downloads\\Motor-Rock-Assets\\SourceDir\\program files\\Motor Rock",
+  "chosenVehicle": "marauder",
+  "hashes": [
+    {
+      "label": "code:DataBase.cpp",
+      "path": "D:\\Projetos\\Games\\Motor-Rock\\src\\Rock3dGame\\source\\game\\DataBase.cpp",
+      "bytes": 163670,
+      "sha256": "0896b27ed0a1a429962b71f3e206587729499bd3ae2e4786f5e5cfab81686446"
+    },
+    {
+      "label": "code:GameCar.cpp",
+      "path": "D:\\Projetos\\Games\\Motor-Rock\\src\\Rock3dGame\\source\\game\\GameCar.cpp",
+      "bytes": 41218,
+      "sha256": "61b76351a8a73556ed7775ff9d3e93ed459efdc5bf279aaee4ef9dd53e87561b"
+    },
+    {
+      "label": "code:ResourceManager.cpp",
+      "path": "D:\\Projetos\\Games\\Motor-Rock\\src\\Rock3dGame\\source\\game\\ResourceManager.cpp",
+      "bytes": 130094,
+      "sha256": "9766bb992748805639a6f08edf3382f6a42c05b4bf95debdfaeaafe994bab976"
+    },
+    {
+      "label": "code:R3DFile.cpp",
+      "path": "D:\\Projetos\\Games\\Motor-Rock\\src\\Rock3dEngine\\source\\res\\R3DFile.cpp",
+      "bytes": 2451,
+      "sha256": "c14ca1e27828dbd65f8ab471cd112eaedb875d0d5b374bc3dc75c2bc7ba177f8"
+    },
+    {
+      "label": "asset:marauder.r3d",
+      "path": "D:\\Projetos\\Games\\Motor-Rock\\downloads\\Motor-Rock-Assets\\SourceDir\\program files\\Motor Rock\\Data\\Car\\marauder.r3d",
+      "bytes": 267686,
+      "sha256": "a1f3648c2c8c2595e394df58770c42f35a04b97c5d003cda093849f25d052708"
+    },
+    {
+      "label": "asset:marauderWheel.r3d",
+      "path": "D:\\Projetos\\Games\\Motor-Rock\\downloads\\Motor-Rock-Assets\\SourceDir\\program files\\Motor Rock\\Data\\Car\\marauderWheel.r3d",
+      "bytes": 54686,
+      "sha256": "916b239a07f6e6ee031ebcb697f0d676a37e6a38dbc9219a0e31ec76500471c9"
+    },
+    {
+      "label": "asset:marauderWheel.txt",
+      "path": "D:\\Projetos\\Games\\Motor-Rock\\downloads\\Motor-Rock-Assets\\SourceDir\\program files\\Motor Rock\\Data\\Car\\marauderWheel.txt",
+      "bytes": 74,
+      "sha256": "f0dcd12f14a8d893e14e35e9bb2f5b899a3d252db4cdf144c05029456c24ec6d"
+    },
+    {
+      "label": "asset:marauder.txt",
+      "path": "D:\\Projetos\\Games\\Motor-Rock\\downloads\\Motor-Rock-Assets\\SourceDir\\program files\\Motor Rock\\Data\\Car\\marauder.txt",
+      "bytes": 78,
+      "sha256": "88c8a80e464a695215ccc233e0cf5e143c047b75834ae1d89fe69055adafb8a8"
+    },
+    {
+      "label": "asset:marauder.dds",
+      "path": "D:\\Projetos\\Games\\Motor-Rock\\downloads\\Motor-Rock-Assets\\SourceDir\\program files\\Motor Rock\\Data\\Car\\marauder.dds",
+      "bytes": 1398256,
+      "sha256": "9e6bb9c0c0829a02fc1cd3d18c43188944cc10555fb813c3c9b5c19d85837253"
+    },
+    {
+      "label": "asset:marauderCrush.r3d",
+      "path": "D:\\Projetos\\Games\\Motor-Rock\\downloads\\Motor-Rock-Assets\\SourceDir\\program files\\Motor Rock\\Data\\Car\\marauderCrush.r3d",
+      "bytes": 77638,
+      "sha256": "be2abdc9f0efdb96e167dadca4a4fe1ceba5250b6eea69549d241a49fe9e049f"
+    },
+    {
+      "label": "asset:marauderCrush.dds",
+      "path": "D:\\Projetos\\Games\\Motor-Rock\\downloads\\Motor-Rock-Assets\\SourceDir\\program files\\Motor Rock\\Data\\Car\\marauderCrush.dds",
+      "bytes": 174904,
+      "sha256": "bb83fa915731eff3f464a64d495e4929d79ab0d760c45f61e918312cf49a9577"
+    }
+  ],
+  "r3dSummaries": [
+    {
+      "file": "marauder.r3d",
+      "sha256": "a1f3648c2c8c2595e394df58770c42f35a04b97c5d003cda093849f25d052708",
+      "header": {
+        "version": 0,
+        "leftCoordSys": false,
+        "storedTexCoord": true
+      },
+      "vertices": 6652,
+      "faces": 4566,
+      "groups": [
+        {
+          "mathId": 1,
+          "firstFace": 0,
+          "faceCount": 4566
+        }
+      ],
+      "bounds": [
+        [
+          -1.55881298,
+          2.063797
+        ],
+        [
+          -0.781968534,
+          0.836399436
+        ],
+        [
+          -0.599422455,
+          0.912135959
+        ]
+      ],
+      "uv0Bounds": [
+        [
+          0.00701046828,
+          0.998678386
+        ],
+        [
+          0.00137245655,
+          0.996694505
+        ]
+      ],
+      "readByOriginalReaderHarness": true
+    },
+    {
+      "file": "marauderWheel.r3d",
+      "sha256": "916b239a07f6e6ee031ebcb697f0d676a37e6a38dbc9219a0e31ec76500471c9",
+      "header": {
+        "version": 0,
+        "leftCoordSys": false,
+        "storedTexCoord": true
+      },
+      "vertices": 1414,
+      "faces": 784,
+      "groups": [
+        {
+          "mathId": 1,
+          "firstFace": 0,
+          "faceCount": 784
+        }
+      ],
+      "bounds": [
+        [
+          -0.449092895,
+          0.450065017
+        ],
+        [
+          -0.275596857,
+          0.274825215
+        ],
+        [
+          -0.449649274,
+          0.449649155
+        ]
+      ],
+      "uv0Bounds": [
+        [
+          0.329851031,
+          0.997578263
+        ],
+        [
+          0.711245775,
+          0.995049596
+        ]
+      ],
+      "readByOriginalReaderHarness": true
+    },
+    {
+      "file": "marauderCrush.r3d",
+      "sha256": "be2abdc9f0efdb96e167dadca4a4fe1ceba5250b6eea69549d241a49fe9e049f",
+      "header": {
+        "version": 0,
+        "leftCoordSys": false,
+        "storedTexCoord": true
+      },
+      "vertices": 1790,
+      "faces": 1694,
+      "groups": [
+        {
+          "mathId": 1,
+          "firstFace": 0,
+          "faceCount": 1694
+        }
+      ],
+      "bounds": [
+        [
+          -1.43549109,
+          1.77273822
+        ],
+        [
+          -0.779488146,
+          0.856288135
+        ],
+        [
+          -0.264325619,
+          0.90896666
+        ]
+      ],
+      "uv0Bounds": [
+        [
+          0.00700000022,
+          0.998700023
+        ],
+        [
+          0.00150001049,
+          0.881500006
+        ]
+      ],
+      "readByOriginalReaderHarness": true
+    }
+  ],
+  "ddsSummaries": [
+    {
+      "file": "marauder.dds",
+      "sha256": "9e6bb9c0c0829a02fc1cd3d18c43188944cc10555fb813c3c9b5c19d85837253",
+      "magic": "DDS ",
+      "height": 1024,
+      "width": 1024,
+      "fourCC": "DXT3"
+    },
+    {
+      "file": "marauderCrush.dds",
+      "sha256": "bb83fa915731eff3f464a64d495e4929d79ab0d760c45f61e918312cf49a9577",
+      "magic": "DDS ",
+      "height": 512,
+      "width": 512,
+      "fourCC": "DXT1"
+    }
+  ],
+  "wheelPositionFile": [
+    "0.919 0.754 -0.25",
+    "0.919 -0.754 -0.25",
+    "-0.8 0.754 -0.25",
+    "-0.8 -0.754 -0.25"
+  ],
+  "unusedComparedFile": {
+    "file": "marauder.txt",
+    "note": "DataBase::LoadCar passes marauderWheel.txt for the inspected car; this alternate file is not on that call path."
+  },
+  "note": "This is a static source/asset baseline, not proof that these extracted assets match an installed runtime build."
+}
