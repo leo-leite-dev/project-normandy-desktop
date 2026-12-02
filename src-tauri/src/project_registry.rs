@@ -1884,15 +1884,29 @@ pub(crate) fn project_registry_set_session(
             .iter_mut()
             .find(|project| project.id == project_id)
             .ok_or("O projeto não existe no catálogo.")?;
-        let worktree = project
-            .worktrees
-            .iter_mut()
-            .find(|worktree| worktree.id == worktree_id)
-            .ok_or("A worktree não pertence ao projeto selecionado.")?;
-        worktree.selected_session_id = session_id;
-        project.updated_at = now_millis();
+        set_worktree_session(project, &worktree_id, session_id, now_millis())?;
         Ok(ProjectRegistryService::snapshot(file))
     })
+}
+
+fn set_worktree_session(
+    project: &mut ProjectRecord,
+    worktree_id: &str,
+    session_id: Option<String>,
+    updated_at: u64,
+) -> Result<bool, String> {
+    let worktree = project
+        .worktrees
+        .iter_mut()
+        .find(|worktree| worktree.id == worktree_id)
+        .ok_or("A worktree não pertence ao projeto selecionado.")?;
+    if worktree.selected_session_id == session_id {
+        return Ok(false);
+    }
+
+    worktree.selected_session_id = session_id;
+    project.updated_at = updated_at;
+    Ok(true)
 }
 
 #[tauri::command]
@@ -1938,6 +1952,35 @@ mod tests {
             created_at: 1,
             updated_at: 1,
         }
+    }
+
+    #[test]
+    fn persisting_an_unchanged_session_does_not_mutate_the_registry_record() {
+        let mut project = record("project-session", r"D:\Projects\session");
+        project.worktrees[0].selected_session_id = Some("ses_current".into());
+        project.updated_at = 10;
+        let worktree_id = project.selected_worktree_id.clone();
+
+        let changed =
+            set_worktree_session(&mut project, &worktree_id, Some("ses_current".into()), 20)
+                .expect("same session is valid");
+
+        assert!(!changed);
+        assert_eq!(
+            project.worktrees[0].selected_session_id.as_deref(),
+            Some("ses_current")
+        );
+        assert_eq!(project.updated_at, 10);
+
+        let changed = set_worktree_session(&mut project, &worktree_id, Some("ses_next".into()), 30)
+            .expect("new session is valid");
+
+        assert!(changed);
+        assert_eq!(
+            project.worktrees[0].selected_session_id.as_deref(),
+            Some("ses_next")
+        );
+        assert_eq!(project.updated_at, 30);
     }
 
     #[test]
